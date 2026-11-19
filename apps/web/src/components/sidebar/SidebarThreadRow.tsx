@@ -1,3 +1,4 @@
+import { selectionLabel } from "../chat/modelPickerPresentation";
 import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
 import { discardComposerDraft } from "../../lib/discardComposerDraft";
@@ -321,8 +322,8 @@ function SidebarThreadTooltip({
             />
             <div className="min-w-0 truncate text-foreground/75">
               {showInstanceBadge && providerEntry
-                ? `${modelLabel} · ${providerEntry.displayName}`
-                : modelLabel}
+                ? `Saved thread: ${selectionLabel(thread.modelSelection, modelLabel)} · ${providerEntry.displayName}`
+                : `Saved thread: ${selectionLabel(thread.modelSelection, modelLabel)}`}
             </div>
           </div>
         ) : null}
