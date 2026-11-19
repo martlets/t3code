@@ -23,6 +23,7 @@ import {
   ResolvedKeybindingsConfig,
 } from "./keybindings.ts";
 import { EditorId, FileManagerRevealKind, RemoteOpenTarget } from "./editor.ts";
+import { ModelSelection } from "./modelSelection.ts";
 import { ModelCapabilities, ProviderOptionDescriptor } from "./model.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
@@ -606,6 +607,28 @@ export const ServerEventLoopStall = Schema.Struct({
 });
 export type ServerEventLoopStall = typeof ServerEventLoopStall.Type;
 
+/** Presentation only. Runtime provider identities and model catalogs remain authoritative for execution. */
+export const ModelPickerPresentation = Schema.Struct({
+  groups: Schema.Array(
+    Schema.Struct({
+      id: TrimmedNonEmptyString,
+      label: TrimmedNonEmptyString,
+      canonicalInstanceId: ProviderInstanceId,
+      preserveInstanceIds: Schema.Array(ProviderInstanceId),
+    }),
+  ),
+  presets: Schema.Array(
+    Schema.Struct({
+      id: TrimmedNonEmptyString,
+      groupId: TrimmedNonEmptyString,
+      label: TrimmedNonEmptyString,
+      selection: ModelSelection,
+      disabledReason: Schema.NullOr(TrimmedNonEmptyString),
+    }),
+  ),
+});
+export type ModelPickerPresentation = typeof ModelPickerPresentation.Type;
+
 export const ServerConfig = Schema.Struct({
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
@@ -614,6 +637,7 @@ export const ServerConfig = Schema.Struct({
   keybindings: ResolvedKeybindingsConfig,
   issues: ServerConfigIssues,
   providers: ServerProviders,
+  modelPickerPresentation: Schema.optional(ModelPickerPresentation),
   availableEditors: ForwardCompatibleArray(EditorId),
   remoteOpenTargets: Schema.optionalKey(ForwardCompatibleArray(RemoteOpenTarget)),
   /** Hints only; verify each address answers as this environment. */
@@ -699,6 +723,7 @@ export type ServerRemoveKeybindingResult = typeof ServerRemoveKeybindingResult.T
 export const ServerConfigUpdatedPayload = Schema.Struct({
   issues: ServerConfigIssues,
   providers: ServerProviders,
+  modelPickerPresentation: Schema.optional(ModelPickerPresentation),
   settings: Schema.optional(ServerSettings),
 });
 export type ServerConfigUpdatedPayload = typeof ServerConfigUpdatedPayload.Type;
@@ -712,6 +737,7 @@ export type ServerConfigKeybindingsUpdatedPayload =
 
 export const ServerConfigProviderStatusesPayload = Schema.Struct({
   providers: ServerProviders,
+  modelPickerPresentation: Schema.optional(ModelPickerPresentation),
 });
 export type ServerConfigProviderStatusesPayload = typeof ServerConfigProviderStatusesPayload.Type;
 
@@ -858,6 +884,7 @@ export type ServerLifecycleStreamEvent = typeof ServerLifecycleStreamEvent.Type;
 
 export const ServerProviderUpdatedPayload = Schema.Struct({
   providers: ServerProviders,
+  modelPickerPresentation: Schema.optional(ModelPickerPresentation),
 });
 export type ServerProviderUpdatedPayload = typeof ServerProviderUpdatedPayload.Type;
 

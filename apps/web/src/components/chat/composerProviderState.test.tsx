@@ -1,3 +1,4 @@
+import { resolveModelPickerPresets } from "@t3tools/client-runtime/model-picker";
 import { describe, expect, it } from "vite-plus/test";
 import {
   ProviderDriverKind,
@@ -99,7 +100,7 @@ describe("getComposerProviderState", () => {
     );
   });
 
-  it("drops selections for descriptors the model does not declare", () => {
+  it("preserves explicit options whose controls this client does not know", () => {
     const state = getComposerProviderState({
       provider: PROVIDER,
       model: MODEL,
@@ -111,7 +112,7 @@ describe("getComposerProviderState", () => {
     expect(state).toEqual({
       provider: PROVIDER,
       promptEffort: null,
-      modelOptionsForDispatch: selections(["thinking", false]),
+      modelOptionsForDispatch: selections(["thinking", false], ["effort", "max"]),
     });
   });
 
@@ -200,7 +201,9 @@ describe("getComposerProviderState", () => {
       planModeEnabled: false,
     });
 
-    expect(state.modelOptionsForDispatch).toEqual(selections(["effort", "low"]));
+    expect(state.modelOptionsForDispatch).toEqual(
+      selections(["effort", "low"], ["unknown", "value"]),
+    );
   });
 
   it("defaults fastMode to false when the provider reports true but the user has not selected it", () => {
@@ -419,5 +422,89 @@ describe("getComposerReasoningStep", () => {
         selections(["reasoningEffort", to]),
       );
     }
+  });
+});
+
+it("preserves unrelated saved options through composer projection and an explicit preset tier change", () => {
+  const models = modelWith([
+    selectDescriptor("reasoningEffort", [{ id: "high", label: "High" }]),
+    selectDescriptor("serviceTier", [
+      { id: "priority", label: "Fast" },
+      { id: "default", label: "Standard" },
+    ]),
+  ]);
+  const saved = {
+    instanceId: ProviderInstanceId.make("codexHigh"),
+    model: MODEL,
+    options: selections(
+      ["reasoningEffort", "high"],
+      ["serviceTier", "priority"],
+      ["syntheticExtra", "preserve-me"],
+    ),
+  };
+  const state = getComposerProviderState({
+    provider: PROVIDER,
+    model: MODEL,
+    models,
+    modelOptions: saved.options,
+    planModeEnabled: true,
+  });
+  const presentation = {
+    groups: [
+      {
+        id: "codex",
+        label: "Codex",
+        canonicalInstanceId: ProviderInstanceId.make("codex"),
+        preserveInstanceIds: [saved.instanceId],
+      },
+    ],
+    presets: [
+      {
+        id: "standard",
+        groupId: "codex",
+        label: "Standard",
+        disabledReason: null,
+        selection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: MODEL,
+          options: selections(["reasoningEffort", "high"], ["serviceTier", "default"]),
+        },
+      },
+    ],
+  };
+  const [row] = resolveModelPickerPresets(
+    presentation,
+    [{ instanceId: saved.instanceId, available: true, models }],
+    {
+      ...saved,
+      ...(state.modelOptionsForDispatch ? { options: state.modelOptionsForDispatch } : {}),
+    },
+  );
+  expect(row?.reason).toBeNull();
+  expect(row?.selection).toEqual({
+    ...saved,
+    options: selections(
+      ["syntheticExtra", "preserve-me"],
+      ["reasoningEffort", "high"],
+      ["serviceTier", "default"],
+    ),
+  });
+  const dispatch = getComposerProviderState({
+    provider: PROVIDER,
+    model: MODEL,
+    models,
+    modelOptions: row!.selection.options,
+    planModeEnabled: true,
+  });
+  expect(dispatch.modelOptionsForDispatch).toContainEqual({
+    id: "syntheticExtra",
+    value: "preserve-me",
+  });
+  expect(dispatch.modelOptionsForDispatch).toContainEqual({ id: "serviceTier", value: "default" });
+  expect(saved.options).toContainEqual({ id: "serviceTier", value: "priority" });
+  const changed = resolveModelPickerPresets(presentation, [], { ...saved, model: "another-model" });
+  expect(changed[0]?.selection.options).not.toContainEqual({
+    id: "syntheticExtra",
+    value: "preserve-me",
   });
 });

@@ -47,7 +47,7 @@ export function pendingModelAfterPress(input: {
   if (input.current?.key === input.pressed.key) {
     return input.current;
   }
-  return input.restoreSelection
+  return input.restoreSelection && !input.pressed.isPreset
     ? { ...input.pressed, selection: input.restoreSelection(input.pressed.selection) }
     : input.pressed;
 }

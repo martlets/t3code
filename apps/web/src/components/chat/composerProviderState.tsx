@@ -135,13 +135,21 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
     (primarySelectDescriptor?.promptInjectedValues?.length ?? 0) > 0 &&
     promptInjectionState === "ultrathink";
 
+  const explicitOptions = buildExplicitProviderOptionSelectionsFromDescriptors(
+    descriptors,
+    selections,
+  );
+  // Unknown explicit options belong to the saved selection, even when this client has no control for them.
+  const knownOptions =
+    getProviderModelCapabilities(models, model, provider, true).optionDescriptors ?? [];
+  const extraOptions = (modelOptions ?? []).filter(
+    (option) => !knownOptions.some((descriptor) => descriptor.id === option.id),
+  );
+  const dispatchOptions = [...(explicitOptions ?? []), ...extraOptions];
   return {
     provider,
     promptEffort,
-    modelOptionsForDispatch: buildExplicitProviderOptionSelectionsFromDescriptors(
-      descriptors,
-      selections,
-    ),
+    modelOptionsForDispatch: dispatchOptions.length ? dispatchOptions : undefined,
     ...(ultrathinkActive
       ? {
           composerFrameClassName: "ultrathink-frame",

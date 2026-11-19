@@ -1,3 +1,7 @@
+import { PresetPicker } from "./PresetPicker";
+import { useServerConfigs } from "../../state/entities";
+import { Button } from "../ui/button";
+import type { ModelSelection } from "@t3tools/contracts";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type ProviderInstanceId,
@@ -72,6 +76,9 @@ function lockBackgroundScroll(popup: HTMLElement | null) {
 export const DockedPickerContext = createContext<{ modelLabel: string }>({ modelLabel: "" });
 
 export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
+  currentSelection?: ModelSelection;
+  preservePresetIdentity?: boolean;
+  onPresetSelect?: (selection: ModelSelection) => void;
   environmentId: EnvironmentId | null;
   activeInstanceId: ProviderInstanceId;
   model: string;
@@ -112,6 +119,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
 }) {
   const composerFloatingLayerProps = useComposerMenuProps();
   const [uncontrolledIsMenuOpen, setUncontrolledIsMenuOpen] = useState(false);
+  const [showFullCatalog, setShowFullCatalog] = useState(props.selectedModels !== undefined);
+  const configs = useServerConfigs();
+  const presentation = props.environmentId
+    ? configs.get(props.environmentId)?.modelPickerPresentation
+    : undefined;
+  const presetPicker =
+    !!props.currentSelection && !!props.onPresetSelect && presentation !== undefined;
   const isMenuOpen = props.open ?? uncontrolledIsMenuOpen;
   const searchInputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -142,7 +156,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     ? `${getDisplayModelName(selectedModel)}${selectedModel.isUnavailable ? " (Unavailable)" : ""}`
     : triggerTitle;
   const showInstanceBadge =
-    activeEntry !== null && shouldShowInstanceBadge(activeEntry, props.instanceEntries);
+    !presetPicker &&
+    activeEntry !== null &&
+    shouldShowInstanceBadge(activeEntry, props.instanceEntries);
 
   const setIsMenuOpen = (open: boolean) => {
     props.onOpenChange?.(open);
@@ -397,7 +413,41 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         padding="none"
         touchBackdrop
       >
-        {props.effortColumn ? (
+        {presetPicker ? (
+          <Button variant="ghost" size="sm" onClick={() => setShowFullCatalog(!showFullCatalog)}>
+            {showFullCatalog
+              ? "Back to presets"
+              : props.selectedModels !== undefined
+                ? "All models / multiple models"
+                : "All models"}
+          </Button>
+        ) : null}
+        {presetPicker && !showFullCatalog && props.currentSelection && presentation ? (
+          <PresetPicker
+            presentation={presentation}
+            entries={props.instanceEntries}
+            current={props.currentSelection}
+            preserveLegacy={props.preservePresetIdentity}
+            disabled={props.disabled}
+            getDisabledReason={(selection) => {
+              const entry = props.instanceEntries.find(
+                (candidate) => candidate.instanceId === selection.instanceId,
+              );
+              if (props.lockedProvider && entry?.driverKind !== props.lockedProvider)
+                return "Provider locked for this thread";
+              if (
+                props.lockedContinuationGroupKey &&
+                entry?.snapshot.continuation?.groupKey !== props.lockedContinuationGroupKey
+              )
+                return "Provider continuation locked for this thread";
+              return props.getModelDisabledReason?.(selection.instanceId, selection.model) ?? null;
+            }}
+            onSelect={(selection) => {
+              props.onPresetSelect?.(selection);
+              setIsMenuOpen(false);
+            }}
+          />
+        ) : props.effortColumn ? (
           <DockedPickerContext value={{ modelLabel: triggerTitle }}>
             <div className="flex flex-col">
               <div className="flex max-h-86.5 max-sm:max-h-none max-sm:flex-col">

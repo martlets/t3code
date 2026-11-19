@@ -1,3 +1,4 @@
+import { samePickerSelection } from "@t3tools/client-runtime/model-picker";
 import {
   getPromptControlledTraits,
   getTraitSelectChange,
@@ -68,6 +69,7 @@ import { cn } from "../../lib/cn";
 import { useReduceMotionEnabled } from "../../lib/appState";
 import {
   buildModelOptions,
+  buildPresetModelOptions,
   groupByProvider,
   type ModelOption,
   type ProviderGroup,
@@ -268,6 +270,7 @@ type ThreadSettingsSubmenuPage =
   | { readonly kind: "runtime" };
 
 type ThreadSettingsSessionProps = {
+  readonly preservePresetIdentity?: boolean;
   readonly environmentId: EnvironmentId | null;
   readonly projectId: ProjectId | null;
   readonly providerInstanceId?: ProviderInstanceId;
@@ -293,6 +296,9 @@ export type ExistingThreadSettingsRouteParams = {
 };
 
 type ThreadSettingsSessionValue = {
+  readonly hasPresets: boolean;
+  readonly showFullCatalog: boolean;
+  readonly toggleCatalog: () => void;
   readonly environmentId: EnvironmentId | null;
   readonly providerInstanceId?: ProviderInstanceId;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
@@ -337,6 +343,15 @@ function ThreadSettingsSessionProvider(
   const configs = useAtomValue(environmentServerConfigsAtom);
   const config = props.environmentId ? configs.get(props.environmentId) : undefined;
   const settings = config?.settings;
+  const [showFullCatalog, setShowFullCatalog] = useState(false);
+  const hasPresets = config?.modelPickerPresentation !== undefined;
+  const presetOptions = buildPresetModelOptions(
+    config,
+    props.selectedModel,
+    props.lockedProviderInstanceId,
+    props.projectId,
+    props.preservePresetIdentity,
+  );
   const connection = useEnvironmentQuery(
     props.environmentId ? environmentCatalog.stateAtom(props.environmentId) : null,
   ).data;
@@ -358,7 +373,9 @@ function ThreadSettingsSessionProvider(
             true,
           ),
         )
-      : props.providerGroups;
+      : hasPresets && !showFullCatalog
+        ? groupByProvider(presetOptions)
+        : props.providerGroups;
   const legacyFavorites = AsyncResult.isSuccess(preferences)
     ? (preferences.value.modelFavorites ?? EMPTY_MODEL_FAVORITES)
     : EMPTY_MODEL_FAVORITES;
@@ -493,8 +510,10 @@ function ThreadSettingsSessionProvider(
   const displayedPrompt = pendingModel ? (pendingPrompt ?? props.prompt) : props.prompt;
 
   const isApplied = (option: ModelOption) =>
-    option.selection.instanceId === props.selectedModel?.instanceId &&
-    option.selection.model === props.selectedModel.model;
+    option.isPreset
+      ? samePickerSelection(option.selection, props.selectedModel)
+      : option.selection.instanceId === props.selectedModel?.instanceId &&
+        option.selection.model === props.selectedModel.model;
   const isDisplayed = (option: ModelOption) =>
     pendingModel ? option.key === pendingModel.key : isApplied(option);
 
@@ -524,7 +543,12 @@ function ThreadSettingsSessionProvider(
   );
   const commitPendingModel = () => {
     if (pendingModel) {
-      if (!canCommitPendingModel(pendingModel, props.providerGroups)) {
+      if (
+        !canCommitPendingModel(pendingModel, [
+          ...props.providerGroups,
+          ...groupByProvider(presetOptions),
+        ])
+      ) {
         Dialog.alert(
           "Model unavailable",
           "Set up this provider on web or desktop, or select another model.",
@@ -589,6 +613,7 @@ function ThreadSettingsSessionProvider(
   };
 
   const pressModel = (option: ModelOption) => {
+    if (option.isUnavailable) return;
     void Haptics.selectionAsync();
     if (isApplied(option) || option.key !== pendingModel?.key) {
       setPendingPrompt(null);
@@ -604,6 +629,14 @@ function ThreadSettingsSessionProvider(
   };
 
   const value = {
+    hasPresets,
+    showFullCatalog,
+    toggleCatalog: () => {
+      setShowFullCatalog((current) => !current);
+      setProviderFilter(null);
+      setSearchQuery("");
+      setManageHidden(false);
+    },
     environmentId: props.environmentId,
     providerInstanceId: props.providerInstanceId,
     providerGroups,
@@ -770,7 +803,7 @@ function buildThreadSettingsCatalogItems(
             query: session.searchQuery,
           }),
       ),
-      session.favoriteKeys,
+      session.hasPresets && !session.showFullCatalog ? new Set() : session.favoriteKeys,
     );
     const updateRequiredNotice =
       group.updateRequired && session.providerFilter !== FAVORITES_PROVIDER_FILTER
@@ -1027,6 +1060,24 @@ function ThreadSettingsMainContent(props: {
       maintainVisibleContentPosition={THREAD_SETTINGS_MAINTAIN_VISIBLE_CONTENT_POSITION}
       ListHeaderComponent={
         <>
+          {session.hasPresets ? (
+            <View className="px-4 py-2">
+              <Pressable
+                accessibilityRole="button"
+                className="min-h-11 justify-center"
+                onPress={session.toggleCatalog}
+              >
+                <Text>{session.showFullCatalog ? "Back to presets" : "All models"}</Text>
+              </Pressable>
+              <Text className="text-sm text-foreground-muted">
+                Current selection: {session.displayedModelSelection?.model} ·{" "}
+                {session.displayedModelSelection?.instanceId}
+                {session.displayedModelSelection?.options
+                  ?.map((option) => ` · ${option.id}: ${String(option.value)}`)
+                  .join("")}
+              </Text>
+            </View>
+          ) : null}
           {Platform.OS === "android" ? (
             <View className="px-4 pb-2 pt-3">
               <View
@@ -1554,7 +1605,13 @@ export function ExistingThreadSettingsRouteScreen({
       prompt={prompt}
       onPromptChange={(text) => setComposerDraftText(draftKey, text)}
       reportedModelSelection={reportedModelSelection}
-      onSelectModel={(option) => updateModelSelection(withRememberedModelOptions(option.selection))}
+      onSelectModel={(option) =>
+        updateModelSelection(
+          option.isPreset || option.selection.options !== undefined
+            ? option.selection
+            : withRememberedModelOptions(option.selection),
+        )
+      }
       restoreSelection={withRememberedModelOptions}
       optionDescriptors={resolveProviderOptionDescriptors({
         capabilities: currentModelOption?.capabilities,
@@ -1589,6 +1646,7 @@ export function NewTaskThreadSettingsRouteScreen() {
       selectedModel={flow.selectedModel}
       prompt={flow.prompt}
       onPromptChange={flow.setPrompt}
+      preservePresetIdentity={false}
       onSelectModel={(option) => flow.setSelectedModelKey(option.key, option.selection.options)}
       restoreSelection={withRememberedModelOptions}
       optionDescriptors={optionDescriptors}

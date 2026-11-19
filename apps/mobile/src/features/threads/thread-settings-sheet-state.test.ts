@@ -159,3 +159,31 @@ describe("thread settings sheet state", () => {
     ).toBe(false);
   });
 });
+
+it("keeps explicit preset options and optionless presets while remembered defaults exist", () => {
+  rememberModelOptions("codex", "gpt-next", [{ id: "serviceTier", value: "priority" }]);
+  for (const options of [
+    undefined,
+    [
+      { id: "serviceTier", value: "default" },
+      { id: "syntheticExtra", value: "preserve-me" },
+    ],
+  ]) {
+    const pressed = {
+      ...modelOption("gpt-next"),
+      isPreset: true,
+      selection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-next",
+        ...(options ? { options } : {}),
+      },
+    };
+    const pending = pendingModelAfterPress({
+      current: null,
+      pressed,
+      pressedIsApplied: false,
+      restoreSelection: withRememberedModelOptions,
+    });
+    expect(pending?.selection).toEqual(pressed.selection);
+  }
+});

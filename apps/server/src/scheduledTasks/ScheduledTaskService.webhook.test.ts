@@ -5,6 +5,7 @@ import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   ScheduledTaskUpsertInput,
+  ScheduledTaskListResult,
   ScheduledTaskWebhookDeliveryId,
   SecretRequestError,
 } from "@t3tools/contracts";
@@ -31,6 +32,8 @@ import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import { renderWebhookPrompt } from "./webhookTemplate.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
+const encodeTaskList = Schema.encodeEffect(ScheduledTaskListResult);
+const decodeTaskList = Schema.decodeEffect(ScheduledTaskListResult);
 
 it.effect(
   "preserves omitted dedupe settings, releases duplicate claims, and retains coalesced claims",
@@ -1957,3 +1960,40 @@ it.effect("filters run before replay and coalescing without claiming ignored del
     { workers },
   );
 });
+
+it.effect(
+  "preserves modern disabled webhook fields through persistence and the RPC result contract",
+  () =>
+    withService(({ service, sql, launches }) =>
+      Effect.gen(function* () {
+        const schedule = {
+          type: "webhook" as const,
+          signature: null,
+          maxDeliveryAgeMinutes: null,
+          dedupe: {
+            replayKey: "{{headers.x-event-id}}",
+            coalesceKey: "{{body.resource}}",
+            coalesceWindowSeconds: 120,
+          },
+          filters: [{ path: "body.action", value: "opened", op: "equals" as const }],
+        };
+        const { task } = yield* service.upsert(
+          yield* webhookTaskInput({ enabled: false, schedule }),
+        );
+        const result = yield* service.list();
+        const encoded = yield* encodeTaskList(result);
+        const decoded = yield* decodeTaskList(encoded);
+        assert.deepEqual(decoded.tasks.find((entry) => entry.id === task.id)?.schedule, schedule);
+        assert.equal(decoded.tasks.find((entry) => entry.id === task.id)?.enabled, false);
+        const stored = yield* sql<{
+          schedule_json: string;
+        }>`SELECT schedule_json FROM scheduled_tasks WHERE task_id = ${task.id}`;
+        assert.deepEqual(JSON.parse(stored[0]!.schedule_json), schedule);
+        assert.equal(yield* Queue.size(launches), 0);
+        const migrations = yield* sql<{
+          head: number;
+        }>`SELECT MAX(migration_id) AS head FROM effect_sql_migrations`;
+        assert.equal(migrations[0]!.head, 76);
+      }),
+    ),
+);

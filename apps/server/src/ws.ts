@@ -1,3 +1,4 @@
+import { modelPickerPresentation } from "./provider/modelPickerPresentation.ts";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -354,7 +355,14 @@ export const withLateEditorConfig = <E, R>(
           case "keybindingsUpdated":
             return [{ ...current, ...event.payload }, [event]];
           case "providerStatuses":
-            return [{ ...current, providers: event.payload.providers }, [event]];
+            return [
+              {
+                ...current,
+                ...event.payload,
+                modelPickerPresentation: event.payload.modelPickerPresentation,
+              },
+              [event],
+            ];
           case "settingsUpdated":
             return [{ ...current, settings: event.payload.settings }, [event]];
           // Themes and usage-limit sources survive snapshots because snapshots never include them.
@@ -1757,6 +1765,7 @@ export const layerWsRpc = (
           keybindings: keybindingsConfig.keybindings,
           issues: keybindingsConfig.issues,
           providers,
+          modelPickerPresentation: modelPickerPresentation(providers),
           ...editorConfig,
           remoteOpenTargets: yield* resolveAvailableEditorsForConfig(
             remoteOpenTargets.resolveTargets(),
@@ -3146,7 +3155,10 @@ export const layerWsRpc = (
                 Stream.map((providers) => ({
                   version: 1 as const,
                   type: "providerStatuses" as const,
-                  payload: { providers },
+                  payload: {
+                    providers,
+                    modelPickerPresentation: modelPickerPresentation(providers),
+                  },
                 })),
                 Stream.debounce(Duration.millis(PROVIDER_STATUS_DEBOUNCE_MS)),
               );
