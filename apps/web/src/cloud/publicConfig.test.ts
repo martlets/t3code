@@ -1,10 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { hasCloudPublicConfig } from "./publicConfig.ts";
+import { hasCloudPublicConfig, resolveRelayTracingConfig } from "./publicConfig.ts";
 
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+});
+
+describe("resolveRelayTracingConfig", () => {
+  it.each([
+    ["web", undefined, true],
+    ["older desktop preload", {}, true],
+    ["desktop telemetry enabled", { getRelayTelemetryEnabled: () => true }, true],
+    ["desktop telemetry disabled", { getRelayTelemetryEnabled: () => false }, false],
+  ])("respects the available telemetry setting for %s", (_name, desktopBridge, enabled) => {
+    vi.stubGlobal("window", { desktopBridge });
+    vi.stubEnv("VITE_RELAY_OTLP_TRACES_URL", "https://traces.example.test");
+    vi.stubEnv("VITE_RELAY_OTLP_TRACES_DATASET", "test-dataset");
+    vi.stubEnv("VITE_RELAY_OTLP_TRACES_TOKEN", "synthetic-test-token");
+
+    expect(resolveRelayTracingConfig()).toEqual(
+      enabled
+        ? {
+            tracesUrl: "https://traces.example.test/",
+            tracesDataset: "test-dataset",
+            tracesToken: "synthetic-test-token",
+          }
+        : null,
+    );
+  });
 });
 
 describe("hasCloudPublicConfig", () => {

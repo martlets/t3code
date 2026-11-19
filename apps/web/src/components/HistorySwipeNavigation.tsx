@@ -107,7 +107,7 @@ export function HistorySwipeNavigation() {
       hideIndicator();
     };
     // Chromium brackets each trackpad scroll, momentum included, with these.
-    const unsubscribeScrollBegin = window.desktopBridge?.onTrackpadScrollBegin(() => {
+    const unsubscribeScrollBegin = window.desktopBridge?.onTrackpadScrollBegin?.(() => {
       if (gesture?.kind === "ignored") gesture = null;
     });
     const unsubscribeScrollEnd = window.desktopBridge?.onTrackpadScrollEnd(() => {
