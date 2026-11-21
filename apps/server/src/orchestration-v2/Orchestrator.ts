@@ -197,6 +197,15 @@ export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDi
   }
 }
 
+export class OrchestratorIdlePreconditionError extends Schema.TaggedError<OrchestratorIdlePreconditionError>()(
+  "OrchestratorIdlePreconditionError",
+  { commandId: CommandId, threadId: ThreadId, expectedRunId: Schema.NullOr(RunId) },
+) {
+  override get message(): string {
+    return "The thread no longer matches the expected idle run.";
+  }
+}
+
 export class OrchestratorThreadAlreadyExistsError extends Schema.TaggedError<OrchestratorThreadAlreadyExistsError>()(
   "OrchestratorThreadAlreadyExistsError",
   { commandId: CommandId, threadId: ThreadId },
@@ -306,6 +315,7 @@ export class OrchestratorCommandIdConflictError extends Schema.TaggedError<Orche
 
 export const OrchestratorV2Error = Schema.Union([
   OrchestratorDispatchError,
+  OrchestratorIdlePreconditionError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
   OrchestratorProjectionError,
@@ -5259,6 +5269,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
     let projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+    const conditional = command.dispatchMode.type === "start_if_idle" ? command.dispatchMode : null;
+    if (conditional !== null) {
+      if (
+        command.deliveryIntent !== undefined ||
+        command.manualContinuationOfRunId !== undefined ||
+        command.usageLimitContinuationOfRunId !== undefined ||
+        command.restartContinuationOfRunId !== undefined ||
+        command.delegatedCompletion !== undefined
+      ) {
+        return yield* new OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Conditional starts require an ordinary new message.",
+        });
+      }
+      const last = projection.runs.reduce<OrchestrationV2Run | undefined>(
+        (latest, run) => (latest === undefined || run.ordinal > latest.ordinal ? run : latest),
+        undefined,
+      );
+      if (
+        (last?.id ?? null) !== conditional.expectedRunId ||
+        projection.runs.some(
+          (run) => isActiveRun(run) || run.status === "queued" || run.completedAt === null,
+        ) ||
+        projection.runtimeRequests.some((request) => request.status === "pending") ||
+        projection.thread.archivedAt !== null ||
+        projection.thread.deletedAt !== null
+      ) {
+        return yield* new OrchestratorIdlePreconditionError({
+          commandId: command.commandId,
+          threadId: command.threadId,
+          expectedRunId: conditional.expectedRunId,
+        });
+      }
+    }
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
       const limited = latestRootProviderFailure(source ?? null, projection.turnItems);
@@ -5471,7 +5516,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const modelSelection = command.modelSelection ?? projection.thread.modelSelection;
     let dispatchMode = resolveMessageDispatchIntent(
       projection,
-      command.dispatchMode,
+      conditional === null ? command.dispatchMode : { type: "start_immediately" },
       command.deliveryIntent,
     );
     if (dispatchMode.type === "steer_active") {

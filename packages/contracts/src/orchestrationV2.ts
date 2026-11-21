@@ -3157,6 +3157,11 @@ export const OrchestrationV2Command = Schema.Union([
       Schema.Struct({ type: Schema.Literal("restart_active"), targetRunId: RunId }),
       Schema.Struct({ type: Schema.Literal("queue_after_active") }),
       Schema.Struct({ type: Schema.Literal("start_immediately") }),
+      Schema.Struct({
+        type: Schema.Literal("start_if_idle"),
+        /** Highest-ordinal run observed by the caller, or null on a fresh thread. */
+        expectedRunId: Schema.NullOr(RunId),
+      }),
     ]),
   }),
   Schema.Struct({
@@ -3888,6 +3893,7 @@ export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<Orch
     commandType: Schema.String,
     message: Schema.String,
     detail: Schema.optional(Schema.String),
+    rejection: Schema.optional(Schema.Literal("idle-precondition")),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

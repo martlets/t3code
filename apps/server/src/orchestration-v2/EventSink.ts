@@ -23,6 +23,10 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import {
+  permitsColdCandidateCreate,
+  SUPERVISOR_CANDIDATE_PREFIX,
+} from "./SupervisorColdCandidate.ts";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectDomainEventForWire } from "./WireProjection.ts";
@@ -329,7 +333,10 @@ const layerBase: Layer.Layer<
         });
       });
 
-    const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
+    const normalizeEvents = (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      coldCreateCommandId?: CommandId,
+    ) => {
       const runOrdinals = new Map(
         events.flatMap((event) =>
           event.type === "run.created" || event.type === "run.updated"
@@ -339,15 +346,33 @@ const layerBase: Layer.Layer<
       );
       return Effect.forEach(
         events,
-        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> =>
-          event.type === "turn-item.updated"
+        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
+          if (
+            event.type === "thread.created" &&
+            event.threadId.startsWith(SUPERVISOR_CANDIDATE_PREFIX)
+          ) {
+            return permitsColdCandidateCreate(event.payload, coldCreateCommandId).pipe(
+              Effect.flatMap((allowed) =>
+                allowed
+                  ? Effect.succeed(event)
+                  : Effect.fail(
+                      new EventSinkWriteError({
+                        eventCount: 1,
+                        cause: "Cold Supervisor candidate has no matching custody commit.",
+                      }),
+                    ),
+              ),
+            );
+          }
+          return event.type === "turn-item.updated"
             ? turnItemPositions
                 .normalize(
                   event.payload,
                   event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
                 )
                 .pipe(Effect.map((payload) => ({ ...event, payload })))
-            : Effect.succeed(event),
+            : Effect.succeed(event);
+        },
         { concurrency: 1 },
       );
     };
@@ -656,6 +681,11 @@ const layerBase: Layer.Layer<
             runId === undefined
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+            input.commandType === "thread.create" &&
+              input.events.length === 1 &&
+              input.effects.length === 0
+              ? input.commandId
+              : undefined,
           );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,

@@ -1522,3 +1522,59 @@ it.effect("dispatch records the command outcome and its duration", () =>
     assert.strictEqual((yield* durations).count - durationsBefore, 1);
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect("accepts only one conditional start against an idle thread and replays its receipt", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:conditional-start");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-conditional-start"),
+      threadId,
+      projectId: ProjectId.make("project:conditional-start"),
+      title: "Conditional start",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const commands = ["first", "second"].map((id) => ({
+      type: "message.dispatch" as const,
+      threadId,
+      commandId: CommandId.make(id),
+      messageId: MessageId.make(id),
+      text: id,
+      attachments: [],
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+      dispatchMode: { type: "start_if_idle" as const, expectedRunId: null },
+    }));
+    const results = yield* Effect.forEach(
+      commands,
+      (command) => orchestrator.dispatch(command).pipe(Effect.result),
+      { concurrency: "unbounded" },
+    );
+    const accepted = results.flatMap((result, index) =>
+      Result.isSuccess(result) ? [{ receipt: result.success, command: commands[index]! }] : [],
+    );
+    assert.lengthOf(accepted, 1);
+    const rejection = results.find(Result.isFailure);
+    assert.equal(rejection?.failure._tag, "OrchestratorIdlePreconditionError");
+    const { receipt, command } = accepted[0]!;
+    const replay = yield* orchestrator.dispatch(command);
+    assert.equal(replay.sequence, receipt.sequence);
+    assert.isTrue(replay.replayed);
+    const projection = yield* orchestrator.getThreadProjection(threadId);
+    assert.deepEqual(
+      projection.runs.map((run) => run.userMessageId),
+      [command.messageId],
+    );
+    assert.deepEqual(
+      projection.messages.map((message) => message.id),
+      [command.messageId],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
