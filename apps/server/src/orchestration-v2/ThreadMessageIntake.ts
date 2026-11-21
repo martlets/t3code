@@ -18,6 +18,7 @@ function dispatchWasNotAccepted(
   switch (error._tag) {
     case "OrchestratorCommandRejectedError":
     case "OrchestratorIdlePreconditionError":
+    case "OrchestratorSupervisorStartFencedError":
     case "OrchestratorThreadAlreadyExistsError":
     case "OrchestratorProjectionError":
     case "OrchestratorProviderAdapterError":

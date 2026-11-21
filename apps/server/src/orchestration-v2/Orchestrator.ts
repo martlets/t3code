@@ -124,7 +124,8 @@ import {
   isBufferedProviderNotification,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
-import { EventSinkV2 } from "./EventSink.ts";
+import { EventSinkV2, EventSinkWriteError } from "./EventSink.ts";
+import { SupervisorStartFencedError } from "./SupervisorColdCandidate.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -194,6 +195,18 @@ export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDi
 ) {
   override get message(): string {
     return `Failed to dispatch orchestration command ${this.commandType} (${this.commandId}).`;
+  }
+}
+
+const isEventSinkWriteError = Schema.is(EventSinkWriteError);
+const isSupervisorStartFencedError = Schema.is(SupervisorStartFencedError);
+
+export class OrchestratorSupervisorStartFencedError extends Schema.TaggedError<OrchestratorSupervisorStartFencedError>()(
+  "OrchestratorSupervisorStartFencedError",
+  { commandId: CommandId, threadId: ThreadId },
+) {
+  override get message(): string {
+    return "Supervisor custody is holding this thread's starts.";
   }
 }
 
@@ -316,6 +329,7 @@ export class OrchestratorCommandIdConflictError extends Schema.TaggedError<Orche
 export const OrchestratorV2Error = Schema.Union([
   OrchestratorDispatchError,
   OrchestratorIdlePreconditionError,
+  OrchestratorSupervisorStartFencedError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
   OrchestratorProjectionError,
@@ -2261,7 +2275,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
     (effect, threadId, options?) =>
       effect.pipe(
-        Effect.catch((cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId)),
+        Effect.catch((cause) =>
+          isEventSinkWriteError(cause) && isSupervisorStartFencedError(cause.cause)
+            ? Effect.void
+            : failQueuedRunStart(threadId, cause, options?.queuedRunId),
+        ),
       ),
   );
 
@@ -13467,13 +13485,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
       })
       .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
+        Effect.mapError((cause) =>
+          isSupervisorStartFencedError(cause.cause)
+            ? new OrchestratorSupervisorStartFencedError({
+                commandId: command.commandId,
+                threadId: commandThreadId(command),
+              })
+            : new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause,
+              }),
         ),
       );
 

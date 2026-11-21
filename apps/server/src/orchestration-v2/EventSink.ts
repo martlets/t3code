@@ -24,6 +24,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  guardSupervisorStarts,
   permitsColdCandidateCreate,
   SUPERVISOR_CANDIDATE_PREFIX,
 } from "./SupervisorColdCandidate.ts";
@@ -467,6 +468,7 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(events)
               : events,
           );
+          yield* guardSupervisorStarts(normalized, input.effects);
           const committed = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
@@ -526,6 +528,7 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
+            yield* guardSupervisorStarts(normalized, input.effects ?? []);
             const storedEvents = yield* eventStore.append({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
@@ -591,6 +594,7 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
+          yield* guardSupervisorStarts(normalized, []);
           const storedEvents = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
@@ -630,6 +634,7 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(input.events);
+          yield* guardSupervisorStarts(normalized, []);
           const storedEvents = yield* eventStore.append({ events: normalized });
           const outcomes = yield* applyStoredEvents(storedEvents);
           return { committed: true as const, storedEvents, outcomes };
@@ -685,6 +690,14 @@ const layerBase: Layer.Layer<
               input.events.length === 1 &&
               input.effects.length === 0
               ? input.commandId
+              : undefined,
+          );
+          yield* guardSupervisorStarts(
+            normalized,
+            input.effects,
+            input.commandType === "message.dispatch" ? input.commandId : undefined,
+            input.commandType === "queue.resume" || input.commandType === "queued-run.start"
+              ? input.threadId
               : undefined,
           );
           const storedEvents = yield* eventStore.append({

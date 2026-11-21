@@ -3647,6 +3647,9 @@ export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2Dispatc
 
 export const OrchestrationV2GetThreadProjectionInput = Schema.Struct({
   threadId: ThreadId,
+  supervisorStartFence: Schema.optionalKey(
+    Schema.Struct({ generation: NonNegativeInt, transitionId: Schema.String }),
+  ),
 });
 export type OrchestrationV2GetThreadProjectionInput =
   typeof OrchestrationV2GetThreadProjectionInput.Type;
@@ -3893,7 +3896,7 @@ export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<Orch
     commandType: Schema.String,
     message: Schema.String,
     detail: Schema.optional(Schema.String),
-    rejection: Schema.optional(Schema.Literal("idle-precondition")),
+    rejection: Schema.optional(Schema.Literals(["idle-precondition", "supervisor-start-fenced"])),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

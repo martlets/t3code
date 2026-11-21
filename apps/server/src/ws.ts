@@ -167,7 +167,10 @@ import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodi
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
-import { supervisorCustodyBinding } from "./orchestration-v2/SupervisorColdCandidate.ts";
+import {
+  supervisorCustodyBinding,
+  verifySupervisorStartFence,
+} from "./orchestration-v2/SupervisorColdCandidate.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
@@ -1808,7 +1811,9 @@ export const layerWsRpc = (
           threadResumeCompletionMarker: true,
           threadSnapshotPagination: true,
           conditionalIdleStart: true,
-          ...(supervisorColdCandidate === undefined ? {} : { supervisorColdCandidate }),
+          ...(supervisorColdCandidate === undefined
+            ? {}
+            : { supervisorColdCandidate, supervisorStartFence: supervisorColdCandidate }),
           threadFind: true,
           threadFindProgressive: true,
           secretProviderSettings: true,
@@ -1926,7 +1931,9 @@ export const layerWsRpc = (
                       ...(detail === undefined ? {} : { detail }),
                       ...(cause._tag === "OrchestratorIdlePreconditionError"
                         ? { rejection: "idle-precondition" as const }
-                        : {}),
+                        : cause._tag === "OrchestratorSupervisorStartFencedError"
+                          ? { rejection: "supervisor-start-fenced" as const }
+                          : {}),
                       cause,
                     });
                   }),
@@ -2020,33 +2027,55 @@ export const layerWsRpc = (
             { worktreePath: input.worktreePath },
             "Failed to load the worktree's threads",
           ).pipe(Effect.map(({ threads }) => ({ threadIds: threads.map((thread) => thread.id) }))),
-        [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
-          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-            Effect.andThen(
-              // Bound compatibility snapshots so pre-pagination clients cannot materialize unlimited transcripts.
-              threadManagement
-                .getThreadSnapshotWindow(input.threadId, {
-                  rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
-                })
-                .pipe(
-                  Effect.map(
-                    (snapshot) =>
-                      buildBoundedThreadProjection({
-                        projection: projectThreadProjectionForWire(snapshot.projection),
-                        snapshotSequence: snapshot.snapshotSequence,
-                      }).projection,
-                  ),
-                  Effect.mapError(
-                    (cause) =>
-                      new OrchestrationV2GetThreadProjectionError({
-                        threadId: input.threadId,
-                        message: `Failed to load orchestration V2 thread ${input.threadId}`,
-                        cause,
-                      }),
-                  ),
-                ),
+        [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: Effect.fn("WsRpc.getThreadProjection")(
+          function* (input: import("@t3tools/contracts").OrchestrationV2GetThreadProjectionInput) {
+            yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId });
+            if (input.supervisorStartFence !== undefined) {
+              const fence = input.supervisorStartFence;
+              yield* sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* verifySupervisorStartFence(input.threadId, fence);
+                  const records = yield* threadManagement.getThreadRecords(input.threadId, [
+                    "runs",
+                    "runtimeRequests",
+                  ]);
+                  if (
+                    records.runs.some(
+                      (run) =>
+                        run.completedAt === null ||
+                        !ThreadManagementService.isTerminalRunStatus(run.status),
+                    ) ||
+                    records.runtimeRequests.some((request) => request.status === "pending")
+                  ) {
+                    return yield* new OrchestrationV2GetThreadProjectionError({
+                      threadId: input.threadId,
+                      message: "The fenced Supervisor still has unsettled work.",
+                    });
+                  }
+                }),
+              );
+            }
+            // Bound compatibility snapshots so pre-pagination clients cannot materialize unlimited transcripts.
+            const snapshot = yield* threadManagement.getThreadSnapshotWindow(input.threadId, {
+              rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+            });
+            return buildBoundedThreadProjection({
+              projection: projectThreadProjectionForWire(snapshot.projection),
+              snapshotSequence: snapshot.snapshotSequence,
+            }).projection;
+          },
+          (effect, input) =>
+            effect.pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationV2GetThreadProjectionError({
+                    threadId: input.threadId,
+                    message: `Failed to load orchestration V2 thread ${input.threadId}`,
+                    cause,
+                  }),
+              ),
             ),
-          ),
+        ),
         [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": input.commandId,
