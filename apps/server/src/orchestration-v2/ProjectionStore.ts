@@ -5698,7 +5698,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ...row,
               position,
             }));
+            const runIds = new Set(
+              pageItems
+                .filter((row) => row.sourceThreadId === threadId)
+                .map((row) => row.item.runId),
+            );
+            const requestIds = new Set(
+              pageItems
+                .filter((row) => row.sourceThreadId === threadId && "requestId" in row.item)
+                .map((row) => ("requestId" in row.item ? row.item.requestId : undefined)),
+            );
+            const requestRecords =
+              requestIds.size === 0
+                ? []
+                : (yield* getThreadRecords(threadId, ["runtimeRequests"])).runtimeRequests;
             return {
+              runs: index.records.runs
+                .filter((run) => runIds.has(run.id))
+                .map((run) => ({ id: run.id, status: run.status })),
+              runtimeRequests: requestRecords.filter((request) => requestIds.has(request.id)),
               snapshotSequence,
               items: conversationOnly
                 ? pageItems.filter((row) => isConversationHistoryItem(row.item))

@@ -3804,6 +3804,10 @@ export type OrchestrationV2ThreadBoundedSnapshot = typeof OrchestrationV2ThreadB
 export const OrchestrationV2ThreadHistoryPage = withRecordIdTable(
   Schema.Struct({
     snapshotSequence: NonNegativeInt,
+    runs: Schema.optionalKey(
+      Schema.Array(Schema.Struct({ id: RunId, status: OrchestrationV2RunStatus })),
+    ),
+    runtimeRequests: Schema.optionalKey(Schema.Array(OrchestrationV2RuntimeRequest)),
     items: projectedTurnItemArray(
       OrchestrationV2ProjectedTurnItem,
       OrchestrationV2ProjectedTurnItem.mapFields((fields) => ({

@@ -639,3 +639,41 @@ describe("latestProviderTurnForAttempt", () => {
     expect(latestProviderTurnForAttempt(turns, null)).toBeUndefined();
   });
 });
+
+const encodeHistoryMetadata = Schema.encodeSync(
+  Schema.toCodecJson(OrchestrationV2ThreadHistoryPage),
+);
+
+it("history metadata is optional for old servers and ignored by old clients", () => {
+  const legacyPage = Schema.Struct({
+    snapshotSequence: Schema.Number,
+    items: Schema.Array(Schema.Unknown),
+    nextCursor: Schema.NullOr(Schema.String),
+    hasMoreHistory: Schema.Boolean,
+  });
+  const oldWire = { snapshotSequence: 1, items: [], nextCursor: null, hasMoreHistory: false };
+  const decodeNew = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2ThreadHistoryPage));
+  expect(decodeNew(oldWire).runs).toBeUndefined();
+  const wire = {
+    ...oldWire,
+    runs: [{ id: "run:historical", status: "running" }],
+    runtimeRequests: [
+      {
+        id: "request:historical",
+        nodeId: "node:historical",
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "resolved",
+        responseCapability: { type: "message" },
+        createdAt: DateTime.formatIso(now),
+        resolvedAt: DateTime.formatIso(now),
+      },
+    ],
+  };
+  const decoded = decodeNew(wire);
+  expect(decoded.runs).toEqual(wire.runs);
+  expect(decoded.runtimeRequests?.[0]?.status).toBe("resolved");
+  expect(Schema.decodeSync(legacyPage)(wire)).toEqual(oldWire);
+  expect(encodeHistoryMetadata(decoded)).toEqual(wire);
+});

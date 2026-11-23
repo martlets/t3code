@@ -2019,6 +2019,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         Buffer.byteLength(JSON.stringify(bytePage.items), "utf8"),
         THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes,
       );
+      const localPageRunIds = [
+        ...new Set(
+          bytePage.items
+            .filter((row) => row.sourceThreadId === threadId)
+            .map((row) => row.item.runId),
+        ),
+      ];
+      assert.sameMembers(
+        (bytePage.runs ?? []).map((run) => run.id),
+        localPageRunIds,
+      );
+      assert.isTrue((bytePage.runs ?? []).every((run) => run.status === "completed"));
+      assert.notInclude(
+        (bytePage.runs ?? []).map((run) => run.id),
+        RunId.make("run:bounded-sql-history:1000"),
+      );
       const byteIds = bytePage.items.map((row) => String(row.sourceItemId));
       let byteNext = bytePage.nextCursor;
       for (let pages = 0; byteNext !== null; pages += 1) {
@@ -5907,6 +5923,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]) {
         assert.equal(shell?.visibleItemCount, targetAfterRollback.visibleTurnItems.length);
       }
+      const inheritedAnchor = targetAfterRollback.visibleTurnItems
+        .filter((row) => row.visibility === "inherited")
+        .at(-1)!;
+      const inheritedPage = yield* projectionStore.getThreadHistoryPage(
+        targetThreadId,
+        encodeThreadHistoryCursor({
+          snapshotSequence: 0,
+          sourceThreadId: inheritedAnchor.sourceThreadId,
+          sourceItemId: inheritedAnchor.sourceItemId,
+          position: inheritedAnchor.position,
+          inclusive: true,
+        }),
+      );
+      assert.deepEqual(inheritedPage.runs, []);
+      assert.deepEqual(inheritedPage.runtimeRequests, []);
       const forwardPage = yield* projectionStore.getTimelinePage(targetThreadId, {
         view: "activity",
         limit: 2,
@@ -6839,3 +6870,102 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 });
+
+it.effect("history pages expose native active runs and resolved requests only for local rows", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const threadId = yield* addRolledBackRecoveryCandidate("history-metadata");
+    const foreignThreadId = yield* addRolledBackRecoveryCandidate("history-metadata-foreign");
+    const run = (yield* store.getThreadRecords(threadId, ["runs"])).runs[0]!;
+    const rootNodeId = NodeId.make("node:history-metadata:rolled-back");
+    assert.equal(run.rootNodeId, rootNodeId);
+    const requestId = RuntimeRequestId.make("request:history-metadata");
+    const otherRequestId = RuntimeRequestId.make("request:history-metadata-off-page");
+    for (const id of [requestId, otherRequestId]) {
+      yield* store.apply({
+        id: EventId.make(`event:${id}`),
+        type: "runtime-request.updated",
+        threadId,
+        nodeId: rootNodeId,
+        driver,
+        occurredAt: now,
+        payload: {
+          id,
+          nodeId: rootNodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "resolved",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: now,
+        },
+      });
+    }
+    const itemId = TurnItemId.make("item:history-metadata:question");
+    yield* store.apply({
+      id: EventId.make("event:history-metadata:question"),
+      type: "turn-item.updated",
+      threadId,
+      runId: run.id,
+      nodeId: rootNodeId,
+      driver,
+      occurredAt: now,
+      payload: {
+        id: itemId,
+        threadId,
+        runId: run.id,
+        nodeId: rootNodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        type: "user_input_request",
+        requestId,
+        questions: [],
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      },
+    });
+    const cursor = encodeThreadHistoryCursor({
+      snapshotSequence: 0,
+      sourceThreadId: threadId,
+      sourceItemId: itemId,
+      position: 1,
+      inclusive: true,
+    });
+    for (const status of ["running", "completed"] as const) {
+      yield* store.apply({
+        id: EventId.make(`event:history-metadata:${status}`),
+        type: "run.updated",
+        threadId,
+        runId: run.id,
+        nodeId: rootNodeId,
+        driver,
+        occurredAt: now,
+        payload: { ...run, status, completedAt: status === "completed" ? now : null },
+      });
+      const page = yield* store.getThreadHistoryPage(threadId, cursor, undefined, true);
+      assert.deepEqual(page.runs, [{ id: run.id, status }]);
+      assert.deepEqual(
+        (page.runtimeRequests ?? []).map((request) => [request.id, request.status]),
+        [[requestId, "resolved"]],
+      );
+      assert.notInclude(
+        (page.runtimeRequests ?? []).map((request) => request.id),
+        otherRequestId,
+      );
+      const foreign = (yield* store.getThreadRecords(foreignThreadId, ["runs"])).runs[0]!;
+      assert.notInclude(
+        (page.runs ?? []).map((entry) => entry.id),
+        foreign.id,
+      );
+      assert.isTrue(page.items.some((row) => row.item.status === "completed"));
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
