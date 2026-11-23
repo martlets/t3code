@@ -12,6 +12,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  type ModelSelection,
   type Project,
   type RepositoryIdentity,
   RunId,
@@ -19,6 +20,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -641,7 +643,11 @@ const parentScope: McpInvocationContext.McpInvocationScope = {
 };
 
 /** The laptop's parent thread, mid-turn when its agent delegates. */
-const seedParent = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
+const seedParent = (
+  laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
+  selection: ModelSelection = modelSelection,
+  parentDriver = driver,
+) =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
     const providerThreadId = ProviderThreadId.make("provider-thread:laptop-parent");
@@ -653,7 +659,7 @@ const seedParent = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
       threadId: parentThreadId,
       projectId: ProjectId.make("project:laptop"),
       title: "Laptop parent",
-      modelSelection,
+      modelSelection: selection,
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
@@ -666,17 +672,21 @@ const seedParent = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
           id: EventId.make("event:seed-provider-thread:laptop-parent"),
           type: "provider-thread.updated",
           threadId: parentThreadId,
-          driver,
-          providerInstanceId: instanceId,
+          driver: parentDriver,
+          providerInstanceId: selection.instanceId,
           occurredAt: now,
           payload: {
             id: providerThreadId,
-            driver,
-            providerInstanceId: instanceId,
+            driver: parentDriver,
+            providerInstanceId: selection.instanceId,
             providerSessionId: null,
             appThreadId: parentThreadId,
             ownerNodeId: parentRootNode,
-            nativeThreadRef: { driver, nativeId: "native:laptop-parent", strength: "strong" },
+            nativeThreadRef: {
+              driver: parentDriver,
+              nativeId: "native:laptop-parent",
+              strength: "strong",
+            },
             nativeConversationHeadRef: null,
             status: "active",
             firstRunOrdinal: 1,
@@ -693,8 +703,8 @@ const seedParent = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
           threadId: parentThreadId,
           runId: parentRunId,
           nodeId: parentRootNode,
-          driver,
-          providerInstanceId: instanceId,
+          driver: parentDriver,
+          providerInstanceId: selection.instanceId,
           occurredAt: now,
           payload: {
             id: parentRootNode,
@@ -720,14 +730,14 @@ const seedParent = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
           threadId: parentThreadId,
           runId: parentRunId,
           nodeId: parentRootNode,
-          providerInstanceId: instanceId,
+          providerInstanceId: selection.instanceId,
           occurredAt: now,
           payload: {
             id: parentRunId,
             threadId: parentThreadId,
             ordinal: 1,
-            providerInstanceId: instanceId,
-            modelSelection,
+            providerInstanceId: selection.instanceId,
+            modelSelection: selection,
             providerThreadId,
             userMessageId: MessageId.make("message:seed-user:laptop-parent"),
             rootNodeId: parentRootNode,
@@ -791,6 +801,68 @@ const taskResult = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>, ta
           : undefined,
       ),
     );
+
+it.effect("enforces a remote Codex choice from a Claude parent and keeps replay identity", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      const claude = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-4-8",
+      };
+      yield* seedParent(a, claude, ProviderDriverKind.make("claudeAgent"));
+      const scope = {
+        ...parentScope,
+        thread: { ...parentScope.thread!, providerInstanceId: claude.instanceId },
+      };
+      const request = {
+        task: "Run the suite on the box.",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: "codexHigh",
+          model: "gpt-5.4",
+          options: [
+            { id: "serviceTier", value: "priority" },
+            { id: "reasoningEffort", value: "low" },
+          ],
+        },
+        mode: "async",
+        clientRequestId: "claude-delegates-codex",
+      };
+      const delegated = yield* a.call("delegate_task", request, scope);
+      expect(delegated.isError, JSON.stringify(delegated.content)).toBe(false);
+      expect((yield* Ref.get(thread.launchedWith))?.modelSelection).toEqual({
+        instanceId: "codexHigh",
+        model: "gpt-6.2-sol",
+        options: [
+          { id: "serviceTier", value: "priority" },
+          { id: "reasoningEffort", value: "high" },
+        ],
+      });
+      const replay = yield* a.call("delegate_task", request, scope);
+      expect(replay.structuredContent).toMatchObject({
+        taskId: (delegated.structuredContent as { readonly taskId: string }).taskId,
+      });
+      const parent = yield* a.orchestrator.getThreadProjection(parentThreadId);
+      expect(parent.thread.modelSelection).toEqual(claude);
+      expect(parent.subagents).toHaveLength(1);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.merge(
+        NodeHttpServer.layerTest,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_CODEX_SOL_HIGH: "1" } })),
+      ),
+    ),
+  ),
+);
 
 it.effect("a task delegated to the box wakes the laptop's parent when it ends there", () =>
   Effect.scoped(

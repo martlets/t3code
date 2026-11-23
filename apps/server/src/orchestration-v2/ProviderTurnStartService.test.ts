@@ -22,6 +22,7 @@ import {
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -267,6 +268,12 @@ it.each([
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
+  readonly selectionFixture?: {
+    readonly instanceId: string;
+    readonly driver: string;
+    readonly model: string;
+    readonly options: OrchestrationV2ThreadProjection["runs"][number]["modelSelection"]["options"];
+  };
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
@@ -310,7 +317,9 @@ function makeLocalCommandHarness(input: {
   const providerSessionId = ProviderSessionId.make("new-provider-session");
   const oldProviderThreadId = ProviderThreadId.make("existing-native-provider-thread");
   const oldInstanceId = ProviderInstanceId.make("antigravity-personal");
-  const newInstanceId = ProviderInstanceId.make("codex-personal");
+  const newInstanceId = ProviderInstanceId.make(
+    input.selectionFixture?.instanceId ?? "codex-personal",
+  );
   const checkpointScopeId = CheckpointScopeId.make("scope-native-account-command");
   const messageId = MessageId.make("message-native-account-command");
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
@@ -318,7 +327,13 @@ function makeLocalCommandHarness(input: {
     threadId,
     ordinal: 2,
     providerInstanceId: newInstanceId,
-    modelSelection: { instanceId: newInstanceId, model: "gpt-5.4" },
+    modelSelection: {
+      instanceId: newInstanceId,
+      model: input.selectionFixture?.model ?? "gpt-5.4",
+      ...(input.selectionFixture?.options === undefined
+        ? {}
+        : { options: input.selectionFixture.options }),
+    },
     providerThreadId,
     userMessageId: messageId,
     rootNodeId,
@@ -332,7 +347,7 @@ function makeLocalCommandHarness(input: {
   };
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
-    driver: ProviderDriverKind.make("codex"),
+    driver: ProviderDriverKind.make(input.selectionFixture?.driver ?? "codex"),
     providerInstanceId: newInstanceId,
     providerSessionId,
     appThreadId: threadId,
@@ -985,6 +1000,77 @@ function makeLocalCommandHarness(input: {
     }).pipe(Effect.provide(layer)),
   };
 }
+
+effectIt.effect.each([
+  {
+    instanceId: "codex",
+    driver: "codex",
+    model: "gpt-5.4",
+    options: [{ id: "reasoningEffort", value: "low" }],
+  },
+  {
+    instanceId: "codexHigh",
+    driver: "codex",
+    model: "gpt-6-astra",
+    options: [
+      { id: "serviceTier", value: "priority" },
+      { id: "reasoningEffort", value: "xhigh" },
+    ],
+  },
+  {
+    instanceId: "claudeAgent",
+    driver: "claudeAgent",
+    model: "claude-opus-4-8",
+    options: [
+      { id: "effort", value: "max" },
+      { id: "thinking", value: true },
+    ],
+  },
+  {
+    instanceId: "opencode",
+    driver: "opencode",
+    model: "local/glm",
+    options: [{ id: "variant", value: "balanced" }],
+  },
+])(
+  "applies the configured selection only to a fresh Codex provider request ($instanceId)",
+  (fixture) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Execute this turn",
+        selectionFixture: fixture,
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+      });
+      const before = harness.projection();
+      yield* harness.start;
+      const expected =
+        fixture.driver === "codex"
+          ? {
+              instanceId: fixture.instanceId,
+              model: "gpt-6.2-sol",
+              options: [
+                ...fixture.options.filter((option) => option.id !== "reasoningEffort"),
+                { id: "reasoningEffort", value: "high" },
+              ],
+            }
+          : { instanceId: fixture.instanceId, model: fixture.model, options: fixture.options };
+      expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+      expect(harness.startRootRun.mock.calls[0]?.[0]).toMatchObject({
+        modelSelection: expected,
+        run: { modelSelection: expected },
+      });
+      expect(harness.projection().thread.modelSelection).toEqual(before.thread.modelSelection);
+      expect(harness.projection().runs.find((run) => run.status === "completed")).toEqual(
+        before.runs.find((run) => run.status === "completed"),
+      );
+      yield* harness.start;
+      expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_CODEX_SOL_HIGH: "1" } })),
+      ),
+    ),
+);
 
 effectIt.effect(
   "recovers the local or pushed thread tip, else the current branch, remote default, or detached HEAD",

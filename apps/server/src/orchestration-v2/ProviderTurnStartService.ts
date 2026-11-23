@@ -25,6 +25,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+import { codexSolHighEnabled, codexSolHighSelection } from "./CodexSelectionPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -159,6 +160,7 @@ export const layer: Layer.Layer<
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+    const enforceCodexSolHigh = yield* codexSolHighEnabled.pipe(Effect.orDie);
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
 
     const resolveRecreateBase = Effect.fn("ProviderTurnStartService.resolveRecreateBase")(
@@ -420,6 +422,10 @@ export const layer: Layer.Layer<
           cause: `Run ${runId} is missing its execution projection state.`,
         });
       }
+      const modelSelection =
+        enforceCodexSolHigh && providerThread.driver === "codex"
+          ? codexSolHighSelection(run.modelSelection)
+          : run.modelSelection;
       const settleRunBeforeStart = Effect.fn("orchestrationV2.providerTurnStart.settleBeforeStart")(
         function* (input: {
           readonly signal: string;
@@ -697,7 +703,7 @@ export const layer: Layer.Layer<
             !projection.runs.some((previous) => previous.ordinal < run.ordinal))
             ? { ...projection.thread, runtimeMode: "approval-required" }
             : projection.thread,
-        modelSelection: run.modelSelection,
+        modelSelection,
       });
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
@@ -772,7 +778,7 @@ export const layer: Layer.Layer<
         providerSessions.open({
           threadId: projection.thread.id,
           providerSessionId,
-          modelSelection: run.modelSelection,
+          modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
           ...(existingSessionProjection === undefined
             ? {}
@@ -867,7 +873,7 @@ export const layer: Layer.Layer<
           )?.modelSelection;
         const sameSelection =
           previousSelection === undefined ||
-          modelSelectionsEqual(previousSelection, run.modelSelection);
+          modelSelectionsEqual(previousSelection, modelSelection);
         const sameNativeThread =
           loadedProviderThread.nativeThreadRef?.nativeId ===
           providerThread.nativeThreadRef?.nativeId;
@@ -878,9 +884,9 @@ export const layer: Layer.Layer<
         const reuseTelemetry =
           sameSelection ||
           (previousSelection !== undefined &&
-            session.canReuseContextUsage?.(previousSelection, run.modelSelection) === true);
+            session.canReuseContextUsage?.(previousSelection, modelSelection) === true);
         const knownModelWindow = session.getModelContextWindow?.(
-          run.modelSelection,
+          modelSelection,
           resolvedRuntimePolicy.cwd,
         );
         const handoffUsage = contextUsageForHandoff({
@@ -1130,7 +1136,7 @@ export const layer: Layer.Layer<
                 sourceProviderThread,
                 sourceProviderTurns: sourceProjection.providerTurns,
                 targetThreadId: projection.thread.id,
-                modelSelection: run.modelSelection,
+                modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 ...(sourceProviderTurn === undefined
                   ? {}
@@ -1165,7 +1171,7 @@ export const layer: Layer.Layer<
             session.ensureThread({
               threadId: projection.thread.id,
               title: projection.thread.title,
-              modelSelection: run.modelSelection,
+              modelSelection,
               runtimePolicy: resolvedRuntimePolicy,
               providerSessionId,
               existingProviderThread: { ...providerThread, forkedFrom: null },
@@ -1211,7 +1217,7 @@ export const layer: Layer.Layer<
             session.ensureThread({
               threadId: projection.thread.id,
               title: projection.thread.title,
-              modelSelection: run.modelSelection,
+              modelSelection,
               runtimePolicy: resolvedRuntimePolicy,
               providerSessionId,
               existingProviderThread: providerThread,
@@ -1238,7 +1244,7 @@ export const layer: Layer.Layer<
             : session.resumeThread({
                 providerThread,
                 threadId: projection.thread.id,
-                modelSelection: run.modelSelection,
+                modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
               }),
         );
@@ -1313,7 +1319,7 @@ export const layer: Layer.Layer<
           session.ensureThread({
             threadId: projection.thread.id,
             title: projection.thread.title,
-            modelSelection: run.modelSelection,
+            modelSelection,
             runtimePolicy: resolvedRuntimePolicy,
             providerSessionId,
             // Clear the native ref to force a fresh session while preserving row identity.
@@ -1404,6 +1410,7 @@ export const layer: Layer.Layer<
       };
       const runningRun: OrchestrationV2Run = {
         ...run,
+        modelSelection,
         status: "running",
         startedAt: now,
       };
@@ -1678,7 +1685,7 @@ export const layer: Layer.Layer<
             ? {}
             : { senderThreadId: message.senderThreadId }),
         },
-        modelSelection: run.modelSelection,
+        modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
       });
     });

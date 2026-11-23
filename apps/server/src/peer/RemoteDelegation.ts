@@ -32,6 +32,10 @@ import {
   resolveRuntimeMode,
   taskPrompt,
 } from "../mcp/delegatedTaskModes.ts";
+import {
+  codexSolHighEnabled,
+  codexSolHighSelection,
+} from "../orchestration-v2/CodexSelectionPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -115,6 +119,7 @@ const isFinal = (error: OrchestratorMcpFailure) =>
 
 const make = Effect.gen(function* () {
   const followRetry = yield* FollowRetrySchedule;
+  const enforceCodexSolHigh = yield* codexSolHighEnabled.pipe(Effect.orDie);
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -236,6 +241,16 @@ const make = Effect.gen(function* () {
         (instanceId === inherited.instanceId && model === inherited.model
           ? inherited.options
           : undefined);
+      const requestedSelection = {
+        instanceId,
+        model,
+        ...(options === undefined ? {} : { options }),
+      };
+      // These are the shared Codex instance IDs on linked T3 environments.
+      const modelSelection =
+        enforceCodexSolHigh && (instanceId === "codex" || instanceId === "codexHigh")
+          ? codexSolHighSelection(requestedSelection)
+          : requestedSelection;
       // Modes asked for are checked against this thread. Omitted ones are left
       // to the other side, which inherits this thread's modes capped by the
       // link's access, so a narrower link still takes the task.
@@ -265,7 +280,7 @@ const make = Effect.gen(function* () {
         {
           projectId,
           title: input.title ?? parent.thread.title,
-          modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
+          modelSelection,
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
           ...(interactionMode === undefined ? {} : { interactionMode }),
           message: task,
