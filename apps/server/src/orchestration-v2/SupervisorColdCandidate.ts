@@ -27,6 +27,7 @@ const CommittedCandidate = Schema.fromJsonString(
     pendingBootstrap: Schema.Struct({
       transitionId: Schema.String,
       inventoryDigest: Schema.String,
+      createTitle: Schema.optionalKey(Schema.Literal("Supervisor")),
     }),
     inventoryDigest: Schema.String,
     holder: Schema.Struct({
@@ -213,7 +214,7 @@ export const permitsColdCandidateCreate = Effect.fn("SupervisorColdCandidate.per
       commandId === `supervisor-bootstrap-create:${state.committedTransitionId}` &&
       state.holder.threadId === thread.id &&
       state.holder.projectId === thread.projectId &&
-      thread.title === "Lazerpug Supervisor" &&
+      thread.title === (state.pendingBootstrap.createTitle ?? "Lazerpug Supervisor") &&
       thread.linkOrigin === undefined &&
       thread.delegatedFrom === undefined &&
       thread.runtimeMode === "full-access" &&
