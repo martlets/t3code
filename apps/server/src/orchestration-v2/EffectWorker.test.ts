@@ -635,3 +635,84 @@ it.effect.each(["confirmed", "unconfirmed", "failed"] as const)(
       );
     }),
 );
+
+it.effect.each([
+  {
+    name: "keeps retrying an in-session restart past the last attempt while the provider has not confirmed the stop",
+    sessionTransition: undefined,
+    unresponsive: true,
+    settled: "retry",
+  },
+  {
+    name: "fails a restart on its last attempt when the provider refused the stop",
+    sessionTransition: undefined,
+    unresponsive: false,
+    settled: "fail",
+  },
+  {
+    name: "fails a provider-switch restart on its last attempt even when the stop is unconfirmed",
+    sessionTransition: { type: "detach" } as const,
+    unresponsive: true,
+    settled: "fail",
+  },
+])("$name", ({ sessionTransition, unresponsive, settled }) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const workerId = "worker-restart-unconfirmed-stop";
+    const restart = restartEffect(now, { type: "detach" });
+    const claimedEffect: EffectOutbox.OrchestrationEffectV2 = {
+      ...restart,
+      id: `effect:restart-unconfirmed:${settled}:${sessionTransition?.type ?? "in-session"}`,
+      request: {
+        type: "provider-turn.restart",
+        providerSessionId: oldSessionId,
+        providerThreadId,
+        providerTurnId,
+        interruptedAttemptId: attemptId,
+        runId,
+        ...(sessionTransition === undefined ? {} : { sessionTransition }),
+      },
+      attemptCount: 5,
+      leaseOwner: workerId,
+    };
+    const settlements = yield* Ref.make<ReadonlyArray<string>>([]);
+    const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+      claimNext: () => Effect.succeedSome(claimedEffect),
+      awaitCancellation: () => Effect.never,
+      get: () => Effect.succeedSome(claimedEffect),
+      clearCancellation: () => Effect.void,
+      retry: () =>
+        Ref.update(settlements, (current) => [...current, "retry"]).pipe(Effect.as(true)),
+      fail: () => Ref.update(settlements, (current) => [...current, "fail"]).pipe(Effect.as(true)),
+    });
+    const layerExecutor = Layer.succeed(
+      EffectWorker.OrchestrationEffectExecutorV2,
+      EffectWorker.OrchestrationEffectExecutorV2.of({
+        execute: (effect) =>
+          Effect.fail(
+            new EffectWorker.OrchestrationEffectExecutionError({
+              effectId: effect.id,
+              effectType: effect.request.type,
+              cause: new ProviderTurnControlService.ProviderTurnControlError({
+                threadId,
+                operation: "restart",
+                providerTurnId,
+                ...(unresponsive ? { unresponsive } : {}),
+                cause: unresponsive ? "Timed out." : "The provider refused to stop.",
+              }),
+            }),
+          ),
+      }),
+    );
+    const layerWorker = EffectWorker.layerWithOptions({ workerId }).pipe(
+      Layer.provide(Layer.merge(layerOutbox, layerExecutor)),
+    );
+
+    yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
+      Effect.flatMap((worker) => worker.runOnce),
+      Effect.provide(layerWorker),
+    );
+
+    assert.deepEqual(yield* Ref.get(settlements), [settled]);
+  }),
+);
