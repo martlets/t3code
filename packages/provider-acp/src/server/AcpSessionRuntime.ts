@@ -2347,14 +2347,14 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       return result;
     }).pipe(Effect.timeoutOption(options.cancelTimeout ?? defaultCancelTimeout));
     if (Option.isNone(completed)) {
-      const error = new EffectAcpErrors.AcpTransportError({
-        operation: "call-rpc",
-        method: "session/cancel",
-        detail: "The ACP agent did not finish cancellation. Its process was stopped.",
-        cause: undefined,
+      // Antigravity holds the prompt open past session/cancel while an agent timer is pending.
+      // Killing the agent then orphans the timer: the reloaded session still counts it active
+      // and holds every later prompt open. Leave the agent running; the caller reports the
+      // unconfirmed stop, and Force stop remains the way to end the process.
+      yield* Effect.logWarning("ACP agent has not finished cancellation; leaving it running", {
+        sessionId: started.sessionId,
       });
-      yield* retireRuntime(error);
-      return yield* error;
+      return;
     }
     if (Exit.isFailure(completed.value)) {
       return yield* Effect.failCause(completed.value.cause);

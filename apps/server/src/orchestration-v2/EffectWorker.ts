@@ -56,6 +56,34 @@ function isNonRetryableProviderTurnControlFailure(effectType: string, errorText:
   );
 }
 
+const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
+const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
+
+/**
+ * An in-session restart whose old turn the provider has not confirmed stopping. Antigravity
+ * holds a prompt open until a pending agent timer fires, and failing here would strand the run
+ * in "starting" with nothing left to start it. Keep retrying until the old turn ends or the user
+ * stops the run. Provider switches keep their attempt limit.
+ */
+function isRestartAwaitingProviderStop(
+  effect: EffectOutbox.OrchestrationEffectV2,
+  cause: Cause.Cause<unknown>,
+): boolean {
+  if (
+    effect.request.type !== "provider-turn.restart" ||
+    effect.request.sessionTransition !== undefined
+  ) {
+    return false;
+  }
+  const error = Cause.findErrorOption(cause);
+  return (
+    Option.isSome(error) &&
+    isOrchestrationEffectExecutionError(error.value) &&
+    isProviderTurnControlError(error.value.cause) &&
+    error.value.cause.unresponsive === true
+  );
+}
+
 export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
     effect: EffectOutbox.OrchestrationEffectV2,
@@ -807,18 +835,20 @@ export const layerWithOptions = (
 
           const error = Cause.pretty(exit.cause);
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
+          const awaitingProviderStop = isRestartAwaitingProviderStop(effect, exit.cause);
           yield* Effect.logWarning("Orchestration effect execution failed", {
             effectId: effect.id,
             effectType: effect.request.type,
             attemptCount: effect.attemptCount,
             nonRetryable,
+            awaitingProviderStop,
             error,
           });
           const updated = nonRetryable
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : effect.attemptCount >= maxAttempts
+            : effect.attemptCount >= maxAttempts && !awaitingProviderStop
               ? yield* outbox
                   .fail({ effectId: effect.id, workerId, error })
                   .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
