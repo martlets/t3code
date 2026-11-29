@@ -650,9 +650,15 @@ it.effect.each([
     settled: "fail",
   },
   {
-    name: "fails a provider-switch restart on its last attempt even when the stop is unconfirmed",
+    name: "keeps retrying a provider-switch restart past the last attempt while the provider has not confirmed the stop",
     sessionTransition: { type: "detach" } as const,
     unresponsive: true,
+    settled: "retry",
+  },
+  {
+    name: "fails a provider-switch restart on its last attempt when the provider refused the stop",
+    sessionTransition: { type: "detach" } as const,
+    unresponsive: false,
     settled: "fail",
   },
 ])("$name", ({ sessionTransition, unresponsive, settled }) =>
