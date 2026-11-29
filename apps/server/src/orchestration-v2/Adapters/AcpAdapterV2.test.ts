@@ -283,6 +283,7 @@ function makeMockRuntime(input: {
     | ((runtimeOrdinal: number) => Readonly<Record<string, string>>);
   readonly protocolEvents?: Queue.Queue<EffectAcpProtocol.AcpProtocolLogEvent>;
   readonly cancelBehavior?: AcpSessionRuntime.AcpSessionRuntimeOptions["cancelBehavior"];
+  readonly onCancelTimeout?: AcpSessionRuntime.AcpSessionRuntimeOptions["onCancelTimeout"];
   readonly ownDescendantProcessGroups?: boolean;
   readonly ownDetachedProcessGroup?: boolean;
   readonly processGroupPlatform?: NodeJS.Platform;
@@ -321,6 +322,9 @@ function makeMockRuntime(input: {
         AcpSessionRuntime.layer({
           ...runtimeInput,
           ...(input.cancelBehavior === undefined ? {} : { cancelBehavior: input.cancelBehavior }),
+          ...(input.onCancelTimeout === undefined
+            ? {}
+            : { onCancelTimeout: input.onCancelTimeout }),
           ...(input.ownDetachedProcessGroup === undefined
             ? {}
             : { ownDetachedProcessGroup: input.ownDetachedProcessGroup }),
@@ -5230,7 +5234,7 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
-  it.effect("keeps the agent alive when native ACP cancellation outlasts the cancel timeout", () =>
+  const outlastNativeCancel = (onCancelTimeout: "leave-running" | undefined) =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const path = yield* Path.Path;
@@ -5251,6 +5255,7 @@ describe("AcpAdapterV2", () => {
             environment: { T3_ACP_COMPLETE_FIRST_PROMPT_ON_CANCEL: "1" },
             protocolEvents,
             cancelBehavior: "wait-for-prompt",
+            ...(onCancelTimeout === undefined ? {} : { onCancelTimeout }),
             wrapRuntime: (runtime) => {
               native.current = runtime;
               return runtime;
@@ -5311,11 +5316,20 @@ describe("AcpAdapterV2", () => {
         ),
         Stream.runHead,
       );
+      yield* TestClock.adjust("16 seconds");
+      const finishCancel = yield* native.current
+        .request("_test/finish-cancel", {})
+        .pipe(Effect.exit);
+      yield* Fiber.await(interrupt);
+      return { runtime, providerTurnId, finishCancel };
+    });
+
+  it.effect("keeps the agent alive when native ACP cancellation outlasts the cancel timeout", () =>
+    Effect.gen(function* () {
       // Antigravity holds its prompt open past session/cancel while an agent timer is pending.
       // Stopping the process then orphans that timer and every later prompt stays open.
-      yield* TestClock.adjust("16 seconds");
-      yield* native.current.request("_test/finish-cancel", {});
-      yield* Fiber.await(interrupt);
+      const { runtime, providerTurnId, finishCancel } = yield* outlastNativeCancel("leave-running");
+      assert.isTrue(Exit.isSuccess(finishCancel));
       const terminal = Option.getOrThrow(
         yield* runtime.events.pipe(
           Stream.filter(
@@ -5326,6 +5340,15 @@ describe("AcpAdapterV2", () => {
       );
       assert.equal(terminal.type === "turn.terminal" && terminal.status, "interrupted");
     }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "stops the agent by default when native ACP cancellation outlasts the cancel timeout",
+    () =>
+      Effect.gen(function* () {
+        const { finishCancel } = yield* outlastNativeCancel(undefined);
+        assert.isTrue(Exit.isFailure(finishCancel));
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("cancels pending permission requests while interrupting an ACP turn", () =>

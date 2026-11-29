@@ -60,19 +60,15 @@ const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecuti
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
 
 /**
- * An in-session restart whose old turn the provider has not confirmed stopping. Antigravity
- * holds a prompt open until a pending agent timer fires, and failing here would strand the run
- * in "starting" with nothing left to start it. Keep retrying until the old turn ends or the user
- * stops the run. Provider switches keep their attempt limit.
+ * A restart whose old turn the provider has not confirmed stopping. Antigravity holds a prompt
+ * open until a pending agent timer fires, and failing here would strand the run in "starting"
+ * with nothing left to start it. Keep retrying until the old turn ends or the user stops the run.
  */
 function isRestartAwaitingProviderStop(
   effect: EffectOutbox.OrchestrationEffectV2,
   cause: Cause.Cause<unknown>,
 ): boolean {
-  if (
-    effect.request.type !== "provider-turn.restart" ||
-    effect.request.sessionTransition !== undefined
-  ) {
+  if (effect.request.type !== "provider-turn.restart") {
     return false;
   }
   const error = Cause.findErrorOption(cause);
