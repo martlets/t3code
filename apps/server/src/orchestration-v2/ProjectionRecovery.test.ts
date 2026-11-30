@@ -13,6 +13,7 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -22,6 +23,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Tracer from "effect/Tracer";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1062,4 +1064,674 @@ it.effect("startup ends the provider turn of a native child root it cancels", ()
       "a root startup recovery cancelled left its provider turn running",
     );
   }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+it.effect(
+  "getRunDelegatedCompletionMessage enforces run-scoped ownership without scanning unrelated history",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = yield* createThread("delegated-completion-ownership");
+      const providerThreadId = ProviderThreadId.make("provider-thread:ownership");
+      const parentRunId = yield* createRun(threadId, "completed", {
+        ordinal: 1,
+        delegatedCompletion: {
+          disposition: "open",
+          nextGeneration: 2,
+          delivery: {
+            generation: 1,
+            messageId: MessageId.make("message:recovery:legacy-deliv"),
+            taskIds: [NodeId.make("node:recovery:task-1")],
+          },
+        },
+      });
+      const legacyDeliveryMsgId = MessageId.make("message:recovery:legacy-deliv");
+      const legacySteerMsgId = MessageId.make("message:recovery:legacy-steer");
+      const legacyRoot1 = NodeId.make("node:recovery:legacy-root-1");
+      const legacyRoot2 = NodeId.make("node:recovery:legacy-root-2");
+      const legacyRunId = yield* createRun(threadId, "completed", {
+        ordinal: 2,
+        userMessageId: legacySteerMsgId,
+      });
+      const ownedDeliveryMsgId = MessageId.make("message:recovery:owned-deliv");
+      const ownedSteerMsgId = MessageId.make("message:recovery:owned-steer");
+      const mailboxSteerMsgId = MessageId.make("message:recovery:mailbox-steer");
+      const ownedRunId = yield* createRun(threadId, "completed", {
+        ordinal: 3,
+        userMessageId: ownedSteerMsgId,
+        delegatedCompletionDelivery: {
+          parentRunId,
+          generation: 1,
+          messageId: ownedDeliveryMsgId,
+        },
+      });
+      const directDeliveryMsgId = MessageId.make("message:recovery:direct-deliv");
+      const directRunId = yield* createRun(threadId, "completed", {
+        ordinal: 4,
+        userMessageId: directDeliveryMsgId,
+      });
+      const ordinaryMsgId = MessageId.make("message:recovery:ordinary");
+      const ordinaryRunId = yield* createRun(threadId, "completed", {
+        ordinal: 5,
+        userMessageId: ordinaryMsgId,
+      });
+      const stampedMissingRunId = yield* createRun(threadId, "completed", {
+        ordinal: 6,
+        userMessageId: MessageId.make("message:recovery:stamped-missing-steer"),
+        delegatedCompletionDelivery: {
+          parentRunId,
+          generation: 1,
+          messageId: MessageId.make("message:recovery:stamped-missing-deliv"),
+        },
+      });
+      const piggybackedSteerPromptId = MessageId.make("message:recovery:piggybacked-steer-prompt");
+      const piggybackedSteerMailId = MessageId.make("message:recovery:piggybacked-steer-mail");
+      const piggybackedSteerRoot = NodeId.make("node:recovery:piggybacked-steer-root");
+      const piggybackedSteerRunId = yield* createRun(threadId, "completed", {
+        ordinal: 7,
+        userMessageId: piggybackedSteerPromptId,
+      });
+      const piggybackedPromotedPromptId = MessageId.make(
+        "message:recovery:piggybacked-promoted-prompt",
+      );
+      const piggybackedPromotedMailId = MessageId.make(
+        "message:recovery:piggybacked-promoted-mail",
+      );
+      const piggybackedPromotedRoot = NodeId.make("node:recovery:piggybacked-promoted-root");
+      const piggybackedPromotedRunId = yield* createRun(threadId, "completed", {
+        ordinal: 8,
+        userMessageId: piggybackedPromotedPromptId,
+      });
+      const restartedPiggybackedPromptId = MessageId.make(
+        "message:recovery:restarted-piggybacked-prompt",
+      );
+      const restartedPiggybackedMailId = MessageId.make(
+        "message:recovery:restarted-piggybacked-mail",
+      );
+      const restartedPiggybackedSteerId = MessageId.make(
+        "message:recovery:restarted-piggybacked-steer",
+      );
+      const restartedPiggybackedRoot1 = NodeId.make("node:recovery:restarted-piggybacked-root-1");
+      const restartedPiggybackedRoot2 = NodeId.make("node:recovery:restarted-piggybacked-root-2");
+      const restartedPiggybackedRunId = yield* createRun(threadId, "completed", {
+        ordinal: 9,
+        userMessageId: restartedPiggybackedSteerId,
+      });
+      const restartedInitialPromptId = MessageId.make("message:recovery:restarted-initial-prompt");
+      const restartedInitialMailId = MessageId.make("message:recovery:restarted-initial-mail");
+      const restartedInitialSteerId = MessageId.make("message:recovery:restarted-initial-steer");
+      const restartedInitialRoot1 = NodeId.make("node:recovery:restarted-initial-root-1");
+      const restartedInitialRoot2 = NodeId.make("node:recovery:restarted-initial-root-2");
+      const restartedInitialRunId = yield* createRun(threadId, "completed", {
+        ordinal: 10,
+        userMessageId: restartedInitialSteerId,
+      });
+
+      const putAttempt = (input: {
+        readonly id: string;
+        readonly runId: RunId;
+        readonly attemptOrdinal: number;
+        readonly rootNodeId: NodeId;
+        readonly reason: "initial" | "steering_restart";
+        readonly status: "superseded" | "completed";
+      }) =>
+        projections.apply({
+          id: EventId.make(`event:attempt:${input.id}`),
+          type: "run-attempt.created",
+          threadId,
+          runId: input.runId,
+          nodeId: input.rootNodeId,
+          occurredAt: now,
+          payload: {
+            id: RunAttemptId.make(`attempt:recovery:${input.id}`),
+            runId: input.runId,
+            attemptOrdinal: input.attemptOrdinal,
+            rootNodeId: input.rootNodeId,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerThreadId,
+            providerTurnId: null,
+            reason: input.reason,
+            status: input.status,
+            startedAt: now,
+            completedAt: now,
+          },
+        });
+
+      let turnItemOrdinal = 1;
+      const putUserTurnItem = (input: {
+        readonly id: string;
+        readonly runId: RunId;
+        readonly nodeId: NodeId;
+        readonly messageId: MessageId;
+        readonly inputIntent: "turn_start" | "queued_turn" | "steer" | "promoted_queued_to_steer";
+      }) =>
+        projections.apply({
+          id: EventId.make(`event:item:${input.id}`),
+          type: "turn-item.updated",
+          threadId,
+          runId: input.runId,
+          nodeId: input.nodeId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`item:recovery:${input.id}`),
+            threadId,
+            runId: input.runId,
+            nodeId: input.nodeId,
+            providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: turnItemOrdinal++,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: input.messageId,
+            inputIntent: input.inputIntent,
+            text: `item:${input.messageId}`,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+          },
+        });
+
+      const putMessage = (input: {
+        readonly id: MessageId;
+        readonly runId: RunId;
+        readonly nodeId?: NodeId | null;
+        readonly delegatedCompletion?: {
+          readonly parentRunId: RunId;
+          readonly generation: number;
+          readonly taskIds: ReadonlyArray<NodeId>;
+        };
+      }) =>
+        projections.apply({
+          id: EventId.make(`event:msg:${input.id}`),
+          type: "message.updated",
+          threadId,
+          runId: input.runId,
+          ...(input.nodeId === undefined || input.nodeId === null ? {} : { nodeId: input.nodeId }),
+          occurredAt: now,
+          payload: {
+            id: input.id,
+            threadId,
+            runId: input.runId,
+            nodeId: input.nodeId ?? null,
+            role: "user",
+            text: `msg:${input.id}`,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "server",
+            createdAt: now,
+            updatedAt: now,
+            ...(input.delegatedCompletion === undefined
+              ? {}
+              : { delegatedCompletion: input.delegatedCompletion }),
+          },
+        });
+
+      const sampleDelegatedCompletion = {
+        parentRunId,
+        generation: 1,
+        taskIds: [NodeId.make("node:recovery:task-1")],
+      };
+
+      // Legacy pre-fix steering_restart delivery run (unstamped, initial attempt owns M_deliv).
+      yield* putAttempt({
+        id: "legacy-1",
+        runId: legacyRunId,
+        attemptOrdinal: 1,
+        rootNodeId: legacyRoot1,
+        reason: "initial",
+        status: "superseded",
+      });
+      yield* putAttempt({
+        id: "legacy-2",
+        runId: legacyRunId,
+        attemptOrdinal: 2,
+        rootNodeId: legacyRoot2,
+        reason: "steering_restart",
+        status: "completed",
+      });
+      yield* putMessage({
+        id: legacyDeliveryMsgId,
+        runId: legacyRunId,
+        nodeId: legacyRoot1,
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putMessage({ id: legacySteerMsgId, runId: legacyRunId, nodeId: legacyRoot2 });
+      yield* putUserTurnItem({
+        id: "legacy-steer",
+        runId: legacyRunId,
+        nodeId: legacyRoot2,
+        messageId: legacySteerMsgId,
+        inputIntent: "steer",
+      });
+
+      // Stamped delivery run with rewritten userMessageId and an extra piggybacked mailbox message.
+      yield* putMessage({
+        id: mailboxSteerMsgId,
+        runId: ownedRunId,
+        delegatedCompletion: {
+          parentRunId,
+          generation: 99,
+          taskIds: [NodeId.make("node:recovery:task-other")],
+        },
+      });
+      yield* putMessage({
+        id: ownedDeliveryMsgId,
+        runId: ownedRunId,
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putMessage({ id: ownedSteerMsgId, runId: ownedRunId });
+
+      // Stamped delivery run whose stamped messageId is absent must NOT fall back to another message.
+      yield* putMessage({
+        id: MessageId.make("message:recovery:stamped-missing-piggyback"),
+        runId: stampedMissingRunId,
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+
+      // Direct un-restarted delivery run.
+      yield* putMessage({
+        id: directDeliveryMsgId,
+        runId: directRunId,
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+
+      // Plain ordinary run.
+      yield* putMessage({ id: ordinaryMsgId, runId: ordinaryRunId });
+
+      // Ordinary unstamped user turn carrying a piggybacked mailbox steer (inputIntent: "steer").
+      yield* putAttempt({
+        id: "piggybacked-steer-1",
+        runId: piggybackedSteerRunId,
+        attemptOrdinal: 1,
+        rootNodeId: piggybackedSteerRoot,
+        reason: "initial",
+        status: "completed",
+      });
+      yield* putMessage({
+        id: piggybackedSteerPromptId,
+        runId: piggybackedSteerRunId,
+        nodeId: piggybackedSteerRoot,
+      });
+      yield* putMessage({
+        id: piggybackedSteerMailId,
+        runId: piggybackedSteerRunId,
+        nodeId: piggybackedSteerRoot,
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putUserTurnItem({
+        id: "piggybacked-steer-mail",
+        runId: piggybackedSteerRunId,
+        nodeId: piggybackedSteerRoot,
+        messageId: piggybackedSteerMailId,
+        inputIntent: "steer",
+      });
+
+      // Ordinary unstamped user turn carrying a piggybacked mailbox steer (promoted_queued_to_steer).
+      yield* putAttempt({
+        id: "piggybacked-promoted-1",
+        runId: piggybackedPromotedRunId,
+        attemptOrdinal: 1,
+        rootNodeId: piggybackedPromotedRoot,
+        reason: "initial",
+        status: "completed",
+      });
+      yield* putMessage({
+        id: piggybackedPromotedPromptId,
+        runId: piggybackedPromotedRunId,
+        nodeId: piggybackedPromotedRoot,
+      });
+      yield* putMessage({
+        id: piggybackedPromotedMailId,
+        runId: piggybackedPromotedRunId,
+        nodeId: piggybackedPromotedRoot,
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putUserTurnItem({
+        id: "piggybacked-promoted-mail",
+        runId: piggybackedPromotedRunId,
+        nodeId: piggybackedPromotedRoot,
+        messageId: piggybackedPromotedMailId,
+        inputIntent: "promoted_queued_to_steer",
+      });
+
+      // Ordinary unstamped user turn with a piggybacked mailbox steer that later had a steering_restart.
+      yield* putAttempt({
+        id: "restarted-piggybacked-1",
+        runId: restartedPiggybackedRunId,
+        attemptOrdinal: 1,
+        rootNodeId: restartedPiggybackedRoot1,
+        reason: "initial",
+        status: "superseded",
+      });
+      yield* putAttempt({
+        id: "restarted-piggybacked-2",
+        runId: restartedPiggybackedRunId,
+        attemptOrdinal: 2,
+        rootNodeId: restartedPiggybackedRoot2,
+        reason: "steering_restart",
+        status: "completed",
+      });
+      yield* putMessage({
+        id: restartedPiggybackedPromptId,
+        runId: restartedPiggybackedRunId,
+        nodeId: restartedPiggybackedRoot1,
+      });
+      yield* putMessage({
+        id: restartedPiggybackedMailId,
+        runId: restartedPiggybackedRunId,
+        nodeId: restartedPiggybackedRoot1,
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putMessage({
+        id: restartedPiggybackedSteerId,
+        runId: restartedPiggybackedRunId,
+        nodeId: restartedPiggybackedRoot2,
+      });
+      yield* putUserTurnItem({
+        id: "restarted-piggybacked-mail",
+        runId: restartedPiggybackedRunId,
+        nodeId: restartedPiggybackedRoot1,
+        messageId: restartedPiggybackedMailId,
+        inputIntent: "promoted_queued_to_steer",
+      });
+      yield* putUserTurnItem({
+        id: "restarted-piggybacked-steer",
+        runId: restartedPiggybackedRunId,
+        nodeId: restartedPiggybackedRoot2,
+        messageId: restartedPiggybackedSteerId,
+        inputIntent: "steer",
+      });
+
+      // Ordinary unstamped steering_restarted run whose initial attempt started with a normal
+      // user prompt (turn_start) must reject another delegatedCompletion message on that node.
+      yield* putAttempt({
+        id: "restarted-initial-1",
+        runId: restartedInitialRunId,
+        attemptOrdinal: 1,
+        rootNodeId: restartedInitialRoot1,
+        reason: "initial",
+        status: "superseded",
+      });
+      yield* putAttempt({
+        id: "restarted-initial-2",
+        runId: restartedInitialRunId,
+        attemptOrdinal: 2,
+        rootNodeId: restartedInitialRoot2,
+        reason: "steering_restart",
+        status: "completed",
+      });
+      yield* putMessage({
+        id: restartedInitialPromptId,
+        runId: restartedInitialRunId,
+        nodeId: restartedInitialRoot1,
+      });
+      yield* putUserTurnItem({
+        id: "restarted-initial-prompt",
+        runId: restartedInitialRunId,
+        nodeId: restartedInitialRoot1,
+        messageId: restartedInitialPromptId,
+        inputIntent: "turn_start",
+      });
+      yield* putMessage({
+        id: restartedInitialMailId,
+        runId: restartedInitialRunId,
+        nodeId: restartedInitialRoot1,
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putMessage({
+        id: restartedInitialSteerId,
+        runId: restartedInitialRunId,
+        nodeId: restartedInitialRoot2,
+      });
+
+      // Corrupt unrelated history rows to prove indexed run-scoped lookups skip them.
+      yield* sql`INSERT INTO orchestration_v2_projection_messages
+        (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES ('obsolete-history', ${threadId}, NULL, NULL, 'assistant', 0, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_messages
+        (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES ('obsolete-user-history', ${threadId}, NULL, NULL, 'user', 0, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+
+      assert.equal(
+        (yield* projections.getRunDelegatedCompletionMessage(threadId, legacyRunId))?.id,
+        legacyDeliveryMsgId,
+      );
+      assert.equal(
+        (yield* projections.getRunDelegatedCompletionMessage(threadId, ownedRunId))?.id,
+        ownedDeliveryMsgId,
+      );
+      assert.equal(
+        (yield* projections.getRunDelegatedCompletionMessage(threadId, directRunId))?.id,
+        directDeliveryMsgId,
+      );
+      assert.isUndefined(
+        yield* projections.getRunDelegatedCompletionMessage(threadId, stampedMissingRunId),
+      );
+      assert.isUndefined(
+        yield* projections.getRunDelegatedCompletionMessage(threadId, ordinaryRunId),
+      );
+      assert.isUndefined(
+        yield* projections.getRunDelegatedCompletionMessage(threadId, piggybackedSteerRunId),
+      );
+      assert.isUndefined(
+        yield* projections.getRunDelegatedCompletionMessage(threadId, piggybackedPromotedRunId),
+      );
+      assert.isUndefined(
+        yield* projections.getRunDelegatedCompletionMessage(threadId, restartedPiggybackedRunId),
+      );
+      assert.isUndefined(
+        yield* projections.getRunDelegatedCompletionMessage(threadId, restartedInitialRunId),
+      );
+      assert.include(yield* projections.getRecoveryThreadIds("delegated-completions"), threadId);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "getRunDelegatedCompletionMessage legacy lookup uses the node index and preserves deterministic (createdAt, id) ordering",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = yield* createThread("legacy-query-plan");
+      const providerThreadId = ProviderThreadId.make("provider-thread:recovery:legacy-query-plan");
+
+      const parentRunId = yield* createRun(threadId, "completed", { ordinal: 1 });
+      const legacyRoot1 = NodeId.make("node:recovery:legacy-plan-root-1");
+      const legacyRoot2 = NodeId.make("node:recovery:legacy-plan-root-2");
+      const legacySteerId = MessageId.make("message:recovery:legacy-plan-steer");
+      const legacyRunId = yield* createRun(threadId, "completed", {
+        ordinal: 2,
+        userMessageId: legacySteerId,
+      });
+
+      const sampleDelegatedCompletion = {
+        parentRunId,
+        generation: 1,
+        taskIds: [NodeId.make("node:recovery:legacy-plan-task")],
+      };
+
+      // Seed synthetic multi-message thread history so thread_created_idx would walk hundreds of rows.
+      for (let i = 0; i < 400; i++) {
+        const ts = DateTime.formatIso(DateTime.add(now, { seconds: i }));
+        const id = `message:recovery:legacy-plan-noise:${String(i).padStart(4, "0")}`;
+        yield* sql`INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES (${id}, ${threadId}, ${parentRunId}, ${`node:recovery:legacy-plan-noise:${i}`}, 'user', 0, ${ts}, ${ts}, '{"noise":true}')`;
+      }
+
+      yield* projections.apply({
+        id: EventId.make("event:legacy-plan:attempt-1"),
+        type: "run-attempt.created",
+        threadId,
+        runId: legacyRunId,
+        nodeId: legacyRoot1,
+        occurredAt: now,
+        payload: {
+          id: RunAttemptId.make("attempt:legacy-plan:1"),
+          runId: legacyRunId,
+          attemptOrdinal: 1,
+          rootNodeId: legacyRoot1,
+          providerInstanceId,
+          providerThreadId,
+          providerTurnId: null,
+          reason: "initial",
+          status: "superseded",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:legacy-plan:attempt-2"),
+        type: "run-attempt.created",
+        threadId,
+        runId: legacyRunId,
+        nodeId: legacyRoot2,
+        occurredAt: now,
+        payload: {
+          id: RunAttemptId.make("attempt:legacy-plan:2"),
+          runId: legacyRunId,
+          attemptOrdinal: 2,
+          rootNodeId: legacyRoot2,
+          providerInstanceId,
+          providerThreadId,
+          providerTurnId: null,
+          reason: "steering_restart",
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+
+      const putLegacyMessage = (input: {
+        readonly id: MessageId;
+        readonly nodeId: NodeId;
+        readonly createdAt: DateTime.Utc;
+        readonly delegatedCompletion?: typeof sampleDelegatedCompletion;
+      }) =>
+        projections.apply({
+          id: EventId.make(`event:legacy-plan:msg:${input.id}`),
+          type: "message.updated",
+          threadId,
+          runId: legacyRunId,
+          nodeId: input.nodeId,
+          occurredAt: input.createdAt,
+          payload: {
+            id: input.id,
+            threadId,
+            runId: legacyRunId,
+            nodeId: input.nodeId,
+            role: "user",
+            text: `msg:${input.id}`,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "server",
+            createdAt: input.createdAt,
+            updatedAt: input.createdAt,
+            ...(input.delegatedCompletion === undefined
+              ? {}
+              : { delegatedCompletion: input.delegatedCompletion }),
+          },
+        });
+
+      const laterMsgId = MessageId.make("message:legacy-plan:a-later");
+      const tieMsgBId = MessageId.make("message:legacy-plan:tie-b");
+      const tieMsgAId = MessageId.make("message:legacy-plan:tie-a");
+      const earliestMsgId = MessageId.make("message:legacy-plan:zzz-earliest");
+
+      // Insert out of (createdAt, id) order to verify deterministic TypeScript sorting.
+      yield* putLegacyMessage({
+        id: laterMsgId,
+        nodeId: legacyRoot1,
+        createdAt: DateTime.add(now, { seconds: 20 }),
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putLegacyMessage({
+        id: tieMsgBId,
+        nodeId: legacyRoot1,
+        createdAt: DateTime.add(now, { seconds: 10 }),
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putLegacyMessage({
+        id: tieMsgAId,
+        nodeId: legacyRoot1,
+        createdAt: DateTime.add(now, { seconds: 10 }),
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putLegacyMessage({
+        id: legacySteerId,
+        nodeId: legacyRoot2,
+        createdAt: DateTime.add(now, { seconds: 30 }),
+      });
+
+      const statements: Array<string> = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (endTime, exit) => {
+            end(endTime, exit);
+            const query = span.attributes.get("db.query.text");
+            if (typeof query === "string") statements.push(query);
+          };
+          return span;
+        },
+      });
+
+      const tiedWinner = yield* projections
+        .getRunDelegatedCompletionMessage(threadId, legacyRunId)
+        .pipe(Effect.withTracer(tracer));
+      assert.equal(tiedWinner?.id, tieMsgAId);
+
+      // Verify earlier createdAt beats a lexicographically smaller messageId inserted earlier.
+      yield* putLegacyMessage({
+        id: earliestMsgId,
+        nodeId: legacyRoot1,
+        createdAt: DateTime.add(now, { seconds: 5 }),
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      const earliestWinner = yield* projections.getRunDelegatedCompletionMessage(
+        threadId,
+        legacyRunId,
+      );
+      assert.equal(earliestWinner?.id, earliestMsgId);
+
+      const legacyCandidateQuery = statements.find(
+        (query) =>
+          query.includes("FROM orchestration_v2_projection_messages") &&
+          query.includes("node_id ="),
+      );
+      assert.isDefined(legacyCandidateQuery);
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${legacyCandidateQuery}`,
+      )).map((row) => row.detail);
+      assert.isTrue(
+        plan.some(
+          (detail) =>
+            detail.includes("orchestration_v2_projection_messages_node_idx") &&
+            detail.includes("(node_id=?)"),
+        ),
+        `Expected node index lookup, got: ${plan.join(" | ")}`,
+      );
+      assert.isFalse(
+        plan.some((detail) =>
+          detail.includes("orchestration_v2_projection_messages_thread_created_idx"),
+        ),
+        `Must not walk thread_created_idx, got: ${plan.join(" | ")}`,
+      );
+      assert.isFalse(
+        plan.some((detail) => detail.includes("TEMP B-TREE FOR ORDER BY")),
+        `Must not sort in SQL, got: ${plan.join(" | ")}`,
+      );
+    }).pipe(Effect.provide(layerTest)),
 );

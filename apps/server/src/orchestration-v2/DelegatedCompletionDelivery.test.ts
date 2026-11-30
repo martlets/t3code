@@ -5,6 +5,7 @@ import { assert, it, vi } from "@effect/vitest";
 import {
   CheckpointId,
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   type ModelSelection,
@@ -12,8 +13,13 @@ import {
   type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -24,6 +30,7 @@ import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -40,7 +47,10 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
+import { isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -3247,3 +3257,2745 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
       }),
   );
 });
+
+const steeringRestartCapabilities = {
+  ...CodexProviderCapabilitiesV2,
+  turns: {
+    ...CodexProviderCapabilitiesV2.turns,
+    supportsActiveSteering: false,
+  },
+};
+
+const steeringRestartAdapter = {
+  instanceId: modelSelection.instanceId,
+  driver,
+  getCapabilities: () => Effect.succeed(steeringRestartCapabilities),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+  openSession: (sessionInput) =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const now = yield* DateTime.now;
+      const providerSession: OrchestrationV2ProviderSession = {
+        id: sessionInput.providerSessionId,
+        driver,
+        providerInstanceId: modelSelection.instanceId,
+        status: "ready",
+        cwd: sessionInput.runtimePolicy.cwd ?? "/workspace/steering-restart",
+        model: sessionInput.modelSelection.model,
+        capabilities: steeringRestartCapabilities,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      };
+      return {
+        instanceId: modelSelection.instanceId,
+        driver,
+        providerSessionId: sessionInput.providerSessionId,
+        providerSession,
+        events: Stream.fromQueue(events),
+        ensureThread: (threadInput) =>
+          Effect.gen(function* () {
+            const createdAt = yield* DateTime.now;
+            return {
+              id: ProviderThreadId.make(`provider-thread:${threadInput.threadId}`),
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              providerSessionId: sessionInput.providerSessionId,
+              appThreadId: threadInput.threadId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver,
+                nativeId: `native-thread:${threadInput.threadId}`,
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt,
+              updatedAt: createdAt,
+            } satisfies OrchestrationV2ProviderThread;
+          }),
+        resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+        startTurn: () => Effect.void,
+        steerTurn: () => Effect.void,
+        interruptTurn: () => Effect.void,
+        respondToRuntimeRequest: () => Effect.void,
+        readThreadSnapshot: () => Effect.die("unused readThreadSnapshot"),
+        rollbackThread: () => Effect.die("unused rollbackThread"),
+        forkThread: () => Effect.die("unused forkThread"),
+      } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    }),
+} as ProviderAdapter.ProviderAdapterV2["Service"];
+
+const steeringRestartProviderInstance = {
+  ...providerInstance,
+  orchestrationAdapter: steeringRestartAdapter,
+} satisfies ProviderInstance;
+
+const layerSteeringRestartTest = Layer.mergeAll(
+  RuntimeLayer.layer,
+  RuntimeLayer.layerEventSink,
+  ProjectionStore.layer,
+  ProviderContinuationRequests.layer,
+  ThreadCommandExecutor.layer,
+).pipe(
+  Layer.provideMerge(RuntimeLayer.layerProjectService),
+  Layer.provide(
+    Layer.mock(WorkspacePaths.WorkspacePaths)({
+      normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
+    }),
+  ),
+  Layer.provide(ProviderTurnStartServiceTestkit.layer),
+  Layer.provide(
+    Layer.succeed(ProjectEnrichmentService.ProjectEnrichmentService, {
+      peek: () =>
+        Effect.succeed({
+          repositoryIdentity: null,
+          faviconPath: null,
+          repositoryIdentityResolved: false,
+        }),
+      request: () => Effect.void,
+      readRepositoryIdentity: () => Effect.succeed(null),
+      getAvailable: () =>
+        Effect.succeed({
+          repositoryIdentity: null,
+          faviconPath: null,
+          repositoryIdentityResolved: false,
+        }),
+      invalidate: () => Effect.void,
+      subscribeChanges: Effect.never,
+    }),
+  ),
+  Layer.provide(McpSessionRegistryTestkit.layer),
+  Layer.provide(McpProviderSessions.layer),
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(layerCheckpointStoreTest),
+  Layer.provide(layerServerConfig),
+  Layer.provide(ServerSettings.layerTest()),
+  Layer.provide(
+    Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+      getInstance: (instanceId) =>
+        Effect.succeed(
+          instanceId === steeringRestartProviderInstance.instanceId
+            ? steeringRestartProviderInstance
+            : undefined,
+        ),
+      listInstances: Effect.succeed([steeringRestartProviderInstance]),
+      listUnavailable: Effect.succeed([]),
+      streamChanges: Stream.empty,
+      subscribeChanges: Effect.never,
+    }),
+  ),
+  Layer.provide(layerPlatformTest),
+);
+
+const takeThreadRequest = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    let next = yield* requests.take;
+    while (next.threadId !== threadId) {
+      next = yield* requests.take;
+    }
+    return next;
+  });
+
+let drainSentinelCounter = 0;
+
+const drainThreadRequests = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    drainSentinelCounter += 1;
+    const sentinel = ThreadId.make(`thread:sentinel:${drainSentinelCounter}`);
+    yield* requests.offer({
+      threadId: sentinel,
+      providerThreadId: ProviderThreadId.make("provider-thread:sentinel"),
+      driver,
+      detail: null,
+    });
+    const matched: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+    for (;;) {
+      const next = yield* requests.take;
+      if (next.threadId === sentinel) {
+        return matched;
+      }
+      if (next.threadId === threadId) {
+        matched.push(next);
+      }
+    }
+  });
+
+const activateDeliveryRunForSteering = (input: {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly sessionTag: string;
+  readonly turnOrdinal: number;
+  readonly now: DateTime.Utc;
+}) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const sessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const projection = yield* orchestrator.getThreadProjection(input.threadId);
+    const run = projection.runs.find((candidate) => candidate.id === input.runId)!;
+    const providerThread = projection.providerThreads.find(
+      (candidate) => candidate.id === run.providerThreadId,
+    )!;
+    const sessionId =
+      providerThread.providerSessionId ?? ProviderSessionId.make(`session:${input.sessionTag}`);
+    if (!(yield* sessionManager.isLive(sessionId))) {
+      yield* sessionManager.open({
+        threadId: input.threadId,
+        providerSessionId: sessionId,
+        modelSelection,
+        runtimePolicy: {
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        },
+      });
+    }
+    const turnId = ProviderTurnId.make(
+      `provider-turn:${input.sessionTag}:${input.runId}:${input.turnOrdinal}`,
+    );
+    yield* eventSink.write({
+      commandId: CommandId.make(
+        `command:activate-delivery:${input.sessionTag}:${input.turnOrdinal}`,
+      ),
+      events: [
+        {
+          id: EventId.make(
+            `event:activate-provider-thread:${input.sessionTag}:${input.turnOrdinal}`,
+          ),
+          type: "provider-thread.updated",
+          threadId: input.threadId,
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            ...providerThread,
+            providerSessionId: sessionId,
+            status: "active",
+            updatedAt: input.now,
+          },
+        },
+        {
+          id: EventId.make(`event:activate-run:${input.sessionTag}:${input.turnOrdinal}`),
+          type: "run.updated",
+          threadId: input.threadId,
+          runId: run.id,
+          ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            ...run,
+            status: "running",
+            startedAt: run.startedAt ?? input.now,
+          },
+        },
+        {
+          id: EventId.make(`event:activate-turn:${input.sessionTag}:${input.turnOrdinal}`),
+          type: "provider-turn.updated",
+          threadId: input.threadId,
+          runId: run.id,
+          ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            id: turnId,
+            providerThreadId: providerThread.id,
+            nodeId: run.rootNodeId!,
+            runAttemptId: run.activeAttemptId,
+            nativeTurnRef: {
+              driver,
+              nativeId: `native:${turnId}`,
+              strength: "strong",
+            },
+            ordinal: input.turnOrdinal,
+            status: "running",
+            startedAt: input.now,
+            completedAt: null,
+          },
+        },
+      ],
+    });
+  });
+
+const seedLegacySteeredDeliveryProjection = (input: {
+  readonly name: string;
+  readonly pendingSiblingCount: number;
+  readonly now: DateTime.Utc;
+}) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const threadId = ThreadId.make(`thread:${input.name}`);
+    const projectId = ProjectId.make(`project:${input.name}`);
+    const parentRunId = RunId.make(`run:${input.name}:parent`);
+    const parentRootNodeId = NodeId.make(`node:${input.name}:parent-root`);
+    const claimedTaskId = NodeId.make(`node:${input.name}:task-1`);
+    const pendingTaskIds = Array.from({ length: input.pendingSiblingCount }, (_, index) =>
+      NodeId.make(`node:${input.name}:task-${index + 2}`),
+    );
+    yield* seedParentWithTerminalTask({
+      threadId,
+      projectId,
+      runId: parentRunId,
+      rootNodeId: parentRootNodeId,
+      taskId: claimedTaskId,
+      deliveryState: "claimed",
+      deliveryTaskIds: [claimedTaskId],
+      completionWake: "always",
+      parentRunStatus: "completed",
+      now: input.now,
+    });
+    const seeded = yield* orchestrator.getThreadProjection(threadId);
+    const parentRun = seeded.runs.find((candidate) => candidate.id === parentRunId)!;
+    const providerThreadId = parentRun.providerThreadId!;
+    const deliveryMessageId = parentRun.delegatedCompletion!.delivery!.messageId;
+    const steerMessageId = MessageId.make(`message:${input.name}:steer`);
+    const deliveryRunId = RunId.make(`run:${input.name}:delivery`);
+    const attempt1Id = RunAttemptId.make(`attempt:${input.name}:1`);
+    const attempt2Id = RunAttemptId.make(`attempt:${input.name}:2`);
+    const rootNode1Id = NodeId.make(`node:${input.name}:delivery-root-1`);
+    const rootNode2Id = NodeId.make(`node:${input.name}:delivery-root-2`);
+    // Write with a reconcile command id so the live terminal-run listener is skipped,
+    // reproducing an already-persisted pre-fix row loaded from SQLite on startup.
+    yield* eventSink.write({
+      commandId: reconcileCommandId(input.name),
+      events: [
+        {
+          id: EventId.make(`event:${input.name}:delivery-run`),
+          type: "run.created",
+          threadId,
+          runId: deliveryRunId,
+          nodeId: rootNode2Id,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            id: deliveryRunId,
+            threadId,
+            ordinal: 2,
+            providerInstanceId: modelSelection.instanceId,
+            modelSelection,
+            providerThreadId,
+            userMessageId: steerMessageId,
+            rootNodeId: rootNode2Id,
+            activeAttemptId: attempt2Id,
+            status: "completed",
+            queuePosition: null,
+            requestedAt: input.now,
+            startedAt: input.now,
+            completedAt: input.now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+        {
+          id: EventId.make(`event:${input.name}:attempt-1`),
+          type: "run-attempt.created",
+          threadId,
+          runId: deliveryRunId,
+          nodeId: rootNode1Id,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            id: attempt1Id,
+            runId: deliveryRunId,
+            attemptOrdinal: 1,
+            rootNodeId: rootNode1Id,
+            providerInstanceId: modelSelection.instanceId,
+            providerThreadId,
+            providerTurnId: null,
+            reason: "initial",
+            status: "superseded",
+            startedAt: input.now,
+            completedAt: input.now,
+          },
+        },
+        {
+          id: EventId.make(`event:${input.name}:attempt-2`),
+          type: "run-attempt.created",
+          threadId,
+          runId: deliveryRunId,
+          nodeId: rootNode2Id,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            id: attempt2Id,
+            runId: deliveryRunId,
+            attemptOrdinal: 2,
+            rootNodeId: rootNode2Id,
+            providerInstanceId: modelSelection.instanceId,
+            providerThreadId,
+            providerTurnId: null,
+            reason: "steering_restart",
+            status: "completed",
+            startedAt: input.now,
+            completedAt: input.now,
+          },
+        },
+        {
+          id: EventId.make(`event:${input.name}:delivery-message`),
+          type: "message.updated",
+          threadId,
+          runId: deliveryRunId,
+          nodeId: rootNode1Id,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            id: deliveryMessageId,
+            threadId,
+            runId: deliveryRunId,
+            nodeId: rootNode1Id,
+            role: "user",
+            text: `Delegated task ${claimedTaskId} completed.`,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "server",
+            createdAt: input.now,
+            updatedAt: input.now,
+            delegatedCompletion: {
+              parentRunId,
+              generation: 1,
+              taskIds: [claimedTaskId],
+            },
+          },
+        },
+        {
+          id: EventId.make(`event:${input.name}:steer-message`),
+          type: "message.updated",
+          threadId,
+          runId: deliveryRunId,
+          nodeId: rootNode2Id,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            id: steerMessageId,
+            threadId,
+            runId: deliveryRunId,
+            nodeId: rootNode2Id,
+            role: "user",
+            text: "Peer steering note",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "mcp",
+            createdAt: input.now,
+            updatedAt: input.now,
+          },
+        },
+        {
+          id: EventId.make(`event:${input.name}:steer-turn-item`),
+          type: "turn-item.updated",
+          threadId,
+          runId: deliveryRunId,
+          nodeId: rootNode2Id,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            id: TurnItemId.make(`item:${input.name}:steer`),
+            threadId,
+            runId: deliveryRunId,
+            nodeId: rootNode2Id,
+            providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 200,
+            status: "completed",
+            title: null,
+            startedAt: input.now,
+            completedAt: input.now,
+            updatedAt: input.now,
+            type: "user_message",
+            messageId: steerMessageId,
+            inputIntent: "steer",
+            text: "Peer steering note",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+        },
+        ...pendingTaskIds.map((taskId) => ({
+          id: EventId.make(`event:${input.name}:pending-task:${taskId}`),
+          type: "subagent.updated" as const,
+          threadId,
+          runId: parentRunId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: input.now,
+          payload: {
+            id: taskId,
+            threadId,
+            runId: parentRunId,
+            parentNodeId: parentRootNodeId,
+            origin: "app_owned" as const,
+            createdBy: "agent" as const,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Pending sibling work",
+            title: null,
+            model: null,
+            completionWake: "always" as const,
+            completionDelivery: {
+              state: "pending" as const,
+              observedByRunId: null,
+            },
+            status: "completed" as const,
+            result: "sibling finished",
+            startedAt: input.now,
+            completedAt: input.now,
+            updatedAt: input.now,
+          },
+        })),
+      ],
+    });
+    return {
+      threadId,
+      projectId,
+      parentRunId,
+      parentRootNodeId,
+      claimedTaskId,
+      pendingTaskIds,
+      deliveryMessageId,
+      steerMessageId,
+      deliveryRunId,
+    };
+  });
+
+it.layer(layerSteeringRestartTest)(
+  "delegated completion delivery survives steering_restart",
+  (it) => {
+    it.effect(
+      "steering_restart during 4-sibling fanout settles generation 1 and wakes remaining siblings",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:fanout-steering-restart");
+          const projectId = ProjectId.make("project:fanout-steering-restart");
+          const parentRunId = RunId.make("run:fanout-steering-restart:parent");
+          const parentRootNodeId = NodeId.make("node:fanout-steering-restart:root");
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId: NodeId.make("node:fanout-steering-restart:seed"),
+            deliveryState: "acknowledged",
+            parentRunStatus: "completed",
+            now,
+          });
+          const seededParent = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === parentRunId,
+          )!;
+          yield* eventSink.write({
+            commandId: reconcileCommandId("fanout-reset-generation"),
+            events: [
+              {
+                id: EventId.make("event:fanout-reset-generation"),
+                type: "run.updated",
+                threadId,
+                runId: parentRunId,
+                nodeId: parentRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  ...seededParent,
+                  delegatedCompletion: {
+                    disposition: "open",
+                    nextGeneration: 1,
+                    delivery: null,
+                  },
+                },
+              },
+            ],
+          });
+
+          const children = yield* Effect.forEach([1, 2, 3, 4], (index) =>
+            seedRestartCancelledChild({
+              parentThreadId: threadId,
+              projectId,
+              parentRunId,
+              rootNodeId: parentRootNodeId,
+              name: `fanout-steering-child-${index}`,
+              completionWake: "always",
+              continuationPending: false,
+              now,
+            }),
+          );
+          const [c1, c2, c3, c4] = children as [
+            (typeof children)[number],
+            (typeof children)[number],
+            (typeof children)[number],
+            (typeof children)[number],
+          ];
+
+          const completeChild = (child: (typeof children)[number], tag: string) =>
+            Effect.gen(function* () {
+              const afterSequence = yield* eventSink.latestSequence();
+              yield* eventSink.write({
+                commandId: CommandId.make(`command:complete:${tag}`),
+                events: [
+                  runEvent({
+                    threadId: child.childThreadId,
+                    runId: child.childRunId,
+                    ordinal: 1,
+                    status: "completed",
+                    now,
+                  }),
+                ],
+              });
+              const settled = yield* eventSink
+                .stream({ afterSequence, eventType: "subagent.updated" })
+                .pipe(
+                  Stream.filter(
+                    (stored) =>
+                      stored.event.threadId === threadId &&
+                      stored.event.type === "subagent.updated" &&
+                      stored.event.payload.id === child.taskId &&
+                      stored.event.payload.status === "completed",
+                  ),
+                  Stream.take(1),
+                  Stream.runHead,
+                );
+              assert.isTrue(settled._tag === "Some");
+            });
+
+          // T1 completes -> generation 1 reserved and offered.
+          yield* completeChild(c1, "fanout-t1");
+          const gen1Wake = yield* takeThreadRequest(threadId);
+          assert.equal(gen1Wake.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(gen1Wake.delegatedCompletion?.generation, 1);
+          const gen1Delivery = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === parentRunId,
+          )!.delegatedCompletion!.delivery!;
+          assert.equal(gen1Delivery.generation, 1);
+          assert.deepEqual(gen1Delivery.taskIds, [c1.taskId]);
+
+          // Start delivery run R_deliv for generation 1.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make("command:fanout-dispatch-gen1"),
+            threadId,
+            messageId: gen1Delivery.messageId,
+            text: `Delegated task ${c1.taskId} completed.`,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId,
+              generation: gen1Delivery.generation,
+              taskIds: gen1Delivery.taskIds,
+            },
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const startedDeliveryRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.userMessageId === gen1Delivery.messageId,
+          )!;
+          assert.deepEqual(startedDeliveryRun.delegatedCompletionDelivery, {
+            parentRunId,
+            generation: 1,
+            messageId: gen1Delivery.messageId,
+          });
+
+          // Activate R_deliv and steer it mid-run, triggering steering_restart.
+          yield* activateDeliveryRunForSteering({
+            threadId,
+            runId: startedDeliveryRun.id,
+            sessionTag: "fanout-gen1",
+            turnOrdinal: 1,
+            now,
+          });
+          const steerMessageId = MessageId.make("message:fanout-steer-1");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:fanout-steer-1"),
+            threadId,
+            messageId: steerMessageId,
+            text: "Peer update mid-delivery",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "steer_active", targetRunId: startedDeliveryRun.id },
+          });
+          const steeredRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === startedDeliveryRun.id,
+          )!;
+          assert.equal(steeredRun.userMessageId, steerMessageId);
+          assert.equal(steeredRun.delegatedCompletionDelivery?.messageId, gen1Delivery.messageId);
+
+          // T2 completes while R_deliv is still running -> held pending without competing delivery.
+          yield* completeChild(c2, "fanout-t2");
+          const duringRun = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            duringRun.subagents.find((task) => task.id === c2.taskId)?.completionDelivery?.state,
+            "pending",
+          );
+
+          // Complete R_deliv -> live listener settles generation 1 and advances to generation 2 for T2.
+          const beforeComplete = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            commandId: CommandId.make("command:fanout-complete-delivery-1"),
+            events: [
+              {
+                id: EventId.make("event:fanout-complete-delivery-1"),
+                type: "run.updated",
+                threadId,
+                runId: steeredRun.id,
+                ...(steeredRun.rootNodeId === null ? {} : { nodeId: steeredRun.rootNodeId }),
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  ...steeredRun,
+                  status: "completed",
+                  completedAt: now,
+                },
+              },
+            ],
+          });
+          const advanced = yield* eventSink
+            .stream({ afterSequence: beforeComplete, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === threadId &&
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.id === parentRunId &&
+                  stored.event.payload.delegatedCompletion?.delivery?.generation === 2,
+              ),
+              Stream.take(1),
+              Stream.runHead,
+            );
+          assert.isTrue(advanced._tag === "Some");
+
+          const afterGen1 = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            afterGen1.subagents.find((task) => task.id === c1.taskId)?.completionDelivery?.state,
+            "delivered",
+          );
+          assert.equal(
+            afterGen1.subagents.find((task) => task.id === c2.taskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          const gen2Delivery = afterGen1.runs.find((run) => run.id === parentRunId)!
+            .delegatedCompletion!.delivery!;
+          assert.equal(gen2Delivery.generation, 2);
+          assert.deepEqual(gen2Delivery.taskIds, [c2.taskId]);
+          const gen2Wake = yield* takeThreadRequest(threadId);
+          assert.equal(gen2Wake.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(gen2Wake.delegatedCompletion?.generation, 2);
+          assert.equal(gen2Wake.delegatedCompletion?.messageId, gen2Delivery.messageId);
+
+          // T3 and T4 complete before generation 2 starts -> coalesce cleanly into generation 2 and settle.
+          yield* completeChild(c3, "fanout-t3");
+          yield* completeChild(c4, "fanout-t4");
+          const coalesced = yield* orchestrator.getThreadProjection(threadId);
+          const coalescedDelivery = coalesced.runs.find((run) => run.id === parentRunId)!
+            .delegatedCompletion!.delivery!;
+          assert.equal(coalescedDelivery.generation, 2);
+          assert.deepEqual(coalescedDelivery.taskIds, [c2.taskId, c3.taskId, c4.taskId]);
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make("command:fanout-dispatch-gen2"),
+            threadId,
+            messageId: coalescedDelivery.messageId,
+            text: "Delegated tasks completed.",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId,
+              generation: coalescedDelivery.generation,
+              taskIds: coalescedDelivery.taskIds,
+            },
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const gen2Run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.delegatedCompletionDelivery?.messageId === coalescedDelivery.messageId,
+          )!;
+          const beforeGen2Complete = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            commandId: CommandId.make("command:fanout-complete-delivery-2"),
+            events: [
+              {
+                id: EventId.make("event:fanout-complete-delivery-2"),
+                type: "run.updated",
+                threadId,
+                runId: gen2Run.id,
+                ...(gen2Run.rootNodeId === null ? {} : { nodeId: gen2Run.rootNodeId }),
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: { ...gen2Run, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          const finished = yield* eventSink
+            .stream({ afterSequence: beforeGen2Complete, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === threadId &&
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.id === parentRunId &&
+                  stored.event.payload.delegatedCompletion?.delivery === null,
+              ),
+              Stream.take(1),
+              Stream.runHead,
+            );
+          assert.isTrue(finished._tag === "Some");
+          const finalProjection = yield* orchestrator.getThreadProjection(threadId);
+          for (const taskId of [c1.taskId, c2.taskId, c3.taskId, c4.taskId]) {
+            assert.equal(
+              finalProjection.subagents.find((task) => task.id === taskId)?.completionDelivery
+                ?.state,
+              "delivered",
+            );
+          }
+          assert.isNull(
+            finalProjection.runs.find((run) => run.id === parentRunId)?.delegatedCompletion
+              ?.delivery,
+          );
+        }),
+    );
+
+    it.effect(
+      "multiple steering_restarts (3 attempts) on one delivery run still wake siblings",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:multi-steer-restart");
+          const projectId = ProjectId.make("project:multi-steer-restart");
+          const parentRunId = RunId.make("run:multi-steer-restart:parent");
+          const parentRootNodeId = NodeId.make("node:multi-steer-restart:root");
+          const t1Id = NodeId.make("node:multi-steer-restart:t1");
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId: t1Id,
+            deliveryState: "claimed",
+            deliveryTaskIds: [t1Id],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const t2 = yield* seedRestartCancelledChild({
+            parentThreadId: threadId,
+            projectId,
+            parentRunId,
+            rootNodeId: parentRootNodeId,
+            name: "multi-steer-t2",
+            completionWake: "always",
+            continuationPending: false,
+            now,
+          });
+          const gen1Delivery = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === parentRunId,
+          )!.delegatedCompletion!.delivery!;
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make("command:multi-steer-dispatch-gen1"),
+            threadId,
+            messageId: gen1Delivery.messageId,
+            text: `Delegated task ${t1Id} completed.`,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId,
+              generation: 1,
+              taskIds: [t1Id],
+            },
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const deliveryRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.userMessageId === gen1Delivery.messageId,
+          )!;
+
+          // First steering_restart (attempt 1 -> attempt 2).
+          yield* activateDeliveryRunForSteering({
+            threadId,
+            runId: deliveryRun.id,
+            sessionTag: "multi-steer",
+            turnOrdinal: 1,
+            now,
+          });
+          const steer1 = MessageId.make("message:multi-steer-1");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:multi-steer-1"),
+            threadId,
+            messageId: steer1,
+            text: "First steer",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "steer_active", targetRunId: deliveryRun.id },
+          });
+
+          // Second steering_restart (attempt 2 -> attempt 3).
+          yield* activateDeliveryRunForSteering({
+            threadId,
+            runId: deliveryRun.id,
+            sessionTag: "multi-steer",
+            turnOrdinal: 2,
+            now,
+          });
+          const steer2 = MessageId.make("message:multi-steer-2");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:multi-steer-2"),
+            threadId,
+            messageId: steer2,
+            text: "Second steer",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "steer_active", targetRunId: deliveryRun.id },
+          });
+
+          const afterTwoSteers = yield* orchestrator.getThreadProjection(threadId);
+          const twiceSteered = afterTwoSteers.runs.find((run) => run.id === deliveryRun.id)!;
+          assert.equal(twiceSteered.userMessageId, steer2);
+          assert.equal(twiceSteered.delegatedCompletionDelivery?.messageId, gen1Delivery.messageId);
+          assert.deepEqual(
+            afterTwoSteers.attempts
+              .filter((attempt) => attempt.runId === deliveryRun.id)
+              .map((attempt) => attempt.reason),
+            ["initial", "steering_restart", "steering_restart"],
+          );
+
+          // Complete sibling T2 while attempt 3 is still active.
+          const beforeT2 = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            commandId: CommandId.make("command:multi-steer-t2-complete"),
+            events: [
+              runEvent({
+                threadId: t2.childThreadId,
+                runId: t2.childRunId,
+                ordinal: 1,
+                status: "completed",
+                now,
+              }),
+            ],
+          });
+          yield* eventSink.stream({ afterSequence: beforeT2, eventType: "subagent.updated" }).pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.threadId === threadId &&
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.id === t2.taskId,
+            ),
+            Stream.take(1),
+            Stream.runHead,
+          );
+          yield* drainThreadRequests(threadId);
+
+          // Complete attempt 3 -> settles T1 and wakes T2 in generation 2.
+          const beforeFinish = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            commandId: CommandId.make("command:multi-steer-delivery-complete"),
+            events: [
+              {
+                id: EventId.make("event:multi-steer-delivery-complete"),
+                type: "run.updated",
+                threadId,
+                runId: twiceSteered.id,
+                ...(twiceSteered.rootNodeId === null ? {} : { nodeId: twiceSteered.rootNodeId }),
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: { ...twiceSteered, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          const settled = yield* eventSink
+            .stream({ afterSequence: beforeFinish, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === threadId &&
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.id === parentRunId &&
+                  stored.event.payload.delegatedCompletion?.delivery?.generation === 2,
+              ),
+              Stream.take(1),
+              Stream.runHead,
+            );
+          assert.isTrue(settled._tag === "Some");
+
+          const finalProjection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            finalProjection.subagents.find((task) => task.id === t1Id)?.completionDelivery?.state,
+            "delivered",
+          );
+          assert.equal(
+            finalProjection.subagents.find((task) => task.id === t2.taskId)?.completionDelivery
+              ?.state,
+            "claimed",
+          );
+          const gen2 = finalProjection.runs.find((run) => run.id === parentRunId)!
+            .delegatedCompletion!.delivery!;
+          assert.equal(gen2.generation, 2);
+          assert.deepEqual(gen2.taskIds, [t2.taskId]);
+          const gen2Wake = yield* takeThreadRequest(threadId);
+          assert.equal(gen2Wake.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(gen2Wake.delegatedCompletion?.generation, 2);
+        }),
+    );
+
+    it.effect(
+      "planDelegatedCompletionDelivery self-heals an already-terminal unfinalized delivery run when a sibling completes",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedLegacySteeredDeliveryProjection({
+            name: "self-heal-stale-delivery",
+            pendingSiblingCount: 0,
+            now,
+          });
+          const sibling = yield* seedRestartCancelledChild({
+            parentThreadId: seeded.threadId,
+            projectId: seeded.projectId,
+            parentRunId: seeded.parentRunId,
+            rootNodeId: seeded.parentRootNodeId,
+            name: "self-heal-sibling-t2",
+            completionWake: "always",
+            continuationPending: false,
+            now,
+          });
+          yield* drainThreadRequests(seeded.threadId);
+
+          const beforeComplete = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            commandId: CommandId.make("command:self-heal-t2-complete"),
+            events: [
+              runEvent({
+                threadId: sibling.childThreadId,
+                runId: sibling.childRunId,
+                ordinal: 1,
+                status: "completed",
+                now,
+              }),
+            ],
+          });
+          const healed = yield* eventSink
+            .stream({ afterSequence: beforeComplete, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === seeded.threadId &&
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.id === seeded.parentRunId &&
+                  stored.event.payload.delegatedCompletion?.delivery?.generation === 2,
+              ),
+              Stream.take(1),
+              Stream.runHead,
+            );
+          assert.isTrue(healed._tag === "Some");
+
+          const projection = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.equal(
+            projection.subagents.find((task) => task.id === seeded.claimedTaskId)
+              ?.completionDelivery?.state,
+            "delivered",
+          );
+          assert.equal(
+            projection.subagents.find((task) => task.id === sibling.taskId)?.completionDelivery
+              ?.state,
+            "claimed",
+          );
+          const gen2 = projection.runs.find((run) => run.id === seeded.parentRunId)!
+            .delegatedCompletion!.delivery!;
+          assert.equal(gen2.generation, 2);
+          assert.deepEqual(gen2.taskIds, [sibling.taskId]);
+          const gen2Wake = yield* takeThreadRequest(seeded.threadId);
+          assert.equal(gen2Wake.delegatedCompletion?.parentRunId, seeded.parentRunId);
+          assert.equal(gen2Wake.delegatedCompletion?.generation, 2);
+          assert.equal(gen2Wake.delegatedCompletion?.messageId, gen2.messageId);
+          assert.isEmpty(yield* drainThreadRequests(seeded.threadId));
+        }),
+    );
+
+    it.effect(
+      "startup recovery settles legacy pre-fix steering_restart rows and wakes pending siblings without replaying M_deliv",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedLegacySteeredDeliveryProjection({
+            name: "legacy-recovery-pending",
+            pendingSiblingCount: 2,
+            now,
+          });
+          const before = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.isFalse(isUndeliveredMailboxSteer(before, seeded.deliveryMessageId));
+          yield* drainThreadRequests(seeded.threadId);
+
+          yield* orchestrator.recoverDelegatedTasks;
+
+          const after = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.equal(
+            after.subagents.find((task) => task.id === seeded.claimedTaskId)?.completionDelivery
+              ?.state,
+            "delivered",
+          );
+          for (const pendingId of seeded.pendingTaskIds) {
+            assert.equal(
+              after.subagents.find((task) => task.id === pendingId)?.completionDelivery?.state,
+              "claimed",
+            );
+          }
+          const gen2 = after.runs.find((run) => run.id === seeded.parentRunId)!.delegatedCompletion!
+            .delivery!;
+          assert.equal(gen2.generation, 2);
+          assert.notEqual(gen2.messageId, seeded.deliveryMessageId);
+          assert.deepEqual(gen2.taskIds, seeded.pendingTaskIds);
+
+          const wakes = yield* drainThreadRequests(seeded.threadId);
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, seeded.parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 2);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, gen2.messageId);
+        }),
+    );
+
+    it.effect(
+      "startup recovery settles legacy pre-fix steering_restart rows with 0 pending siblings and emits 0 wakes",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedLegacySteeredDeliveryProjection({
+            name: "legacy-recovery-zero-pending",
+            pendingSiblingCount: 0,
+            now,
+          });
+          const before = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.isFalse(isUndeliveredMailboxSteer(before, seeded.deliveryMessageId));
+          yield* drainThreadRequests(seeded.threadId);
+
+          yield* orchestrator.recoverDelegatedTasks;
+
+          const after = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.equal(
+            after.subagents.find((task) => task.id === seeded.claimedTaskId)?.completionDelivery
+              ?.state,
+            "delivered",
+          );
+          assert.isNull(
+            after.runs.find((run) => run.id === seeded.parentRunId)?.delegatedCompletion?.delivery,
+          );
+          const wakes = yield* drainThreadRequests(seeded.threadId);
+          assert.isEmpty(wakes);
+        }),
+    );
+
+    it.effect(
+      "startup recovery offers generation 2 only once when Pass 1 recovers a completed child on a legacy steering_restart parent",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedLegacySteeredDeliveryProjection({
+            name: "legacy-recovery-cross-pass-child",
+            pendingSiblingCount: 0,
+            now,
+          });
+          const sibling = yield* seedRestartCancelledChild({
+            parentThreadId: seeded.threadId,
+            projectId: seeded.projectId,
+            parentRunId: seeded.parentRunId,
+            rootNodeId: seeded.parentRootNodeId,
+            name: "legacy-recovery-cross-pass-sibling",
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now,
+          });
+          const subagentResultThreadIds =
+            yield* projectionStore.getRecoveryThreadIds("subagent-results");
+          assert.isTrue(subagentResultThreadIds.includes(sibling.childThreadId));
+          const before = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.isNull(before.subagents.find((task) => task.id === sibling.taskId)?.result);
+          yield* drainThreadRequests(seeded.threadId);
+
+          yield* orchestrator.recoverDelegatedTasks;
+
+          const after = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.equal(
+            after.subagents.find((task) => task.id === seeded.claimedTaskId)?.completionDelivery
+              ?.state,
+            "delivered",
+          );
+          assert.equal(
+            after.subagents.find((task) => task.id === sibling.taskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          const gen2 = after.runs.find((run) => run.id === seeded.parentRunId)!.delegatedCompletion!
+            .delivery!;
+          assert.equal(gen2.generation, 2);
+          assert.notEqual(gen2.messageId, seeded.deliveryMessageId);
+          assert.deepEqual(gen2.taskIds, [sibling.taskId]);
+
+          const wakes = yield* drainThreadRequests(seeded.threadId);
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, seeded.parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 2);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, gen2.messageId);
+        }),
+    );
+
+    it.effect(
+      "negative control: genuine active_steering mailbox steer still redelivers when unaccepted",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:mailbox-steer-neg-control");
+          const projectId = ProjectId.make("project:mailbox-steer-neg-control");
+          const parentRunId = RunId.make("run:mailbox-steer-neg-control:parent");
+          const parentRootNodeId = NodeId.make("node:mailbox-steer-neg-control:parent-root");
+          const taskId = NodeId.make("node:mailbox-steer-neg-control:task");
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId,
+            deliveryState: "claimed",
+            deliveryTaskIds: [taskId],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const seeded = yield* orchestrator.getThreadProjection(threadId);
+          const parentRun = seeded.runs.find((run) => run.id === parentRunId)!;
+          const providerThreadId = parentRun.providerThreadId!;
+          const mailboxMessageId = parentRun.delegatedCompletion!.delivery!.messageId;
+          const otherRunId = RunId.make("run:mailbox-steer-neg-control:other");
+          const otherRootNodeId = NodeId.make("node:mailbox-steer-neg-control:other-root");
+          const otherAttemptId = RunAttemptId.make("attempt:mailbox-steer-neg-control:other-1");
+          const origMessageId = MessageId.make("message:mailbox-steer-neg-control:orig");
+
+          // Ordinary run R_other (M_orig) receives an active_steering mailbox message M_mail
+          // (inputIntent: "steer", completionWake: "always") and completes without accept.
+          yield* eventSink.write({
+            commandId: CommandId.make("command:mailbox-neg-setup"),
+            events: [
+              {
+                id: EventId.make("event:mailbox-neg-other-run"),
+                type: "run.created",
+                threadId,
+                runId: otherRunId,
+                nodeId: otherRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: otherRunId,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: origMessageId,
+                  rootNodeId: otherRootNodeId,
+                  activeAttemptId: otherAttemptId,
+                  status: "running",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:mailbox-neg-other-attempt"),
+                type: "run-attempt.created",
+                threadId,
+                runId: otherRunId,
+                nodeId: otherRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: otherAttemptId,
+                  runId: otherRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: otherRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:mailbox-neg-orig-msg"),
+                type: "message.updated",
+                threadId,
+                runId: otherRunId,
+                nodeId: otherRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: origMessageId,
+                  threadId,
+                  runId: otherRunId,
+                  nodeId: otherRootNodeId,
+                  role: "user",
+                  text: "Ordinary user prompt",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:mailbox-neg-mail-msg"),
+                type: "message.updated",
+                threadId,
+                runId: otherRunId,
+                nodeId: otherRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: mailboxMessageId,
+                  threadId,
+                  runId: otherRunId,
+                  nodeId: otherRootNodeId,
+                  role: "user",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [taskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:mailbox-neg-mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: otherRunId,
+                nodeId: otherRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:mailbox-neg-mail"),
+                  threadId,
+                  runId: otherRunId,
+                  nodeId: otherRootNodeId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 201,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: mailboxMessageId,
+                  inputIntent: "steer",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+            ],
+          });
+
+          // Complete R_other without notification.delivery.accept.
+          const otherRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === otherRunId,
+          )!;
+          yield* eventSink.write({
+            commandId: CommandId.make("command:mailbox-neg-complete-other"),
+            events: [
+              {
+                id: EventId.make("event:mailbox-neg-complete-other"),
+                type: "run.updated",
+                threadId,
+                runId: otherRunId,
+                nodeId: otherRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: { ...otherRun, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          yield* drainThreadRequests(threadId);
+
+          // Recovery must NOT settle M_mail's task as delivered; it must detect an undelivered
+          // mailbox steer and re-offer M_mail for queued delivery.
+          yield* orchestrator.recoverDelegatedTasks;
+          const afterRecovery = yield* orchestrator.getThreadProjection(threadId);
+          assert.isTrue(isUndeliveredMailboxSteer(afterRecovery, mailboxMessageId));
+          assert.equal(
+            afterRecovery.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          assert.equal(
+            afterRecovery.runs.find((run) => run.id === parentRunId)?.delegatedCompletion?.delivery
+              ?.messageId,
+            mailboxMessageId,
+          );
+          const wakes = yield* drainThreadRequests(threadId);
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, mailboxMessageId);
+
+          // Re-dispatching M_mail succeeds and creates a dedicated queued delivery run.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make("command:mailbox-neg-redeliver"),
+            threadId,
+            messageId: mailboxMessageId,
+            text: `Delegated task ${taskId} completed.`,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId,
+              generation: 1,
+              taskIds: [taskId],
+            },
+          });
+          const redelivered = yield* orchestrator.getThreadProjection(threadId);
+          const redeliveredRun = redelivered.runs.find(
+            (run) => run.id !== otherRunId && run.userMessageId === mailboxMessageId,
+          );
+          assert.isDefined(redeliveredRun);
+          assert.include(["queued", "starting"], redeliveredRun?.status);
+          assert.equal(redeliveredRun?.delegatedCompletionDelivery?.messageId, mailboxMessageId);
+        }),
+    );
+
+    it.effect(
+      "manual Stop during a steering_restarted delivery run disposes the parent cohort",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:stop-steered-delivery");
+          const projectId = ProjectId.make("project:stop-steered-delivery");
+          const parentRunId = RunId.make("run:stop-steered-delivery:parent");
+          const parentRootNodeId = NodeId.make("node:stop-steered-delivery:root");
+          const taskId = NodeId.make("node:stop-steered-delivery:task");
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId,
+            deliveryState: "claimed",
+            deliveryTaskIds: [taskId],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const delivery = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === parentRunId,
+          )!.delegatedCompletion!.delivery!;
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make("command:stop-steered-dispatch"),
+            threadId,
+            messageId: delivery.messageId,
+            text: `Delegated task ${taskId} completed.`,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId,
+              generation: delivery.generation,
+              taskIds: delivery.taskIds,
+            },
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const deliveryRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.userMessageId === delivery.messageId,
+          )!;
+
+          yield* activateDeliveryRunForSteering({
+            threadId,
+            runId: deliveryRun.id,
+            sessionTag: "stop-steered",
+            turnOrdinal: 1,
+            now,
+          });
+          const steerMessageId = MessageId.make("message:stop-steered-steer");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:stop-steered-steer"),
+            threadId,
+            messageId: steerMessageId,
+            text: "Peer steer before stop",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "steer_active", targetRunId: deliveryRun.id },
+          });
+          const steered = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === deliveryRun.id,
+          )!;
+          assert.equal(steered.userMessageId, steerMessageId);
+          assert.equal(steered.delegatedCompletionDelivery?.messageId, delivery.messageId);
+
+          // Manual Stop (without holdQueue) must still dispose parentRun's cohort.
+          yield* orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make("command:stop-steered-interrupt"),
+            threadId,
+            runId: deliveryRun.id,
+          });
+          const stopped = yield* orchestrator.getThreadProjection(threadId);
+          const parentAfterStop = stopped.runs.find((run) => run.id === parentRunId)!;
+          assert.equal(parentAfterStop.delegatedCompletion?.disposition, "stopped");
+          assert.isNull(parentAfterStop.delegatedCompletion?.delivery);
+          assert.equal(
+            stopped.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
+            "disposed",
+          );
+        }),
+    );
+
+    it.effect(
+      "remote delegated task completion self-heals a terminal pre-fix steered delivery and wakes the remote sibling",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedLegacySteeredDeliveryProjection({
+            name: "remote-self-heal-stale-delivery",
+            pendingSiblingCount: 0,
+            now,
+          });
+          const remoteTaskId = NodeId.make("node:remote-self-heal-stale-delivery:remote-sibling");
+          const remoteTurnItemId = TurnItemId.make(
+            "item:remote-self-heal-stale-delivery:remote-sibling",
+          );
+          const parentRun = (yield* orchestrator.getThreadProjection(seeded.threadId)).runs.find(
+            (run) => run.id === seeded.parentRunId,
+          )!;
+          const remoteChild = {
+            environmentId: EnvironmentId.make("environment:remote-box"),
+            threadId: ThreadId.make("thread:remote-box-sibling"),
+            label: "Remote box",
+          };
+          yield* eventSink.write({
+            commandId: reconcileCommandId("remote-self-heal-seed-sibling"),
+            events: [
+              {
+                id: EventId.make("event:remote-self-heal:node"),
+                type: "node.updated",
+                threadId: seeded.threadId,
+                runId: seeded.parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTaskId,
+                  threadId: seeded.threadId,
+                  runId: seeded.parentRunId,
+                  parentNodeId: parentRun.rootNodeId,
+                  rootNodeId: parentRun.rootNodeId!,
+                  kind: "subagent",
+                  status: "running",
+                  countsForRun: false,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:remote-self-heal:subagent"),
+                type: "subagent.updated",
+                threadId: seeded.threadId,
+                runId: seeded.parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTaskId,
+                  threadId: seeded.threadId,
+                  runId: seeded.parentRunId,
+                  parentNodeId: parentRun.rootNodeId!,
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId: null,
+                  childThreadId: null,
+                  remoteChild,
+                  nativeTaskRef: null,
+                  prompt: "Run remote check",
+                  title: "Remote sibling",
+                  model: modelSelection.model,
+                  completionWake: "always",
+                  status: "running",
+                  result: null,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:remote-self-heal:turn-item"),
+                type: "turn-item.updated",
+                threadId: seeded.threadId,
+                runId: seeded.parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTurnItemId,
+                  threadId: seeded.threadId,
+                  runId: seeded.parentRunId,
+                  nodeId: remoteTaskId,
+                  providerThreadId: parentRun.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 300,
+                  status: "running",
+                  title: "Remote sibling",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                  type: "subagent",
+                  subagentId: remoteTaskId,
+                  origin: "app_owned",
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  childThreadId: null,
+                  remoteChild,
+                  prompt: "Run remote check",
+                  result: null,
+                },
+              },
+            ],
+          });
+          yield* drainThreadRequests(seeded.threadId);
+
+          yield* orchestrator.dispatch({
+            type: "delegated_task.remote.complete",
+            commandId: CommandId.make("command:remote-self-heal-complete"),
+            parentThreadId: seeded.threadId,
+            taskId: remoteTaskId,
+            status: "completed",
+            result: "Remote sibling finished.",
+            stoppedThere: "ran-out",
+          });
+
+          const after = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.equal(
+            after.subagents.find((task) => task.id === seeded.claimedTaskId)?.completionDelivery
+              ?.state,
+            "delivered",
+          );
+          assert.equal(
+            after.subagents.find((task) => task.id === remoteTaskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          const gen2 = after.runs.find((run) => run.id === seeded.parentRunId)!.delegatedCompletion!
+            .delivery!;
+          assert.equal(gen2.generation, 2);
+          assert.notEqual(gen2.messageId, seeded.deliveryMessageId);
+          assert.deepEqual(gen2.taskIds, [remoteTaskId]);
+
+          const wakes = yield* drainThreadRequests(seeded.threadId);
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, seeded.parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 2);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, gen2.messageId);
+        }),
+    );
+
+    it.effect(
+      "terminal settlement of an ordinary turn with a piggybacked mailbox steer performs zero thread-wide cohort reads",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:ordinary-piggyback-read-bound");
+          const projectId = ProjectId.make("project:ordinary-piggyback-read-bound");
+          const parentRunId = RunId.make("run:ordinary-piggyback-read-bound:parent");
+          const parentRootNodeId = NodeId.make("node:ordinary-piggyback-read-bound:parent-root");
+          const taskId = NodeId.make("node:ordinary-piggyback-read-bound:task");
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId,
+            deliveryState: "claimed",
+            deliveryTaskIds: [taskId],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const seeded = yield* orchestrator.getThreadProjection(threadId);
+          const parentRun = seeded.runs.find((run) => run.id === parentRunId)!;
+          const providerThreadId = parentRun.providerThreadId!;
+          const mailboxMessageId = parentRun.delegatedCompletion!.delivery!.messageId;
+
+          // 1. Ordinary unstamped single-attempt run with a piggybacked mailbox steer.
+          const ordinaryRunId = RunId.make("run:ordinary-piggyback-read-bound:ordinary");
+          const ordinaryRootNodeId = NodeId.make(
+            "node:ordinary-piggyback-read-bound:ordinary-root",
+          );
+          const ordinaryAttemptId = RunAttemptId.make(
+            "attempt:ordinary-piggyback-read-bound:ordinary-1",
+          );
+          const ordinaryPromptId = MessageId.make("message:ordinary-piggyback-read-bound:prompt");
+
+          // 2. Ordinary unstamped run with a piggybacked promoted_queued_to_steer mailbox message
+          //    that also underwent a later steering_restart.
+          const restartedRunId = RunId.make("run:ordinary-piggyback-read-bound:restarted");
+          const restartedRoot1 = NodeId.make("node:ordinary-piggyback-read-bound:restarted-root-1");
+          const restartedRoot2 = NodeId.make("node:ordinary-piggyback-read-bound:restarted-root-2");
+          const restartedAttempt1 = RunAttemptId.make(
+            "attempt:ordinary-piggyback-read-bound:restarted-1",
+          );
+          const restartedAttempt2 = RunAttemptId.make(
+            "attempt:ordinary-piggyback-read-bound:restarted-2",
+          );
+          const restartedPromptId = MessageId.make(
+            "message:ordinary-piggyback-read-bound:restarted-prompt",
+          );
+          const restartedMailId = MessageId.make(
+            "message:ordinary-piggyback-read-bound:restarted-mail",
+          );
+          const restartedSteerId = MessageId.make(
+            "message:ordinary-piggyback-read-bound:restarted-steer",
+          );
+
+          yield* eventSink.write({
+            commandId: reconcileCommandId("ordinary-piggyback-read-bound-seed"),
+            events: [
+              {
+                id: EventId.make("event:read-bound:ordinary-run"),
+                type: "run.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryRunId,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: ordinaryPromptId,
+                  rootNodeId: ordinaryRootNodeId,
+                  activeAttemptId: ordinaryAttemptId,
+                  status: "running",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:ordinary-attempt"),
+                type: "run-attempt.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryAttemptId,
+                  runId: ordinaryRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: ordinaryRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:ordinary-prompt"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryPromptId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: "Ordinary user prompt",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:ordinary-mail"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: mailboxMessageId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [taskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:ordinary-mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:read-bound:ordinary-mail"),
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 201,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: mailboxMessageId,
+                  inputIntent: "steer",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-run"),
+                type: "run.created",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot2,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedRunId,
+                  threadId,
+                  ordinal: 3,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: restartedSteerId,
+                  rootNodeId: restartedRoot2,
+                  activeAttemptId: restartedAttempt2,
+                  status: "running",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-attempt-1"),
+                type: "run-attempt.created",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot1,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedAttempt1,
+                  runId: restartedRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: restartedRoot1,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "superseded",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-attempt-2"),
+                type: "run-attempt.created",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot2,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedAttempt2,
+                  runId: restartedRunId,
+                  attemptOrdinal: 2,
+                  rootNodeId: restartedRoot2,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "steering_restart",
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-prompt"),
+                type: "message.updated",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot1,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedPromptId,
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot1,
+                  role: "user",
+                  text: "Ordinary prompt before restart",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-mail"),
+                type: "message.updated",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot1,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedMailId,
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot1,
+                  role: "user",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [taskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-steer"),
+                type: "message.updated",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot2,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedSteerId,
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot2,
+                  role: "user",
+                  text: "Follow-up user steer",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot1,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:read-bound:restarted-mail"),
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot1,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 202,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: restartedMailId,
+                  inputIntent: "promoted_queued_to_steer",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+            ],
+          });
+
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const ordinaryRun = before.runs.find((run) => run.id === ordinaryRunId)!;
+          const restartedRun = before.runs.find((run) => run.id === restartedRunId)!;
+
+          const threadRecordsCalls: Array<ReadonlyArray<string>> = [];
+          const lookupCalls: Array<RunId> = [];
+          const origGetThreadRecords = projections.getThreadRecords;
+          const origGetRunDelegatedCompletionMessage = projections.getRunDelegatedCompletionMessage;
+          const origCanStartQueuedRun = projections.canStartQueuedRun;
+
+          let settledSignal = yield* Deferred.make<void>();
+          const getThreadRecordsSpy = vi
+            .spyOn(projections, "getThreadRecords")
+            .mockImplementation(((targetThreadId, fields, options) => {
+              if (targetThreadId === threadId) {
+                threadRecordsCalls.push([...fields]);
+              }
+              return origGetThreadRecords(targetThreadId, fields, options);
+            }) as typeof projections.getThreadRecords);
+          const lookupSpy = vi
+            .spyOn(projections, "getRunDelegatedCompletionMessage")
+            .mockImplementation((targetThreadId, targetRunId) => {
+              if (targetThreadId === threadId) {
+                lookupCalls.push(targetRunId);
+              }
+              return origGetRunDelegatedCompletionMessage(targetThreadId, targetRunId);
+            });
+          const canStartSpy = vi
+            .spyOn(projections, "canStartQueuedRun")
+            .mockImplementation((targetThreadId) =>
+              origCanStartQueuedRun(targetThreadId).pipe(
+                Effect.tap(() =>
+                  targetThreadId === threadId
+                    ? Deferred.succeed(settledSignal, undefined).pipe(Effect.asVoid)
+                    : Effect.void,
+                ),
+              ),
+            );
+
+          try {
+            // Complete the single-attempt ordinary run with a piggybacked mailbox steer.
+            yield* eventSink.write({
+              commandId: CommandId.make("command:read-bound:complete-ordinary"),
+              events: [
+                {
+                  id: EventId.make("event:read-bound:complete-ordinary"),
+                  type: "run.updated",
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  occurredAt: now,
+                  payload: { ...ordinaryRun, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* Deferred.await(settledSignal);
+            assert.include(lookupCalls, ordinaryRunId);
+            assert.deepEqual(threadRecordsCalls, []);
+
+            // Complete the steering_restarted ordinary run with a piggybacked promoted mailbox steer.
+            settledSignal = yield* Deferred.make<void>();
+            yield* eventSink.write({
+              commandId: CommandId.make("command:read-bound:complete-restarted"),
+              events: [
+                {
+                  id: EventId.make("event:read-bound:complete-restarted"),
+                  type: "run.updated",
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot2,
+                  providerInstanceId: modelSelection.instanceId,
+                  occurredAt: now,
+                  payload: { ...restartedRun, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* Deferred.await(settledSignal);
+            assert.include(lookupCalls, restartedRunId);
+            assert.deepEqual(threadRecordsCalls, []);
+          } finally {
+            getThreadRecordsSpy.mockRestore();
+            lookupSpy.mockRestore();
+            canStartSpy.mockRestore();
+          }
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            after.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
+            "claimed",
+          );
+        }),
+    );
+
+    it.effect(
+      "remote delegated task completion re-offers an unaccepted mailbox steer on an ordinary terminal run",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:remote-unaccepted-mailbox-steer");
+          const projectId = ProjectId.make("project:remote-unaccepted-mailbox-steer");
+          const parentRunId = RunId.make("run:remote-unaccepted-mailbox-steer:parent");
+          const parentRootNodeId = NodeId.make("node:remote-unaccepted-mailbox-steer:parent-root");
+          const claimedTaskId = NodeId.make("node:remote-unaccepted-mailbox-steer:claimed-task");
+          const remoteTaskId = NodeId.make("node:remote-unaccepted-mailbox-steer:remote-sibling");
+          const remoteTurnItemId = TurnItemId.make(
+            "item:remote-unaccepted-mailbox-steer:remote-sibling",
+          );
+          const ordinaryRunId = RunId.make("run:remote-unaccepted-mailbox-steer:ordinary");
+          const ordinaryRootNodeId = NodeId.make(
+            "node:remote-unaccepted-mailbox-steer:ordinary-root",
+          );
+          const ordinaryAttemptId = RunAttemptId.make(
+            "attempt:remote-unaccepted-mailbox-steer:ordinary-1",
+          );
+          const ordinaryPromptId = MessageId.make(
+            "message:remote-unaccepted-mailbox-steer:ordinary-prompt",
+          );
+
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId: claimedTaskId,
+            deliveryState: "claimed",
+            deliveryTaskIds: [claimedTaskId],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const seeded = yield* orchestrator.getThreadProjection(threadId);
+          const parentRun = seeded.runs.find((run) => run.id === parentRunId)!;
+          const providerThreadId = parentRun.providerThreadId!;
+          const mailboxMessageId = parentRun.delegatedCompletion!.delivery!.messageId;
+          const remoteChild = {
+            environmentId: EnvironmentId.make("environment:remote-unaccepted-mailbox-box"),
+            threadId: ThreadId.make("thread:remote-unaccepted-mailbox-child"),
+            label: "Remote mailbox box",
+          };
+
+          yield* eventSink.write({
+            commandId: reconcileCommandId("remote-unaccepted-mailbox-seed"),
+            events: [
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:ordinary-run"),
+                type: "run.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryRunId,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: ordinaryPromptId,
+                  rootNodeId: ordinaryRootNodeId,
+                  activeAttemptId: ordinaryAttemptId,
+                  status: "completed",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:ordinary-attempt"),
+                type: "run-attempt.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryAttemptId,
+                  runId: ordinaryRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: ordinaryRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:ordinary-prompt"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryPromptId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: "Ordinary user turn",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:mail-msg"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: mailboxMessageId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: `Delegated task ${claimedTaskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [claimedTaskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:remote-unaccepted-mailbox:mail"),
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 201,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: mailboxMessageId,
+                  inputIntent: "steer",
+                  text: `Delegated task ${claimedTaskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:remote-node"),
+                type: "node.updated",
+                threadId,
+                runId: parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTaskId,
+                  threadId,
+                  runId: parentRunId,
+                  parentNodeId: parentRootNodeId,
+                  rootNodeId: parentRootNodeId,
+                  kind: "subagent",
+                  status: "running",
+                  countsForRun: false,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:remote-subagent"),
+                type: "subagent.updated",
+                threadId,
+                runId: parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTaskId,
+                  threadId,
+                  runId: parentRunId,
+                  parentNodeId: parentRootNodeId,
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId: null,
+                  childThreadId: null,
+                  remoteChild,
+                  nativeTaskRef: null,
+                  prompt: "Run linked check",
+                  title: "Linked sibling",
+                  model: modelSelection.model,
+                  completionWake: "always",
+                  status: "running",
+                  result: null,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:remote-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTurnItemId,
+                  threadId,
+                  runId: parentRunId,
+                  nodeId: remoteTaskId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 300,
+                  status: "running",
+                  title: "Linked sibling",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                  type: "subagent",
+                  subagentId: remoteTaskId,
+                  origin: "app_owned",
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  childThreadId: null,
+                  remoteChild,
+                  prompt: "Run linked check",
+                  result: null,
+                },
+              },
+            ],
+          });
+          yield* drainThreadRequests(threadId);
+
+          const completeCommand = {
+            type: "delegated_task.remote.complete" as const,
+            commandId: CommandId.make("command:remote-unaccepted-mailbox-complete"),
+            parentThreadId: threadId,
+            taskId: remoteTaskId,
+            status: "completed" as const,
+            result: "Linked sibling finished.",
+            stoppedThere: "ran-out" as const,
+          };
+          yield* orchestrator.dispatch(completeCommand);
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.isTrue(isUndeliveredMailboxSteer(after, mailboxMessageId));
+          assert.equal(
+            after.subagents.find((task) => task.id === claimedTaskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          assert.equal(
+            after.subagents.find((task) => task.id === remoteTaskId)?.completionDelivery?.state,
+            "pending",
+          );
+          const delivery = after.runs.find((run) => run.id === parentRunId)!.delegatedCompletion!
+            .delivery!;
+          assert.equal(delivery.generation, 1);
+          assert.equal(delivery.messageId, mailboxMessageId);
+          assert.deepEqual(delivery.taskIds, [claimedTaskId]);
+
+          const wakes = yield* drainThreadRequests(threadId);
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, mailboxMessageId);
+
+          // Replaying the same receipt does not emit a duplicate wake.
+          const replayed = yield* orchestrator.dispatch(completeCommand);
+          assert.isTrue(replayed.replayed);
+          assert.isEmpty(yield* drainThreadRequests(threadId));
+        }),
+    );
+
+    it.effect(
+      "local delegated task completion re-offers an unaccepted mailbox steer on an ordinary terminal run",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:local-unaccepted-mailbox-steer");
+          const projectId = ProjectId.make("project:local-unaccepted-mailbox-steer");
+          const parentRunId = RunId.make("run:local-unaccepted-mailbox-steer:parent");
+          const parentRootNodeId = NodeId.make("node:local-unaccepted-mailbox-steer:parent-root");
+          const claimedTaskId = NodeId.make("node:local-unaccepted-mailbox-steer:claimed-task");
+          const ordinaryRunId = RunId.make("run:local-unaccepted-mailbox-steer:ordinary");
+          const ordinaryRootNodeId = NodeId.make(
+            "node:local-unaccepted-mailbox-steer:ordinary-root",
+          );
+          const ordinaryAttemptId = RunAttemptId.make(
+            "attempt:local-unaccepted-mailbox-steer:ordinary-1",
+          );
+          const ordinaryPromptId = MessageId.make(
+            "message:local-unaccepted-mailbox-steer:ordinary-prompt",
+          );
+
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId: claimedTaskId,
+            deliveryState: "claimed",
+            deliveryTaskIds: [claimedTaskId],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const seeded = yield* orchestrator.getThreadProjection(threadId);
+          const parentRun = seeded.runs.find((run) => run.id === parentRunId)!;
+          const providerThreadId = parentRun.providerThreadId!;
+          const mailboxMessageId = parentRun.delegatedCompletion!.delivery!.messageId;
+
+          yield* eventSink.write({
+            commandId: reconcileCommandId("local-unaccepted-mailbox-seed"),
+            events: [
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:ordinary-run"),
+                type: "run.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryRunId,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: ordinaryPromptId,
+                  rootNodeId: ordinaryRootNodeId,
+                  activeAttemptId: ordinaryAttemptId,
+                  status: "completed",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:ordinary-attempt"),
+                type: "run-attempt.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryAttemptId,
+                  runId: ordinaryRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: ordinaryRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:ordinary-prompt"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryPromptId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: "Ordinary user turn",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:mail-msg"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: mailboxMessageId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: `Delegated task ${claimedTaskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [claimedTaskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:local-unaccepted-mailbox:mail"),
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 201,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: mailboxMessageId,
+                  inputIntent: "steer",
+                  text: `Delegated task ${claimedTaskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+            ],
+          });
+
+          const sibling = yield* seedRestartCancelledChild({
+            parentThreadId: threadId,
+            projectId,
+            parentRunId,
+            rootNodeId: parentRootNodeId,
+            name: "local-unaccepted-mailbox-sibling",
+            completionWake: "always",
+            continuationPending: false,
+            now,
+          });
+          yield* drainThreadRequests(threadId);
+
+          const beforeComplete = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            commandId: CommandId.make("command:local-unaccepted-mailbox-sibling-complete"),
+            events: [
+              runEvent({
+                threadId: sibling.childThreadId,
+                runId: sibling.childRunId,
+                ordinal: 1,
+                status: "completed",
+                now,
+              }),
+            ],
+          });
+          const finalized = yield* eventSink
+            .stream({ afterSequence: beforeComplete, eventType: "subagent.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === threadId &&
+                  stored.event.type === "subagent.updated" &&
+                  stored.event.payload.id === sibling.taskId &&
+                  stored.event.payload.completionDelivery?.state === "pending",
+              ),
+              Stream.take(1),
+              Stream.runHead,
+            );
+          assert.isTrue(finalized._tag === "Some");
+
+          const wake = yield* takeThreadRequest(threadId);
+          assert.equal(wake.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(wake.delegatedCompletion?.generation, 1);
+          assert.equal(wake.delegatedCompletion?.messageId, mailboxMessageId);
+          assert.isEmpty(yield* drainThreadRequests(threadId));
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.isTrue(isUndeliveredMailboxSteer(after, mailboxMessageId));
+          assert.equal(
+            after.subagents.find((task) => task.id === claimedTaskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          assert.equal(
+            after.subagents.find((task) => task.id === sibling.taskId)?.completionDelivery?.state,
+            "pending",
+          );
+        }),
+    );
+  },
+);

@@ -3,6 +3,7 @@ import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullReq
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { ownedDelegatedCompletionMessage } from "./NotificationMailbox.ts";
 import { makeThreadFind } from "./ThreadFind.ts";
 import type {
   OrchestrationV2SearchThreadInput,
@@ -621,6 +622,10 @@ export interface ProjectionStoreV2Shape {
     },
   ) => Effect.Effect<ProjectionCheckpointRollbackContext, ProjectionStoreV2Error>;
   readonly getRunMessage: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
+  readonly getRunDelegatedCompletionMessage: (
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
@@ -5258,6 +5263,99 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getRunDelegatedCompletionMessage: ProjectionStoreV2Shape["getRunDelegatedCompletionMessage"] =
+      (threadId, runId) =>
+        sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* requireThread(threadId);
+              const runRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId} AND run_id = ${runId}`;
+              if (runRows[0] === undefined) return undefined;
+              const run = yield* decodeRunPayload(runRows[0].payload_json);
+
+              // Stamped post-fix delivery runs own only their recorded delivery messageId.
+              if (run.delegatedCompletionDelivery !== undefined) {
+                const ownedRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ${threadId}
+            AND message_id = ${run.delegatedCompletionDelivery.messageId}
+            AND json_valid(payload_json)
+            AND json_type(payload_json, '$.delegatedCompletion') = 'object'`;
+                return ownedRows[0] === undefined
+                  ? undefined
+                  : yield* decodeMessagePayload(ownedRows[0].payload_json);
+              }
+
+              // Direct un-restarted delivery runs own run.userMessageId when it carries delegatedCompletion.
+              const directRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ${threadId}
+            AND message_id = ${run.userMessageId}
+            AND json_valid(payload_json)
+            AND json_type(payload_json, '$.delegatedCompletion') = 'object'`;
+              if (directRows[0] !== undefined) {
+                return yield* decodeMessagePayload(directRows[0].payload_json);
+              }
+
+              // Legacy pre-fix steering_restart fallback: verify run-scoped initial-attempt
+              // ownership before the caller ever loads thread-wide cohort records.
+              const attemptRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_run_attempts
+          WHERE thread_id = ${threadId} AND run_id = ${runId}
+          ORDER BY attempt_ordinal ASC`;
+              if (attemptRows.length < 2) return undefined;
+              const attempts = yield* decodeRows(decodeRunAttemptPayload, threadId)(attemptRows);
+              const initialAttempt = attempts.find(
+                (attempt) => attempt.attemptOrdinal === 1 && attempt.reason === "initial",
+              );
+              if (
+                initialAttempt === undefined ||
+                !attempts.some((attempt) => attempt.reason === "steering_restart")
+              ) {
+                return undefined;
+              }
+
+              const candidateRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_messages
+          WHERE node_id = ${initialAttempt.rootNodeId}
+            AND run_id = ${runId}
+            AND thread_id = ${threadId}
+            AND json_valid(payload_json)
+            AND json_type(payload_json, '$.delegatedCompletion') = 'object'`;
+              if (candidateRows.length === 0) return undefined;
+              const messages = (yield* decodeRows(
+                decodeMessagePayload,
+                threadId,
+              )(candidateRows)).toSorted((left, right) => {
+                const createdAtDiff =
+                  DateTime.toEpochMillis(left.createdAt) - DateTime.toEpochMillis(right.createdAt);
+                if (createdAtDiff !== 0) {
+                  return createdAtDiff;
+                }
+                return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+              });
+
+              const turnItemRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND run_id = ${runId}
+            AND type = 'user_message'
+          ORDER BY ordinal ASC`;
+              const turnItems = yield* decodeRows(decodeTurnItemPayload, threadId)(turnItemRows);
+
+              return ownedDelegatedCompletionMessage({ messages, attempts, turnItems }, run);
+            }),
+          )
+          .pipe(Effect.mapError(controlReadError(threadId)));
+
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
       sql
         .withTransaction(
@@ -7042,6 +7140,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),
       getRunMessage: readOnReader(getRunMessage),
+      getRunDelegatedCompletionMessage: readOnReader(getRunDelegatedCompletionMessage),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),

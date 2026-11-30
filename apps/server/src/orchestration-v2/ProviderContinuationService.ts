@@ -18,7 +18,8 @@ function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
 }
 
 function currentDelegatedCompletionDelivery(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns">,
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns"> &
+    Partial<Pick<OrchestrationV2ThreadProjection, "attempts" | "turnItems">>,
   completion: NonNullable<
     ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
   >,
@@ -77,12 +78,13 @@ export const layer = Layer.effectDiscard(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
         const projection = yield* threads.getThreadRecords(
           request.threadId,
-          ["messages", "runs", "providerTurns"],
+          ["messages", "runs", "providerTurns", "attempts", "turnItems"],
           {
             messageIds:
               request.delegatedCompletion === undefined
                 ? []
                 : [request.delegatedCompletion.messageId],
+            turnItemTypes: request.delegatedCompletion === undefined ? [] : ["user_message"],
           },
         );
         if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
