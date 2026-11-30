@@ -3,6 +3,7 @@ import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullReq
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { ownedDelegatedCompletionMessage } from "./NotificationMailbox.ts";
 import { makeThreadFind } from "./ThreadFind.ts";
 import type {
   OrchestrationV2SearchThreadInput,
@@ -5268,24 +5269,80 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           .withTransaction(
             Effect.gen(function* () {
               yield* requireThread(threadId);
-              const rows = yield* sql<PayloadRow>`
-          SELECT message.payload_json
-          FROM orchestration_v2_projection_runs AS run
-          JOIN orchestration_v2_projection_messages AS message
-            ON message.thread_id = run.thread_id
-           AND message.run_id = run.run_id
-          WHERE run.thread_id = ${threadId} AND run.run_id = ${runId}
-            AND json_valid(message.payload_json)
-            AND json_type(message.payload_json, '$.delegatedCompletion') = 'object'
-          ORDER BY CASE
-            WHEN message.message_id = json_extract(run.payload_json, '$.delegatedCompletionDelivery.messageId') THEN 0
-            WHEN message.message_id = json_extract(run.payload_json, '$.userMessageId') THEN 1
-            ELSE 2
-          END
-          LIMIT 1`;
-              return rows[0] === undefined
-                ? undefined
-                : yield* decodeMessagePayload(rows[0].payload_json);
+              const runRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId} AND run_id = ${runId}`;
+              if (runRows[0] === undefined) return undefined;
+              const run = yield* decodeRunPayload(runRows[0].payload_json);
+
+              // Stamped post-fix delivery runs own only their recorded delivery messageId.
+              if (run.delegatedCompletionDelivery !== undefined) {
+                const ownedRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ${threadId}
+            AND message_id = ${run.delegatedCompletionDelivery.messageId}
+            AND json_valid(payload_json)
+            AND json_type(payload_json, '$.delegatedCompletion') = 'object'`;
+                return ownedRows[0] === undefined
+                  ? undefined
+                  : yield* decodeMessagePayload(ownedRows[0].payload_json);
+              }
+
+              // Direct un-restarted delivery runs own run.userMessageId when it carries delegatedCompletion.
+              const directRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ${threadId}
+            AND message_id = ${run.userMessageId}
+            AND json_valid(payload_json)
+            AND json_type(payload_json, '$.delegatedCompletion') = 'object'`;
+              if (directRows[0] !== undefined) {
+                return yield* decodeMessagePayload(directRows[0].payload_json);
+              }
+
+              // Legacy pre-fix steering_restart fallback: verify run-scoped initial-attempt
+              // ownership before the caller ever loads thread-wide cohort records.
+              const attemptRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_run_attempts
+          WHERE thread_id = ${threadId} AND run_id = ${runId}
+          ORDER BY attempt_ordinal ASC`;
+              if (attemptRows.length < 2) return undefined;
+              const attempts = yield* decodeRows(decodeRunAttemptPayload, threadId)(attemptRows);
+              const initialAttempt = attempts.find(
+                (attempt) => attempt.attemptOrdinal === 1 && attempt.reason === "initial",
+              );
+              if (
+                initialAttempt === undefined ||
+                !attempts.some((attempt) => attempt.reason === "steering_restart")
+              ) {
+                return undefined;
+              }
+
+              const candidateRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ${threadId}
+            AND run_id = ${runId}
+            AND node_id = ${initialAttempt.rootNodeId}
+            AND json_valid(payload_json)
+            AND json_type(payload_json, '$.delegatedCompletion') = 'object'
+          ORDER BY created_at ASC, message_id ASC`;
+              if (candidateRows.length === 0) return undefined;
+              const messages = yield* decodeRows(decodeMessagePayload, threadId)(candidateRows);
+
+              const turnItemRows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND run_id = ${runId}
+            AND type = 'user_message'
+          ORDER BY ordinal ASC`;
+              const turnItems = yield* decodeRows(decodeTurnItemPayload, threadId)(turnItemRows);
+
+              return ownedDelegatedCompletionMessage({ messages, attempts, turnItems }, run);
             }),
           )
           .pipe(Effect.mapError(controlReadError(threadId)));

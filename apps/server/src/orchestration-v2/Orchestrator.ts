@@ -8162,7 +8162,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.stoppedThere === "stopped" &&
       (command.stopCount ?? 0) !== (task.remoteChild?.stopCount ?? 0)
     )
-      return;
+      return undefined;
     const remoteChild =
       command.stoppedThere === undefined
         ? task.remoteChild
@@ -8173,7 +8173,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (task.result !== null) {
       // A Stop or cancel here that lost the race to the result still owes its stop.
       if (command.stoppedThere === undefined) {
-        return yield* emitRemoteStopOwed(events, command, task, task.remoteChild!);
+        yield* emitRemoteStopOwed(events, command, task, task.remoteChild!);
+        return undefined;
       }
       const owesStop =
         task.status === "cancelled" ||
@@ -8183,7 +8184,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.remoteChild?.stoppedThere === true ||
         (owesStop && command.stoppedThere !== "stopped")
       )
-        return;
+        return undefined;
       const now = yield* DateTime.now;
       yield* emit(
         events,
@@ -8197,7 +8198,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: { ...task, remoteChild, updatedAt: now },
       });
-      return;
+      return undefined;
     }
     const now = yield* DateTime.now;
     const updatedTask: OrchestrationV2Subagent = {
@@ -8284,6 +8285,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } as OrchestrationV2TurnItem,
       });
     }
+    return plan.staleDeliveryRunId;
   });
 
   /**
@@ -8435,7 +8437,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: completionPlan?.task ?? updatedTask,
     });
     if (completionPlan === undefined) {
-      return;
+      return undefined;
     }
     if (completionPlan.parentRun !== undefined) {
       yield* emitEvent({
@@ -8465,6 +8467,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: completionPlan.message,
       });
     }
+    return completionPlan.staleDeliveryRunId;
   });
 
   const dispatchCreatedThreadRecord = Effect.fn("orchestrationV2.dispatch.createdThreadRecord")(
@@ -12111,6 +12114,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentRun: undefined,
         message: undefined,
         offer: false,
+        staleDeliveryRunId: undefined,
       };
     }
     const cohort = input.parentRun?.delegatedCompletion;
@@ -12131,6 +12135,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentRun: undefined,
         message: undefined,
         offer: false,
+        staleDeliveryRunId: undefined,
       };
     }
     // settled_only relies on a blocking wait that ends with the spawning turn; later results need another delivery path.
@@ -12143,6 +12148,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentRun: undefined,
         message: undefined,
         offer: false,
+        staleDeliveryRunId: undefined,
       };
     }
 
@@ -12194,6 +12200,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   updatedAt: input.now,
                 },
           offer: false,
+          staleDeliveryRunId: undefined,
         };
       }
       if (deliveryRun !== undefined) {
@@ -12212,7 +12219,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           parentRun: undefined,
           message: undefined,
           offer: false,
-          ...(staleDeliveryRunId === undefined ? {} : { staleDeliveryRunId }),
+          staleDeliveryRunId,
         };
       }
       const taskIds = Array.from(new Set([...delivery.taskIds, input.task.id]));
@@ -12237,6 +12244,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
         message: undefined,
         offer: true,
+        staleDeliveryRunId: undefined,
       };
     }
 
@@ -12273,6 +12281,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
       message: undefined,
       offer: true,
+      staleDeliveryRunId: undefined,
     };
   });
 
@@ -12573,9 +12582,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ];
       yield* writeSystemEvents(completionEvents, [], { updateDelegatedCompletionOnly: true });
 
-      const staleDeliveryRunId =
-        "staleDeliveryRunId" in completionPlan ? completionPlan.staleDeliveryRunId : undefined;
-      if (staleDeliveryRunId !== undefined) {
+      if (completionPlan.staleDeliveryRunId !== undefined) {
+        const staleDeliveryRunId = completionPlan.staleDeliveryRunId;
         yield* finalizeDelegatedCompletionDelivery(parentThreadId, staleDeliveryRunId);
       } else if (completionPlan.offer && completionPlan.parentRun !== undefined) {
         yield* offerDelegatedCompletionDelivery(parentThreadId, completionPlan.parentRun.id);
@@ -12943,6 +12951,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly reason: string;
       };
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
+      readonly staleDeliveryRunId?: RunId;
     },
     OrchestratorV2Error
   > {
@@ -12961,6 +12970,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       | undefined;
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
+    let staleDeliveryRunId: RunId | undefined;
     switch (command.type) {
       case "thread.create":
         yield* dispatchThreadCreate(command, events);
@@ -13310,13 +13320,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchRemoteDelegatedTaskRequest(command, events);
         break;
       case "delegated_task.remote.complete":
-        yield* dispatchRemoteDelegatedTaskComplete(command, events);
+        staleDeliveryRunId = yield* dispatchRemoteDelegatedTaskComplete(command, events);
         break;
       case "delegated_task.remote.stop":
         yield* dispatchRemoteDelegatedTaskStop(command, events);
         break;
       case "delegated_task.wake-policy":
-        yield* dispatchDelegatedTaskWakePolicy(command, events);
+        staleDeliveryRunId = yield* dispatchDelegatedTaskWakePolicy(command, events);
         break;
       case "delegated_task.completion-delivery.acknowledge":
       case "delegated_task.completion-delivery.dispose":
@@ -13342,6 +13352,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(updateDelegatedCompletionOnlyRunId === undefined
         ? {}
         : { updateDelegatedCompletionOnlyRunId }),
+      ...(staleDeliveryRunId === undefined ? {} : { staleDeliveryRunId }),
     };
   });
 
@@ -13564,7 +13575,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "delegated_task.wake-policy" ||
       command.type === "delegated_task.remote.complete"
     ) {
-      yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId));
+      if (plan.staleDeliveryRunId !== undefined) {
+        yield* mapDispatchError(command)(
+          finalizeDelegatedCompletionDelivery(command.parentThreadId, plan.staleDeliveryRunId),
+        );
+      } else {
+        yield* mapDispatchError(command)(
+          offerDelegatedCompletionDeliveries(command.parentThreadId),
+        );
+      }
     }
 
     return {

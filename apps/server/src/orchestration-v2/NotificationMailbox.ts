@@ -50,21 +50,27 @@ export function ownedDelegatedCompletionMessage(
   ) {
     return undefined;
   }
-  const steeredMessageIds = new Set(
-    projection.turnItems.flatMap((item) =>
-      item.type === "user_message" &&
-      item.runId === run.id &&
-      (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer")
-        ? [item.messageId]
-        : [],
-    ),
-  );
+  const steeredMessageIds = new Set<MessageId>();
+  let initialInputMessageId: MessageId | undefined;
+  for (const item of projection.turnItems) {
+    if (item.type !== "user_message" || item.runId !== run.id) continue;
+    if (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer") {
+      steeredMessageIds.add(item.messageId);
+    } else if (
+      (item.inputIntent === "turn_start" || item.inputIntent === "queued_turn") &&
+      (item.nodeId === null || item.nodeId === initialAttempt.rootNodeId) &&
+      initialInputMessageId === undefined
+    ) {
+      initialInputMessageId = item.messageId;
+    }
+  }
   return projection.messages.find(
     (candidate) =>
       candidate.runId === run.id &&
       candidate.delegatedCompletion !== undefined &&
       candidate.nodeId === initialAttempt.rootNodeId &&
-      !steeredMessageIds.has(candidate.id),
+      !steeredMessageIds.has(candidate.id) &&
+      (initialInputMessageId === undefined || candidate.id === initialInputMessageId),
   );
 }
 

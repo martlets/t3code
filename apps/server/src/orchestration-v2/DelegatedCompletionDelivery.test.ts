@@ -5,6 +5,7 @@ import { assert, it, vi } from "@effect/vitest";
 import {
   CheckpointId,
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   type ModelSelection,
@@ -48,6 +49,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import { isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
@@ -3336,6 +3338,7 @@ const steeringRestartProviderInstance = {
 const layerSteeringRestartTest = Layer.mergeAll(
   RuntimeLayer.layer,
   RuntimeLayer.layerEventSink,
+  ProjectionStore.layer,
   ProviderContinuationRequests.layer,
   ThreadCommandExecutor.layer,
 ).pipe(
@@ -4757,6 +4760,636 @@ it.layer(layerSteeringRestartTest)(
           assert.equal(
             stopped.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
             "disposed",
+          );
+        }),
+    );
+
+    it.effect(
+      "remote delegated task completion self-heals a terminal pre-fix steered delivery and wakes the remote sibling",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedLegacySteeredDeliveryProjection({
+            name: "remote-self-heal-stale-delivery",
+            pendingSiblingCount: 0,
+            now,
+          });
+          const remoteTaskId = NodeId.make("node:remote-self-heal-stale-delivery:remote-sibling");
+          const remoteTurnItemId = TurnItemId.make(
+            "item:remote-self-heal-stale-delivery:remote-sibling",
+          );
+          const parentRun = (yield* orchestrator.getThreadProjection(seeded.threadId)).runs.find(
+            (run) => run.id === seeded.parentRunId,
+          )!;
+          const remoteChild = {
+            environmentId: EnvironmentId.make("environment:remote-box"),
+            threadId: ThreadId.make("thread:remote-box-sibling"),
+            label: "Remote box",
+          };
+          yield* eventSink.write({
+            commandId: reconcileCommandId("remote-self-heal-seed-sibling"),
+            events: [
+              {
+                id: EventId.make("event:remote-self-heal:node"),
+                type: "node.updated",
+                threadId: seeded.threadId,
+                runId: seeded.parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTaskId,
+                  threadId: seeded.threadId,
+                  runId: seeded.parentRunId,
+                  parentNodeId: parentRun.rootNodeId,
+                  rootNodeId: parentRun.rootNodeId!,
+                  kind: "subagent",
+                  status: "running",
+                  countsForRun: false,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:remote-self-heal:subagent"),
+                type: "subagent.updated",
+                threadId: seeded.threadId,
+                runId: seeded.parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTaskId,
+                  threadId: seeded.threadId,
+                  runId: seeded.parentRunId,
+                  parentNodeId: parentRun.rootNodeId!,
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId: null,
+                  childThreadId: null,
+                  remoteChild,
+                  nativeTaskRef: null,
+                  prompt: "Run remote check",
+                  title: "Remote sibling",
+                  model: modelSelection.model,
+                  completionWake: "always",
+                  status: "running",
+                  result: null,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:remote-self-heal:turn-item"),
+                type: "turn-item.updated",
+                threadId: seeded.threadId,
+                runId: seeded.parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTurnItemId,
+                  threadId: seeded.threadId,
+                  runId: seeded.parentRunId,
+                  nodeId: remoteTaskId,
+                  providerThreadId: parentRun.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 300,
+                  status: "running",
+                  title: "Remote sibling",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                  type: "subagent",
+                  subagentId: remoteTaskId,
+                  origin: "app_owned",
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  childThreadId: null,
+                  remoteChild,
+                  prompt: "Run remote check",
+                  result: null,
+                },
+              },
+            ],
+          });
+          yield* drainThreadRequests(seeded.threadId);
+
+          yield* orchestrator.dispatch({
+            type: "delegated_task.remote.complete",
+            commandId: CommandId.make("command:remote-self-heal-complete"),
+            parentThreadId: seeded.threadId,
+            taskId: remoteTaskId,
+            status: "completed",
+            result: "Remote sibling finished.",
+            stoppedThere: "ran-out",
+          });
+
+          const after = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.equal(
+            after.subagents.find((task) => task.id === seeded.claimedTaskId)?.completionDelivery
+              ?.state,
+            "delivered",
+          );
+          assert.equal(
+            after.subagents.find((task) => task.id === remoteTaskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          const gen2 = after.runs.find((run) => run.id === seeded.parentRunId)!.delegatedCompletion!
+            .delivery!;
+          assert.equal(gen2.generation, 2);
+          assert.notEqual(gen2.messageId, seeded.deliveryMessageId);
+          assert.deepEqual(gen2.taskIds, [remoteTaskId]);
+
+          const wakes = yield* drainThreadRequests(seeded.threadId);
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, seeded.parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 2);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, gen2.messageId);
+        }),
+    );
+
+    it.effect(
+      "terminal settlement of an ordinary turn with a piggybacked mailbox steer performs zero thread-wide cohort reads",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:ordinary-piggyback-read-bound");
+          const projectId = ProjectId.make("project:ordinary-piggyback-read-bound");
+          const parentRunId = RunId.make("run:ordinary-piggyback-read-bound:parent");
+          const parentRootNodeId = NodeId.make("node:ordinary-piggyback-read-bound:parent-root");
+          const taskId = NodeId.make("node:ordinary-piggyback-read-bound:task");
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId,
+            deliveryState: "claimed",
+            deliveryTaskIds: [taskId],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const seeded = yield* orchestrator.getThreadProjection(threadId);
+          const parentRun = seeded.runs.find((run) => run.id === parentRunId)!;
+          const providerThreadId = parentRun.providerThreadId!;
+          const mailboxMessageId = parentRun.delegatedCompletion!.delivery!.messageId;
+
+          // 1. Ordinary unstamped single-attempt run with a piggybacked mailbox steer.
+          const ordinaryRunId = RunId.make("run:ordinary-piggyback-read-bound:ordinary");
+          const ordinaryRootNodeId = NodeId.make(
+            "node:ordinary-piggyback-read-bound:ordinary-root",
+          );
+          const ordinaryAttemptId = RunAttemptId.make(
+            "attempt:ordinary-piggyback-read-bound:ordinary-1",
+          );
+          const ordinaryPromptId = MessageId.make("message:ordinary-piggyback-read-bound:prompt");
+
+          // 2. Ordinary unstamped run with a piggybacked promoted_queued_to_steer mailbox message
+          //    that also underwent a later steering_restart.
+          const restartedRunId = RunId.make("run:ordinary-piggyback-read-bound:restarted");
+          const restartedRoot1 = NodeId.make("node:ordinary-piggyback-read-bound:restarted-root-1");
+          const restartedRoot2 = NodeId.make("node:ordinary-piggyback-read-bound:restarted-root-2");
+          const restartedAttempt1 = RunAttemptId.make(
+            "attempt:ordinary-piggyback-read-bound:restarted-1",
+          );
+          const restartedAttempt2 = RunAttemptId.make(
+            "attempt:ordinary-piggyback-read-bound:restarted-2",
+          );
+          const restartedPromptId = MessageId.make(
+            "message:ordinary-piggyback-read-bound:restarted-prompt",
+          );
+          const restartedMailId = MessageId.make(
+            "message:ordinary-piggyback-read-bound:restarted-mail",
+          );
+          const restartedSteerId = MessageId.make(
+            "message:ordinary-piggyback-read-bound:restarted-steer",
+          );
+
+          yield* eventSink.write({
+            commandId: reconcileCommandId("ordinary-piggyback-read-bound-seed"),
+            events: [
+              {
+                id: EventId.make("event:read-bound:ordinary-run"),
+                type: "run.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryRunId,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: ordinaryPromptId,
+                  rootNodeId: ordinaryRootNodeId,
+                  activeAttemptId: ordinaryAttemptId,
+                  status: "running",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:ordinary-attempt"),
+                type: "run-attempt.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryAttemptId,
+                  runId: ordinaryRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: ordinaryRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:ordinary-prompt"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryPromptId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: "Ordinary user prompt",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:ordinary-mail"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: mailboxMessageId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [taskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:ordinary-mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:read-bound:ordinary-mail"),
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 201,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: mailboxMessageId,
+                  inputIntent: "steer",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-run"),
+                type: "run.created",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot2,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedRunId,
+                  threadId,
+                  ordinal: 3,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: restartedSteerId,
+                  rootNodeId: restartedRoot2,
+                  activeAttemptId: restartedAttempt2,
+                  status: "running",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-attempt-1"),
+                type: "run-attempt.created",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot1,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedAttempt1,
+                  runId: restartedRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: restartedRoot1,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "superseded",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-attempt-2"),
+                type: "run-attempt.created",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot2,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedAttempt2,
+                  runId: restartedRunId,
+                  attemptOrdinal: 2,
+                  rootNodeId: restartedRoot2,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "steering_restart",
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-prompt"),
+                type: "message.updated",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot1,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedPromptId,
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot1,
+                  role: "user",
+                  text: "Ordinary prompt before restart",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-mail"),
+                type: "message.updated",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot1,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedMailId,
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot1,
+                  role: "user",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [taskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-steer"),
+                type: "message.updated",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot2,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: restartedSteerId,
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot2,
+                  role: "user",
+                  text: "Follow-up user steer",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:read-bound:restarted-mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: restartedRunId,
+                nodeId: restartedRoot1,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:read-bound:restarted-mail"),
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot1,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 202,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: restartedMailId,
+                  inputIntent: "promoted_queued_to_steer",
+                  text: `Delegated task ${taskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+            ],
+          });
+
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const ordinaryRun = before.runs.find((run) => run.id === ordinaryRunId)!;
+          const restartedRun = before.runs.find((run) => run.id === restartedRunId)!;
+
+          const threadRecordsCalls: Array<ReadonlyArray<string>> = [];
+          const lookupCalls: Array<RunId> = [];
+          const origGetThreadRecords = projections.getThreadRecords;
+          const origGetRunDelegatedCompletionMessage = projections.getRunDelegatedCompletionMessage;
+          const origCanStartQueuedRun = projections.canStartQueuedRun;
+
+          let settledSignal = yield* Deferred.make<void>();
+          const getThreadRecordsSpy = vi
+            .spyOn(projections, "getThreadRecords")
+            .mockImplementation(((targetThreadId, fields, options) => {
+              if (targetThreadId === threadId) {
+                threadRecordsCalls.push([...fields]);
+              }
+              return origGetThreadRecords(targetThreadId, fields, options);
+            }) as typeof projections.getThreadRecords);
+          const lookupSpy = vi
+            .spyOn(projections, "getRunDelegatedCompletionMessage")
+            .mockImplementation((targetThreadId, targetRunId) => {
+              if (targetThreadId === threadId) {
+                lookupCalls.push(targetRunId);
+              }
+              return origGetRunDelegatedCompletionMessage(targetThreadId, targetRunId);
+            });
+          const canStartSpy = vi
+            .spyOn(projections, "canStartQueuedRun")
+            .mockImplementation((targetThreadId) =>
+              origCanStartQueuedRun(targetThreadId).pipe(
+                Effect.tap(() =>
+                  targetThreadId === threadId
+                    ? Deferred.succeed(settledSignal, undefined).pipe(Effect.asVoid)
+                    : Effect.void,
+                ),
+              ),
+            );
+
+          try {
+            // Complete the single-attempt ordinary run with a piggybacked mailbox steer.
+            yield* eventSink.write({
+              commandId: CommandId.make("command:read-bound:complete-ordinary"),
+              events: [
+                {
+                  id: EventId.make("event:read-bound:complete-ordinary"),
+                  type: "run.updated",
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  occurredAt: now,
+                  payload: { ...ordinaryRun, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* Deferred.await(settledSignal);
+            assert.include(lookupCalls, ordinaryRunId);
+            assert.deepEqual(threadRecordsCalls, []);
+
+            // Complete the steering_restarted ordinary run with a piggybacked promoted mailbox steer.
+            settledSignal = yield* Deferred.make<void>();
+            yield* eventSink.write({
+              commandId: CommandId.make("command:read-bound:complete-restarted"),
+              events: [
+                {
+                  id: EventId.make("event:read-bound:complete-restarted"),
+                  type: "run.updated",
+                  threadId,
+                  runId: restartedRunId,
+                  nodeId: restartedRoot2,
+                  providerInstanceId: modelSelection.instanceId,
+                  occurredAt: now,
+                  payload: { ...restartedRun, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* Deferred.await(settledSignal);
+            assert.include(lookupCalls, restartedRunId);
+            assert.deepEqual(threadRecordsCalls, []);
+          } finally {
+            getThreadRecordsSpy.mockRestore();
+            lookupSpy.mockRestore();
+            canStartSpy.mockRestore();
+          }
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            after.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
+            "claimed",
           );
         }),
     );
