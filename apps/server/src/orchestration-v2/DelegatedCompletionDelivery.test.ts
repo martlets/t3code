@@ -4379,19 +4379,10 @@ it.layer(layerSteeringRestartTest)(
           assert.deepEqual(gen2.taskIds, seeded.pendingTaskIds);
 
           const wakes = yield* drainThreadRequests(seeded.threadId);
-          assert.isFalse(
-            wakes.some(
-              (request) => request.delegatedCompletion?.messageId === seeded.deliveryMessageId,
-            ),
-          );
-          assert.isTrue(
-            wakes.some(
-              (request) =>
-                request.delegatedCompletion?.parentRunId === seeded.parentRunId &&
-                request.delegatedCompletion.generation === 2 &&
-                request.delegatedCompletion.messageId === gen2.messageId,
-            ),
-          );
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, seeded.parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 2);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, gen2.messageId);
         }),
     );
 
@@ -4635,14 +4626,10 @@ it.layer(layerSteeringRestartTest)(
             mailboxMessageId,
           );
           const wakes = yield* drainThreadRequests(threadId);
-          assert.isTrue(
-            wakes.some(
-              (request) =>
-                request.delegatedCompletion?.parentRunId === parentRunId &&
-                request.delegatedCompletion.generation === 1 &&
-                request.delegatedCompletion.messageId === mailboxMessageId,
-            ),
-          );
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, mailboxMessageId);
 
           // Re-dispatching M_mail succeeds and creates a dedicated queued delivery run.
           yield* orchestrator.dispatch({

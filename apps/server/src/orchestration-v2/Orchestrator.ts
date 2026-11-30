@@ -13856,8 +13856,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       }),
                     ),
                   );
+                  const settledParentRunIds = new Set<RunId>();
                   for (const runId of terminalDeliveryRunIds) {
-                    yield* finalizeDelegatedCompletionDelivery(threadId, runId);
+                    const settledParentRunId = yield* finalizeDelegatedCompletionDelivery(
+                      threadId,
+                      runId,
+                    );
+                    if (settledParentRunId !== undefined) {
+                      settledParentRunIds.add(settledParentRunId);
+                    }
                   }
                   const refreshed =
                     terminalDeliveryRunIds.length === 0
@@ -13865,6 +13872,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       : yield* projectionStore.getThreadRecords(threadId, ["runs"]);
                   for (const run of refreshed.runs) {
                     if (
+                      !settledParentRunIds.has(run.id) &&
                       run.delegatedCompletion?.delivery !== null &&
                       run.delegatedCompletion !== undefined
                     ) {
