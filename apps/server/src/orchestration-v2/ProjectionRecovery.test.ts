@@ -23,6 +23,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Tracer from "effect/Tracer";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1531,5 +1532,206 @@ it.effect(
         yield* projections.getRunDelegatedCompletionMessage(threadId, restartedInitialRunId),
       );
       assert.include(yield* projections.getRecoveryThreadIds("delegated-completions"), threadId);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "getRunDelegatedCompletionMessage legacy lookup uses the node index and preserves deterministic (createdAt, id) ordering",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = yield* createThread("legacy-query-plan");
+      const providerThreadId = ProviderThreadId.make("provider-thread:recovery:legacy-query-plan");
+
+      const parentRunId = yield* createRun(threadId, "completed", { ordinal: 1 });
+      const legacyRoot1 = NodeId.make("node:recovery:legacy-plan-root-1");
+      const legacyRoot2 = NodeId.make("node:recovery:legacy-plan-root-2");
+      const legacySteerId = MessageId.make("message:recovery:legacy-plan-steer");
+      const legacyRunId = yield* createRun(threadId, "completed", {
+        ordinal: 2,
+        userMessageId: legacySteerId,
+      });
+
+      const sampleDelegatedCompletion = {
+        parentRunId,
+        generation: 1,
+        taskIds: [NodeId.make("node:recovery:legacy-plan-task")],
+      };
+
+      // Seed synthetic multi-message thread history so thread_created_idx would walk hundreds of rows.
+      for (let i = 0; i < 400; i++) {
+        const ts = DateTime.formatIso(DateTime.add(now, { seconds: i }));
+        const id = `message:recovery:legacy-plan-noise:${String(i).padStart(4, "0")}`;
+        yield* sql`INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES (${id}, ${threadId}, ${parentRunId}, ${`node:recovery:legacy-plan-noise:${i}`}, 'user', 0, ${ts}, ${ts}, '{"noise":true}')`;
+      }
+
+      yield* projections.apply({
+        id: EventId.make("event:legacy-plan:attempt-1"),
+        type: "run-attempt.created",
+        threadId,
+        runId: legacyRunId,
+        nodeId: legacyRoot1,
+        occurredAt: now,
+        payload: {
+          id: RunAttemptId.make("attempt:legacy-plan:1"),
+          runId: legacyRunId,
+          attemptOrdinal: 1,
+          rootNodeId: legacyRoot1,
+          providerInstanceId,
+          providerThreadId,
+          providerTurnId: null,
+          reason: "initial",
+          status: "superseded",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:legacy-plan:attempt-2"),
+        type: "run-attempt.created",
+        threadId,
+        runId: legacyRunId,
+        nodeId: legacyRoot2,
+        occurredAt: now,
+        payload: {
+          id: RunAttemptId.make("attempt:legacy-plan:2"),
+          runId: legacyRunId,
+          attemptOrdinal: 2,
+          rootNodeId: legacyRoot2,
+          providerInstanceId,
+          providerThreadId,
+          providerTurnId: null,
+          reason: "steering_restart",
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+
+      const putLegacyMessage = (input: {
+        readonly id: MessageId;
+        readonly nodeId: NodeId;
+        readonly createdAt: DateTime.Utc;
+        readonly delegatedCompletion?: typeof sampleDelegatedCompletion;
+      }) =>
+        projections.apply({
+          id: EventId.make(`event:legacy-plan:msg:${input.id}`),
+          type: "message.updated",
+          threadId,
+          runId: legacyRunId,
+          nodeId: input.nodeId,
+          occurredAt: input.createdAt,
+          payload: {
+            id: input.id,
+            threadId,
+            runId: legacyRunId,
+            nodeId: input.nodeId,
+            role: "user",
+            text: `msg:${input.id}`,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "server",
+            createdAt: input.createdAt,
+            updatedAt: input.createdAt,
+            ...(input.delegatedCompletion === undefined
+              ? {}
+              : { delegatedCompletion: input.delegatedCompletion }),
+          },
+        });
+
+      const laterMsgId = MessageId.make("message:legacy-plan:a-later");
+      const tieMsgBId = MessageId.make("message:legacy-plan:tie-b");
+      const tieMsgAId = MessageId.make("message:legacy-plan:tie-a");
+      const earliestMsgId = MessageId.make("message:legacy-plan:zzz-earliest");
+
+      // Insert out of (createdAt, id) order to verify deterministic TypeScript sorting.
+      yield* putLegacyMessage({
+        id: laterMsgId,
+        nodeId: legacyRoot1,
+        createdAt: DateTime.add(now, { seconds: 20 }),
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putLegacyMessage({
+        id: tieMsgBId,
+        nodeId: legacyRoot1,
+        createdAt: DateTime.add(now, { seconds: 10 }),
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putLegacyMessage({
+        id: tieMsgAId,
+        nodeId: legacyRoot1,
+        createdAt: DateTime.add(now, { seconds: 10 }),
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      yield* putLegacyMessage({
+        id: legacySteerId,
+        nodeId: legacyRoot2,
+        createdAt: DateTime.add(now, { seconds: 30 }),
+      });
+
+      const statements: Array<string> = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (endTime, exit) => {
+            end(endTime, exit);
+            const query = span.attributes.get("db.query.text");
+            if (typeof query === "string") statements.push(query);
+          };
+          return span;
+        },
+      });
+
+      const tiedWinner = yield* projections
+        .getRunDelegatedCompletionMessage(threadId, legacyRunId)
+        .pipe(Effect.withTracer(tracer));
+      assert.equal(tiedWinner?.id, tieMsgAId);
+
+      // Verify earlier createdAt beats a lexicographically smaller messageId inserted earlier.
+      yield* putLegacyMessage({
+        id: earliestMsgId,
+        nodeId: legacyRoot1,
+        createdAt: DateTime.add(now, { seconds: 5 }),
+        delegatedCompletion: sampleDelegatedCompletion,
+      });
+      const earliestWinner = yield* projections.getRunDelegatedCompletionMessage(
+        threadId,
+        legacyRunId,
+      );
+      assert.equal(earliestWinner?.id, earliestMsgId);
+
+      const legacyCandidateQuery = statements.find(
+        (query) =>
+          query.includes("FROM orchestration_v2_projection_messages") &&
+          query.includes("node_id ="),
+      );
+      assert.isDefined(legacyCandidateQuery);
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${legacyCandidateQuery}`,
+      )).map((row) => row.detail);
+      assert.isTrue(
+        plan.some(
+          (detail) =>
+            detail.includes("orchestration_v2_projection_messages_node_idx") &&
+            detail.includes("(node_id=?)"),
+        ),
+        `Expected node index lookup, got: ${plan.join(" | ")}`,
+      );
+      assert.isFalse(
+        plan.some((detail) =>
+          detail.includes("orchestration_v2_projection_messages_thread_created_idx"),
+        ),
+        `Must not walk thread_created_idx, got: ${plan.join(" | ")}`,
+      );
+      assert.isFalse(
+        plan.some((detail) => detail.includes("TEMP B-TREE FOR ORDER BY")),
+        `Must not sort in SQL, got: ${plan.join(" | ")}`,
+      );
     }).pipe(Effect.provide(layerTest)),
 );

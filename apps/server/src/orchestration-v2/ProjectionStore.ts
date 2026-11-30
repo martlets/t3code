@@ -5324,14 +5324,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               const candidateRows = yield* sql<PayloadRow>`
           SELECT payload_json
           FROM orchestration_v2_projection_messages
-          WHERE thread_id = ${threadId}
+          WHERE node_id = ${initialAttempt.rootNodeId}
             AND run_id = ${runId}
-            AND node_id = ${initialAttempt.rootNodeId}
+            AND thread_id = ${threadId}
             AND json_valid(payload_json)
-            AND json_type(payload_json, '$.delegatedCompletion') = 'object'
-          ORDER BY created_at ASC, message_id ASC`;
+            AND json_type(payload_json, '$.delegatedCompletion') = 'object'`;
               if (candidateRows.length === 0) return undefined;
-              const messages = yield* decodeRows(decodeMessagePayload, threadId)(candidateRows);
+              const messages = (yield* decodeRows(
+                decodeMessagePayload,
+                threadId,
+              )(candidateRows)).toSorted((left, right) => {
+                const createdAtDiff =
+                  DateTime.toEpochMillis(left.createdAt) - DateTime.toEpochMillis(right.createdAt);
+                if (createdAtDiff !== 0) {
+                  return createdAtDiff;
+                }
+                return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+              });
 
               const turnItemRows = yield* sql<PayloadRow>`
           SELECT payload_json

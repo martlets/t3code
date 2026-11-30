@@ -1368,10 +1368,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const offerDelegatedCompletionDeliveries =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
-    Effect.fnUntraced(function* (threadId: ThreadId) {
+    Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      options?: { readonly excludeParentRunId?: RunId },
+    ) {
       const projection = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
       for (const run of projection.runs) {
         if (
+          run.id !== options?.excludeParentRunId &&
           run.delegatedCompletion?.delivery !== undefined &&
           run.delegatedCompletion.delivery !== null
         ) {
@@ -12205,7 +12209,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       if (deliveryRun !== undefined) {
         // Only hold the sibling silently while the delivery run is still in flight.
-        // If it is already terminal, surface its runId so the caller can finalize the cohort.
+        // If it is already terminal, surface its runId so the caller can finalize an owned
+        // delivery cohort or fall through to re-offering an unaccepted mailbox steer.
         const staleDeliveryRunId =
           delegatedTaskTerminalStatus(deliveryRun.status) !== null ? deliveryRun.id : undefined;
         return {
@@ -12583,8 +12588,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* writeSystemEvents(completionEvents, [], { updateDelegatedCompletionOnly: true });
 
       if (completionPlan.staleDeliveryRunId !== undefined) {
-        const staleDeliveryRunId = completionPlan.staleDeliveryRunId;
-        yield* finalizeDelegatedCompletionDelivery(parentThreadId, staleDeliveryRunId);
+        const settledParentRunId = yield* finalizeDelegatedCompletionDelivery(
+          parentThreadId,
+          completionPlan.staleDeliveryRunId,
+        );
+        if (parentRun !== undefined && settledParentRunId !== parentRun.id) {
+          yield* offerDelegatedCompletionDelivery(parentThreadId, parentRun.id);
+        }
       } else if (completionPlan.offer && completionPlan.parentRun !== undefined) {
         yield* offerDelegatedCompletionDelivery(parentThreadId, completionPlan.parentRun.id);
       }
@@ -12696,7 +12706,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Ordinary turns do not own a delegated delivery. Read just their delivery
     // message before loading the cohort state needed to settle an actual delivery.
     const message = yield* projectionStore.getRunDelegatedCompletionMessage(threadId, runId);
-    if (message?.delegatedCompletion === undefined) return;
+    if (message?.delegatedCompletion === undefined) return undefined;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "messages", "subagents", "attempts", "turnItems"],
@@ -12713,7 +12723,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       deliveryMessage === undefined ||
       messageOwnership === undefined
     ) {
-      return;
+      return undefined;
     }
     const parentRun = projection.runs.find(
       (candidate) => candidate.id === messageOwnership.parentRunId,
@@ -12728,7 +12738,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       delivery.messageId !== deliveryMessage.id ||
       delivery.generation !== messageOwnership.generation
     ) {
-      return;
+      return undefined;
     }
 
     const now = yield* DateTime.now;
@@ -12833,6 +12843,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (nextDelivery !== null) {
       yield* offerDelegatedCompletionDelivery(threadId, parentRun.id);
     }
+    return parentRun.id;
   });
 
   const dispatchNotificationAccepted = Effect.fn("orchestrationV2.notificationAccepted")(function* (
@@ -13575,15 +13586,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "delegated_task.wake-policy" ||
       command.type === "delegated_task.remote.complete"
     ) {
-      if (plan.staleDeliveryRunId !== undefined) {
-        yield* mapDispatchError(command)(
-          finalizeDelegatedCompletionDelivery(command.parentThreadId, plan.staleDeliveryRunId),
-        );
-      } else {
-        yield* mapDispatchError(command)(
-          offerDelegatedCompletionDeliveries(command.parentThreadId),
-        );
-      }
+      const settledParentRunId =
+        plan.staleDeliveryRunId === undefined
+          ? undefined
+          : yield* mapDispatchError(command)(
+              finalizeDelegatedCompletionDelivery(command.parentThreadId, plan.staleDeliveryRunId),
+            );
+      yield* mapDispatchError(command)(
+        offerDelegatedCompletionDeliveries(
+          command.parentThreadId,
+          settledParentRunId === undefined ? undefined : { excludeParentRunId: settledParentRunId },
+        ),
+      );
     }
 
     return {

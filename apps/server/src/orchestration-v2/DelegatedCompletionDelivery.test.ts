@@ -4339,6 +4339,7 @@ it.layer(layerSteeringRestartTest)(
           assert.equal(gen2Wake.delegatedCompletion?.parentRunId, seeded.parentRunId);
           assert.equal(gen2Wake.delegatedCompletion?.generation, 2);
           assert.equal(gen2Wake.delegatedCompletion?.messageId, gen2.messageId);
+          assert.isEmpty(yield* drainThreadRequests(seeded.threadId));
         }),
     );
 
@@ -5390,6 +5391,566 @@ it.layer(layerSteeringRestartTest)(
           assert.equal(
             after.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
             "claimed",
+          );
+        }),
+    );
+
+    it.effect(
+      "remote delegated task completion re-offers an unaccepted mailbox steer on an ordinary terminal run",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:remote-unaccepted-mailbox-steer");
+          const projectId = ProjectId.make("project:remote-unaccepted-mailbox-steer");
+          const parentRunId = RunId.make("run:remote-unaccepted-mailbox-steer:parent");
+          const parentRootNodeId = NodeId.make("node:remote-unaccepted-mailbox-steer:parent-root");
+          const claimedTaskId = NodeId.make("node:remote-unaccepted-mailbox-steer:claimed-task");
+          const remoteTaskId = NodeId.make("node:remote-unaccepted-mailbox-steer:remote-sibling");
+          const remoteTurnItemId = TurnItemId.make(
+            "item:remote-unaccepted-mailbox-steer:remote-sibling",
+          );
+          const ordinaryRunId = RunId.make("run:remote-unaccepted-mailbox-steer:ordinary");
+          const ordinaryRootNodeId = NodeId.make(
+            "node:remote-unaccepted-mailbox-steer:ordinary-root",
+          );
+          const ordinaryAttemptId = RunAttemptId.make(
+            "attempt:remote-unaccepted-mailbox-steer:ordinary-1",
+          );
+          const ordinaryPromptId = MessageId.make(
+            "message:remote-unaccepted-mailbox-steer:ordinary-prompt",
+          );
+
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId: claimedTaskId,
+            deliveryState: "claimed",
+            deliveryTaskIds: [claimedTaskId],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const seeded = yield* orchestrator.getThreadProjection(threadId);
+          const parentRun = seeded.runs.find((run) => run.id === parentRunId)!;
+          const providerThreadId = parentRun.providerThreadId!;
+          const mailboxMessageId = parentRun.delegatedCompletion!.delivery!.messageId;
+          const remoteChild = {
+            environmentId: EnvironmentId.make("environment:remote-unaccepted-mailbox-box"),
+            threadId: ThreadId.make("thread:remote-unaccepted-mailbox-child"),
+            label: "Remote mailbox box",
+          };
+
+          yield* eventSink.write({
+            commandId: reconcileCommandId("remote-unaccepted-mailbox-seed"),
+            events: [
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:ordinary-run"),
+                type: "run.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryRunId,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: ordinaryPromptId,
+                  rootNodeId: ordinaryRootNodeId,
+                  activeAttemptId: ordinaryAttemptId,
+                  status: "completed",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:ordinary-attempt"),
+                type: "run-attempt.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryAttemptId,
+                  runId: ordinaryRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: ordinaryRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:ordinary-prompt"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryPromptId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: "Ordinary user turn",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:mail-msg"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: mailboxMessageId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: `Delegated task ${claimedTaskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [claimedTaskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:remote-unaccepted-mailbox:mail"),
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 201,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: mailboxMessageId,
+                  inputIntent: "steer",
+                  text: `Delegated task ${claimedTaskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:remote-node"),
+                type: "node.updated",
+                threadId,
+                runId: parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTaskId,
+                  threadId,
+                  runId: parentRunId,
+                  parentNodeId: parentRootNodeId,
+                  rootNodeId: parentRootNodeId,
+                  kind: "subagent",
+                  status: "running",
+                  countsForRun: false,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:remote-subagent"),
+                type: "subagent.updated",
+                threadId,
+                runId: parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTaskId,
+                  threadId,
+                  runId: parentRunId,
+                  parentNodeId: parentRootNodeId,
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId: null,
+                  childThreadId: null,
+                  remoteChild,
+                  nativeTaskRef: null,
+                  prompt: "Run linked check",
+                  title: "Linked sibling",
+                  model: modelSelection.model,
+                  completionWake: "always",
+                  status: "running",
+                  result: null,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:remote-unaccepted-mailbox:remote-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: parentRunId,
+                nodeId: remoteTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: remoteTurnItemId,
+                  threadId,
+                  runId: parentRunId,
+                  nodeId: remoteTaskId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 300,
+                  status: "running",
+                  title: "Linked sibling",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                  type: "subagent",
+                  subagentId: remoteTaskId,
+                  origin: "app_owned",
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  childThreadId: null,
+                  remoteChild,
+                  prompt: "Run linked check",
+                  result: null,
+                },
+              },
+            ],
+          });
+          yield* drainThreadRequests(threadId);
+
+          const completeCommand = {
+            type: "delegated_task.remote.complete" as const,
+            commandId: CommandId.make("command:remote-unaccepted-mailbox-complete"),
+            parentThreadId: threadId,
+            taskId: remoteTaskId,
+            status: "completed" as const,
+            result: "Linked sibling finished.",
+            stoppedThere: "ran-out" as const,
+          };
+          yield* orchestrator.dispatch(completeCommand);
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.isTrue(isUndeliveredMailboxSteer(after, mailboxMessageId));
+          assert.equal(
+            after.subagents.find((task) => task.id === claimedTaskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          assert.equal(
+            after.subagents.find((task) => task.id === remoteTaskId)?.completionDelivery?.state,
+            "pending",
+          );
+          const delivery = after.runs.find((run) => run.id === parentRunId)!.delegatedCompletion!
+            .delivery!;
+          assert.equal(delivery.generation, 1);
+          assert.equal(delivery.messageId, mailboxMessageId);
+          assert.deepEqual(delivery.taskIds, [claimedTaskId]);
+
+          const wakes = yield* drainThreadRequests(threadId);
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, mailboxMessageId);
+
+          // Replaying the same receipt does not emit a duplicate wake.
+          const replayed = yield* orchestrator.dispatch(completeCommand);
+          assert.isTrue(replayed.replayed);
+          assert.isEmpty(yield* drainThreadRequests(threadId));
+        }),
+    );
+
+    it.effect(
+      "local delegated task completion re-offers an unaccepted mailbox steer on an ordinary terminal run",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:local-unaccepted-mailbox-steer");
+          const projectId = ProjectId.make("project:local-unaccepted-mailbox-steer");
+          const parentRunId = RunId.make("run:local-unaccepted-mailbox-steer:parent");
+          const parentRootNodeId = NodeId.make("node:local-unaccepted-mailbox-steer:parent-root");
+          const claimedTaskId = NodeId.make("node:local-unaccepted-mailbox-steer:claimed-task");
+          const ordinaryRunId = RunId.make("run:local-unaccepted-mailbox-steer:ordinary");
+          const ordinaryRootNodeId = NodeId.make(
+            "node:local-unaccepted-mailbox-steer:ordinary-root",
+          );
+          const ordinaryAttemptId = RunAttemptId.make(
+            "attempt:local-unaccepted-mailbox-steer:ordinary-1",
+          );
+          const ordinaryPromptId = MessageId.make(
+            "message:local-unaccepted-mailbox-steer:ordinary-prompt",
+          );
+
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId: parentRootNodeId,
+            taskId: claimedTaskId,
+            deliveryState: "claimed",
+            deliveryTaskIds: [claimedTaskId],
+            completionWake: "always",
+            parentRunStatus: "completed",
+            now,
+          });
+          const seeded = yield* orchestrator.getThreadProjection(threadId);
+          const parentRun = seeded.runs.find((run) => run.id === parentRunId)!;
+          const providerThreadId = parentRun.providerThreadId!;
+          const mailboxMessageId = parentRun.delegatedCompletion!.delivery!.messageId;
+
+          yield* eventSink.write({
+            commandId: reconcileCommandId("local-unaccepted-mailbox-seed"),
+            events: [
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:ordinary-run"),
+                type: "run.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryRunId,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId,
+                  userMessageId: ordinaryPromptId,
+                  rootNodeId: ordinaryRootNodeId,
+                  activeAttemptId: ordinaryAttemptId,
+                  status: "completed",
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:ordinary-attempt"),
+                type: "run-attempt.created",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryAttemptId,
+                  runId: ordinaryRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: ordinaryRootNodeId,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:ordinary-prompt"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: ordinaryPromptId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: "Ordinary user turn",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "web",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:mail-msg"),
+                type: "message.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: mailboxMessageId,
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  role: "user",
+                  text: `Delegated task ${claimedTaskId} completed.`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    taskIds: [claimedTaskId],
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:local-unaccepted-mailbox:mail-item"),
+                type: "turn-item.updated",
+                threadId,
+                runId: ordinaryRunId,
+                nodeId: ordinaryRootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:local-unaccepted-mailbox:mail"),
+                  threadId,
+                  runId: ordinaryRunId,
+                  nodeId: ordinaryRootNodeId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 201,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: mailboxMessageId,
+                  inputIntent: "steer",
+                  text: `Delegated task ${claimedTaskId} completed.`,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                },
+              },
+            ],
+          });
+
+          const sibling = yield* seedRestartCancelledChild({
+            parentThreadId: threadId,
+            projectId,
+            parentRunId,
+            rootNodeId: parentRootNodeId,
+            name: "local-unaccepted-mailbox-sibling",
+            completionWake: "always",
+            continuationPending: false,
+            now,
+          });
+          yield* drainThreadRequests(threadId);
+
+          const beforeComplete = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            commandId: CommandId.make("command:local-unaccepted-mailbox-sibling-complete"),
+            events: [
+              runEvent({
+                threadId: sibling.childThreadId,
+                runId: sibling.childRunId,
+                ordinal: 1,
+                status: "completed",
+                now,
+              }),
+            ],
+          });
+          const finalized = yield* eventSink
+            .stream({ afterSequence: beforeComplete, eventType: "subagent.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === threadId &&
+                  stored.event.type === "subagent.updated" &&
+                  stored.event.payload.id === sibling.taskId &&
+                  stored.event.payload.completionDelivery?.state === "pending",
+              ),
+              Stream.take(1),
+              Stream.runHead,
+            );
+          assert.isTrue(finalized._tag === "Some");
+
+          const wake = yield* takeThreadRequest(threadId);
+          assert.equal(wake.delegatedCompletion?.parentRunId, parentRunId);
+          assert.equal(wake.delegatedCompletion?.generation, 1);
+          assert.equal(wake.delegatedCompletion?.messageId, mailboxMessageId);
+          assert.isEmpty(yield* drainThreadRequests(threadId));
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.isTrue(isUndeliveredMailboxSteer(after, mailboxMessageId));
+          assert.equal(
+            after.subagents.find((task) => task.id === claimedTaskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          assert.equal(
+            after.subagents.find((task) => task.id === sibling.taskId)?.completionDelivery?.state,
+            "pending",
           );
         }),
     );
