@@ -11337,6 +11337,130 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Run ${command.runId} has no active attempt to interrupt.`,
         });
       }
+      // Stop cancels a pending restart, so it must end the turn that restart could not stop.
+      const supersededTurn = projection.providerTurns.findLast(
+        (candidate) =>
+          candidate.status === "running" &&
+          projection.attempts.some(
+            (attempt) => attempt.id === candidate.runAttemptId && attempt.runId === run.id,
+          ),
+      );
+      const supersededOwner =
+        supersededTurn === undefined
+          ? undefined
+          : projection.providerThreads.find(
+              (candidate) => candidate.id === supersededTurn.providerThreadId,
+            );
+      const supersededInterrupt: PendingOrchestrationEffectV2 | undefined =
+        supersededTurn !== undefined &&
+        supersededOwner !== undefined &&
+        supersededOwner.providerSessionId !== null &&
+        Option.isSome(
+          yield* providerSessions
+            .get(supersededOwner.providerSessionId)
+            .pipe(Effect.orElseSucceed(() => Option.none())),
+        ) &&
+        !otherProviderInterrupts.some(
+          (effect) =>
+            effect.id ===
+            `effect:${command.commandId}:provider-turn.interrupt:${supersededTurn.id}`,
+        )
+          ? {
+              id: `effect:${command.commandId}:provider-turn.interrupt:${supersededTurn.id}`,
+              commandId: command.commandId,
+              threadId: command.threadId,
+              request: {
+                type: "provider-turn.interrupt",
+                providerSessionId: supersededOwner.providerSessionId,
+                providerThreadId: supersededOwner.id,
+                providerTurnId: supersededTurn.id,
+              },
+            }
+          : undefined;
+      const supersededAttempt =
+        supersededInterrupt === undefined
+          ? undefined
+          : projection.attempts.find((candidate) => candidate.id === supersededTurn?.runAttemptId);
+      const supersededRootNode = projection.nodes.find(
+        (candidate) => candidate.id === supersededAttempt?.rootNodeId,
+      );
+      // The restart never got past the old turn, which still runs on this provider thread. A
+      // provider can outlive the Stop (an Antigravity prompt held by a pending timer), so the run
+      // stays on that turn until it ends: Force stop applies and queued messages wait. Stop
+      // withdraws the steer.
+      if (
+        supersededInterrupt !== undefined &&
+        supersededTurn !== undefined &&
+        supersededAttempt !== undefined &&
+        supersededRootNode !== undefined &&
+        supersededAttempt.providerThreadId === run.providerThreadId
+      ) {
+        const base = {
+          threadId: command.threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+        };
+        yield* emitEvent({
+          ...base,
+          type: "run-attempt.updated",
+          nodeId: rootNode.id,
+          payload: { ...attempt, status: "interrupted", completedAt: now },
+        });
+        yield* emitEvent({
+          ...base,
+          type: "node.updated",
+          nodeId: rootNode.id,
+          payload: { ...rootNode, status: "interrupted", completedAt: now },
+        });
+        yield* emitEvent({
+          ...base,
+          type: "run-attempt.updated",
+          nodeId: supersededRootNode.id,
+          payload: { ...supersededAttempt, status: "running", completedAt: null },
+        });
+        yield* emitEvent({
+          ...base,
+          type: "node.updated",
+          nodeId: supersededRootNode.id,
+          payload: { ...supersededRootNode, status: "running", completedAt: null },
+        });
+        yield* emitEvent({
+          ...base,
+          type: "run.updated",
+          nodeId: supersededRootNode.id,
+          payload: {
+            ...run,
+            activeAttemptId: supersededAttempt.id,
+            rootNodeId: supersededRootNode.id,
+            status: "running",
+          },
+        });
+        yield* emitEvent({
+          ...base,
+          type: "turn-item.updated",
+          nodeId: supersededRootNode.id,
+          payload: {
+            ...interruptRequestItem,
+            nodeId: supersededRootNode.id,
+            providerThreadId: supersededTurn.providerThreadId,
+            providerTurnId: supersededTurn.id,
+          },
+        });
+        yield* stopRemainingWork();
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          supersededInterrupt,
+          ...otherProviderInterrupts,
+        ]);
+        return {
+          effectTypes: ["provider-turn.start", "provider-turn.restart"],
+          reason: `Run ${run.id} was stopped before its restart replaced the running provider turn.`,
+        } satisfies {
+          readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
+          readonly reason: string;
+        };
+      }
       const interruptResultItem: OrchestrationV2TurnItem = {
         id: idAllocator.derive.runSignalTurnItem({
           runId: run.id,
@@ -11430,44 +11554,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: { ...run, status: "interrupted", completedAt: now },
       });
-      // Stop cancels a pending restart, so it must end the turn that restart could not stop.
-      const supersededTurn = projection.providerTurns.findLast(
-        (candidate) =>
-          candidate.status === "running" &&
-          projection.attempts.some(
-            (attempt) => attempt.id === candidate.runAttemptId && attempt.runId === run.id,
-          ),
-      );
-      const supersededOwner =
-        supersededTurn === undefined
-          ? undefined
-          : projection.providerThreads.find(
-              (candidate) => candidate.id === supersededTurn.providerThreadId,
-            );
-      if (
-        supersededTurn !== undefined &&
-        supersededOwner !== undefined &&
-        supersededOwner.providerSessionId !== null &&
-        Option.isSome(
-          yield* providerSessions
-            .get(supersededOwner.providerSessionId)
-            .pipe(Effect.orElseSucceed(() => Option.none())),
-        )
-      ) {
-        const id = `effect:${command.commandId}:provider-turn.interrupt:${supersededTurn.id}`;
-        if (!otherProviderInterrupts.some((effect) => effect.id === id)) {
-          otherProviderInterrupts.push({
-            id,
-            commandId: command.commandId,
-            threadId: command.threadId,
-            request: {
-              type: "provider-turn.interrupt",
-              providerSessionId: supersededOwner.providerSessionId,
-              providerThreadId: supersededOwner.id,
-              providerTurnId: supersededTurn.id,
-            },
-          });
-        }
+      if (supersededInterrupt !== undefined) {
+        otherProviderInterrupts.push(supersededInterrupt);
       }
       yield* stopRemainingWork();
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);

@@ -4,6 +4,8 @@ import {
   EventId,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2Command,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
@@ -32,6 +34,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { presentRunStop } from "../../../../packages/client-runtime/src/state/threadExecution.ts";
 
 const driver = ProviderDriverKind.make("codex");
 const providerInstanceId = ProviderInstanceId.make("codex-restart-test");
@@ -519,12 +522,26 @@ it.live("Stop during a restart interrupts the turn the restart could not stop", 
           modelSelection: initialSelection,
           dispatchMode: { type: "restart_active", targetRunId: runId },
         });
+        const settled = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === runId &&
+              event.payload.status === "interrupted",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
         yield* orchestrator.dispatch({
           type: "run.interrupt",
           commandId: CommandId.make("command:selection-restart-stop:stop"),
           threadId,
           runId,
         });
+        yield* worker.drain();
+        // The run stays on the old turn until the provider confirms the Stop.
+        yield* Fiber.join(settled);
         yield* worker.drain();
         return {
           projection: yield* orchestrator.getThreadProjection(threadId),
@@ -548,6 +565,200 @@ it.live("Stop during a restart interrupts the turn the restart could not stop", 
       );
     }),
   ),
+);
+
+it.live(
+  "Stop during a restart the agent cannot confirm holds the queue and offers Force stop",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const name = "selection-restart-stop-unconfirmed";
+        const cwd = yield* checkpointWorkspace(name);
+        const threadId = ThreadId.make(`thread:${name}`);
+        const state = yield* Ref.make<RestartAdapterState>({
+          activeTurn: null,
+          opened: [],
+          started: [],
+          closedSessionCount: 0,
+          failedReplacementOpen: false,
+        });
+        const interrupts = yield* Ref.make<ReadonlyArray<boolean>>([]);
+        const agentSession =
+          yield* Ref.make<ProviderAdapter.ProviderAdapterV2SessionRuntime | null>(null);
+        const base = makeRestartAdapter(state);
+        // An Antigravity agent holding its prompt for a timer: cancel is never confirmed, the
+        // turn stays active, and a new prompt is refused until that turn ends.
+        const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+          ...base,
+          openSession: (input) =>
+            base.openSession(input).pipe(
+              Effect.tap((session) => Ref.set(agentSession, session)),
+              Effect.map((session) => ({
+                ...session,
+                startTurn: (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+                  Effect.gen(function* () {
+                    const current = yield* Ref.get(state);
+                    if (current.activeTurn !== null) {
+                      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver,
+                        detail: `provider turn ${current.activeTurn.providerTurnId} is still active`,
+                        reason: "previous_turn_active",
+                      });
+                    }
+                    // Only the first turn holds; later turns complete at once.
+                    return yield* session.startTurn(
+                      current.started.length === 0
+                        ? turn
+                        : {
+                            ...turn,
+                            modelSelection: { ...turn.modelSelection, model: "complete" },
+                          },
+                    );
+                  }),
+                interruptTurn: (interrupt: ProviderAdapter.ProviderAdapterV2InterruptInput) =>
+                  Ref.update(interrupts, (all) => [
+                    ...all,
+                    interrupt.requestRuntimeRestart === true,
+                  ]).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
+                          driver,
+                          providerThreadId: interrupt.providerThread.id,
+                          providerTurnId: interrupt.providerTurnId,
+                          timeoutMs: 10_000,
+                        }),
+                      ),
+                    ),
+                  ),
+              })),
+            ),
+        };
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const awaitEvent = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(predicate),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped({ startImmediately: true }),
+            );
+          const running = yield* awaitEvent(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${name}:create`),
+            threadId,
+            projectId: ProjectId.make(`project:${name}`),
+            title: name,
+            modelSelection: initialSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          const send = (
+            step: string,
+            dispatchMode: Extract<
+              OrchestrationV2Command,
+              { readonly type: "message.dispatch" }
+            >["dispatchMode"],
+          ) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${name}:${step}`),
+              threadId,
+              messageId: MessageId.make(`${name}:${step}`),
+              text: step,
+              attachments: [],
+              modelSelection: initialSelection,
+              dispatchMode,
+            });
+          yield* send("first", { type: "start_immediately" });
+          yield* worker.drain();
+          yield* Fiber.join(running);
+          const runId = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
+
+          yield* send("steer", { type: "restart_active", targetRunId: runId });
+          yield* worker.drain();
+          yield* send("queued", { type: "queue_after_active" });
+          const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id !== runId,
+          )!;
+          const queueMoved = yield* awaitEvent(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === queued.id &&
+              event.payload.status !== "queued",
+          );
+          yield* orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(`${name}:stop`),
+            threadId,
+            runId,
+          });
+          yield* worker.drain();
+          // Queue promotion reacts to the settled run in the background.
+          yield* Fiber.join(queueMoved).pipe(Effect.timeoutOption("1 second"));
+          yield* worker.drain();
+
+          const stopped = yield* orchestrator.getThreadProjection(threadId);
+          // The agent never confirmed the Stop: Force stop is offered and the queue waits.
+          assert.equal(presentRunStop(stopped as never)?.state, "unresponsive");
+          // Force stop settles the run's current turn, which must be the one still running.
+          const stoppedRun = stopped.runs.find((run) => run.id === runId);
+          assert.equal(stoppedRun?.status, "running");
+          assert.equal(
+            stopped.providerTurns.find((turn) => turn.runAttemptId === stoppedRun?.activeAttemptId)
+              ?.status,
+            "running",
+          );
+          assert.equal(stopped.runs.find((run) => run.id === queued.id)?.status, "queued");
+          assert.lengthOf((yield* Ref.get(state)).started, 1);
+          assert.deepEqual(yield* Ref.get(interrupts), [false, true]);
+          assert.equal((yield* Ref.get(state)).closedSessionCount, 0);
+
+          // The agent's timer fires and the cancelled prompt finally returns.
+          const queuedDone = yield* awaitEvent(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === queued.id &&
+              event.payload.status === "completed",
+          );
+          // The unwrapped mock ends its active turn as interrupted.
+          const held = (yield* Ref.get(state)).activeTurn!;
+          yield* (yield* Ref.get(agentSession))!.interruptTurn({
+            providerThread: held.input.providerThread,
+            providerTurnId: held.providerTurnId,
+          });
+          yield* Fiber.join(queuedDone);
+          yield* worker.drain();
+          const settled = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            settled.runs.map((run) => [run.id === runId ? "stopped" : "queued", run.status]),
+            [
+              ["stopped", "interrupted"],
+              ["queued", "completed"],
+            ],
+          );
+          assert.isNull(presentRunStop(settled as never));
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name },
+              ProviderAdapterRegistry.layerSingle(adapter),
+            ),
+          ),
+        );
+      }),
+    ),
 );
 
 it.live(

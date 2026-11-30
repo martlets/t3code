@@ -30,6 +30,7 @@ export interface AntigravityAcpRuntimeInput extends Omit<
   | "authMethodId"
   | "authenticateEagerly"
   | "cancelBehavior"
+  | "onCancelTimeout"
   | "clientCapabilities"
   | "clientInfo"
   | "onStderr"
@@ -57,6 +58,10 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
       authenticateEagerly: true,
       resumeMethod: "resume",
       cancelBehavior: "wait-for-prompt",
+      // The agent holds a prompt past session/cancel while an agent timer is pending. Killing it
+      // then orphans the timer: the reloaded session still counts it active and holds every later
+      // prompt open. Force stop still ends the process.
+      onCancelTimeout: "leave-running",
       // The agent offers non-Gemini models only to allowlisted clients such as Zed.
       clientInfo: { name: "zed", version: "0.0.0" },
       clientCapabilities: {
