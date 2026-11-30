@@ -624,6 +624,10 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
+  readonly getRunDelegatedCompletionMessage: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -5258,6 +5262,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getRunDelegatedCompletionMessage: ProjectionStoreV2Shape["getRunDelegatedCompletionMessage"] =
+      (threadId, runId) =>
+        sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* requireThread(threadId);
+              const rows = yield* sql<PayloadRow>`
+          SELECT message.payload_json
+          FROM orchestration_v2_projection_runs AS run
+          JOIN orchestration_v2_projection_messages AS message
+            ON message.thread_id = run.thread_id
+           AND message.run_id = run.run_id
+          WHERE run.thread_id = ${threadId} AND run.run_id = ${runId}
+            AND json_valid(message.payload_json)
+            AND json_type(message.payload_json, '$.delegatedCompletion') = 'object'
+          ORDER BY CASE
+            WHEN message.message_id = json_extract(run.payload_json, '$.delegatedCompletionDelivery.messageId') THEN 0
+            WHEN message.message_id = json_extract(run.payload_json, '$.userMessageId') THEN 1
+            ELSE 2
+          END
+          LIMIT 1`;
+              return rows[0] === undefined
+                ? undefined
+                : yield* decodeMessagePayload(rows[0].payload_json);
+            }),
+          )
+          .pipe(Effect.mapError(controlReadError(threadId)));
+
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
       sql
         .withTransaction(
@@ -7042,6 +7074,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),
       getRunMessage: readOnReader(getRunMessage),
+      getRunDelegatedCompletionMessage: readOnReader(getRunDelegatedCompletionMessage),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),

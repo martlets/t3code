@@ -1063,3 +1063,132 @@ it.effect("startup ends the provider turn of a native child root it cancels", ()
     );
   }).pipe(Effect.provide(layerRecoveryTest)),
 );
+
+it.effect(
+  "getRunDelegatedCompletionMessage resolves delivery ownership across steering_restart without scanning unrelated history",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = yield* createThread("delegated-completion-ownership");
+      const parentRunId = yield* createRun(threadId, "completed", {
+        ordinal: 1,
+        delegatedCompletion: {
+          disposition: "open",
+          nextGeneration: 2,
+          delivery: {
+            generation: 1,
+            messageId: MessageId.make("message:recovery:legacy-deliv"),
+            taskIds: [NodeId.make("node:recovery:task-1")],
+          },
+        },
+      });
+      const legacyDeliveryMsgId = MessageId.make("message:recovery:legacy-deliv");
+      const legacySteerMsgId = MessageId.make("message:recovery:legacy-steer");
+      const legacyRunId = yield* createRun(threadId, "completed", {
+        ordinal: 2,
+        userMessageId: legacySteerMsgId,
+      });
+      const ownedDeliveryMsgId = MessageId.make("message:recovery:owned-deliv");
+      const ownedSteerMsgId = MessageId.make("message:recovery:owned-steer");
+      const mailboxSteerMsgId = MessageId.make("message:recovery:mailbox-steer");
+      const ownedRunId = yield* createRun(threadId, "completed", {
+        ordinal: 3,
+        userMessageId: ownedSteerMsgId,
+        delegatedCompletionDelivery: {
+          parentRunId,
+          generation: 1,
+          messageId: ownedDeliveryMsgId,
+        },
+      });
+      const ordinaryMsgId = MessageId.make("message:recovery:ordinary");
+      const ordinaryRunId = yield* createRun(threadId, "completed", {
+        ordinal: 4,
+        userMessageId: ordinaryMsgId,
+      });
+
+      const putMessage = (input: {
+        readonly id: MessageId;
+        readonly runId: RunId;
+        readonly delegatedCompletion?: {
+          readonly parentRunId: RunId;
+          readonly generation: number;
+          readonly taskIds: ReadonlyArray<NodeId>;
+        };
+      }) =>
+        projections.apply({
+          id: EventId.make(`event:msg:${input.id}`),
+          type: "message.updated",
+          threadId,
+          runId: input.runId,
+          occurredAt: now,
+          payload: {
+            id: input.id,
+            threadId,
+            runId: input.runId,
+            nodeId: null,
+            role: "user",
+            text: `msg:${input.id}`,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "server",
+            createdAt: now,
+            updatedAt: now,
+            ...(input.delegatedCompletion === undefined
+              ? {}
+              : { delegatedCompletion: input.delegatedCompletion }),
+          },
+        });
+
+      yield* putMessage({
+        id: legacyDeliveryMsgId,
+        runId: legacyRunId,
+        delegatedCompletion: {
+          parentRunId,
+          generation: 1,
+          taskIds: [NodeId.make("node:recovery:task-1")],
+        },
+      });
+      yield* putMessage({ id: legacySteerMsgId, runId: legacyRunId });
+      yield* putMessage({
+        id: mailboxSteerMsgId,
+        runId: ownedRunId,
+        delegatedCompletion: {
+          parentRunId,
+          generation: 99,
+          taskIds: [NodeId.make("node:recovery:task-other")],
+        },
+      });
+      yield* putMessage({
+        id: ownedDeliveryMsgId,
+        runId: ownedRunId,
+        delegatedCompletion: {
+          parentRunId,
+          generation: 1,
+          taskIds: [NodeId.make("node:recovery:task-1")],
+        },
+      });
+      yield* putMessage({ id: ownedSteerMsgId, runId: ownedRunId });
+      yield* putMessage({ id: ordinaryMsgId, runId: ordinaryRunId });
+
+      // Corrupt an unrelated history row to prove the indexed run lookup skips it.
+      yield* sql`INSERT INTO orchestration_v2_projection_messages
+        (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES ('obsolete-history', ${threadId}, NULL, NULL, 'assistant', 0, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+
+      assert.equal(
+        (yield* projections.getRunDelegatedCompletionMessage(threadId, legacyRunId))?.id,
+        legacyDeliveryMsgId,
+      );
+      assert.equal(
+        (yield* projections.getRunDelegatedCompletionMessage(threadId, ownedRunId))?.id,
+        ownedDeliveryMsgId,
+      );
+      assert.isUndefined(
+        yield* projections.getRunDelegatedCompletionMessage(threadId, ordinaryRunId),
+      );
+      assert.include(yield* projections.getRecoveryThreadIds("delegated-completions"), threadId);
+    }).pipe(Effect.provide(layerTest)),
+);
