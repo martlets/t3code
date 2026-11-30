@@ -4418,6 +4418,62 @@ it.layer(layerSteeringRestartTest)(
     );
 
     it.effect(
+      "startup recovery offers generation 2 only once when Pass 1 recovers a completed child on a legacy steering_restart parent",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedLegacySteeredDeliveryProjection({
+            name: "legacy-recovery-cross-pass-child",
+            pendingSiblingCount: 0,
+            now,
+          });
+          const sibling = yield* seedRestartCancelledChild({
+            parentThreadId: seeded.threadId,
+            projectId: seeded.projectId,
+            parentRunId: seeded.parentRunId,
+            rootNodeId: seeded.parentRootNodeId,
+            name: "legacy-recovery-cross-pass-sibling",
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now,
+          });
+          const subagentResultThreadIds =
+            yield* projectionStore.getRecoveryThreadIds("subagent-results");
+          assert.isTrue(subagentResultThreadIds.includes(sibling.childThreadId));
+          const before = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.isNull(before.subagents.find((task) => task.id === sibling.taskId)?.result);
+          yield* drainThreadRequests(seeded.threadId);
+
+          yield* orchestrator.recoverDelegatedTasks;
+
+          const after = yield* orchestrator.getThreadProjection(seeded.threadId);
+          assert.equal(
+            after.subagents.find((task) => task.id === seeded.claimedTaskId)?.completionDelivery
+              ?.state,
+            "delivered",
+          );
+          assert.equal(
+            after.subagents.find((task) => task.id === sibling.taskId)?.completionDelivery?.state,
+            "claimed",
+          );
+          const gen2 = after.runs.find((run) => run.id === seeded.parentRunId)!.delegatedCompletion!
+            .delivery!;
+          assert.equal(gen2.generation, 2);
+          assert.notEqual(gen2.messageId, seeded.deliveryMessageId);
+          assert.deepEqual(gen2.taskIds, [sibling.taskId]);
+
+          const wakes = yield* drainThreadRequests(seeded.threadId);
+          assert.equal(wakes.length, 1);
+          assert.equal(wakes[0]?.delegatedCompletion?.parentRunId, seeded.parentRunId);
+          assert.equal(wakes[0]?.delegatedCompletion?.generation, 2);
+          assert.equal(wakes[0]?.delegatedCompletion?.messageId, gen2.messageId);
+        }),
+    );
+
+    it.effect(
       "negative control: genuine active_steering mailbox steer still redelivers when unaccepted",
       () =>
         Effect.gen(function* () {
