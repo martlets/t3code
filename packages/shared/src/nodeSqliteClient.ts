@@ -51,6 +51,27 @@ export const readOnly = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect
     restore(Effect.provideService(effect, ReadOnly, restore)),
   );
 
+const WriterBusyTimeout = Context.Reference<number | undefined>(
+  "@t3tools/shared/nodeSqliteClient/WriterBusyTimeout",
+  { defaultValue: () => undefined },
+);
+
+/**
+ * Bound SQLite's `PRAGMA busy_timeout` exclusively for writer-connection borrows and
+ * transactions in `effect`. The writer semaphore permit is held continuously across reading
+ * the prior timeout, lowering `busy_timeout`, executing the statement or transaction, and
+ * restoring the prior `busy_timeout` before releasing the writer connection to other fibers.
+ */
+export const withWriterBusyTimeout = <A, E, R>(
+  timeoutMs: number,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.provideService(
+    effect,
+    WriterBusyTimeout,
+    Number.isFinite(timeoutMs) ? Math.max(0, Math.floor(timeoutMs)) : undefined,
+  );
+
 interface Acquired {
   readonly connection: "writer" | "reader";
   readonly lockWaitMs: number;
@@ -1143,6 +1164,30 @@ const make = Effect.fn("makeWithDatabase")(function* (
         Effect.ensuring(Effect.suspend(() => release)),
       );
     });
+  // Runs inside an already-traced writer borrow or transaction acquisition.
+  const applyBoundedBusyTimeout = Effect.fnUntraced(function* (
+    targetConnection: Connection,
+    timeoutMs: number,
+  ): Effect.fn.Return<Effect.Effect<void>, SqlError> {
+    const rows = yield* targetConnection.executeUnprepared("PRAGMA busy_timeout;", [], undefined);
+    const first = rows[0] as
+      | { readonly timeout?: unknown; readonly busy_timeout?: unknown }
+      | undefined;
+    const rawTimeout = first?.timeout ?? first?.busy_timeout;
+    const numericTimeout = typeof rawTimeout === "bigint" ? Number(rawTimeout) : rawTimeout;
+    const originalTimeoutMs =
+      typeof numericTimeout === "number" && Number.isFinite(numericTimeout) && numericTimeout >= 0
+        ? Math.floor(numericTimeout)
+        : 0;
+    const clampedMs = Math.max(0, Math.floor(timeoutMs));
+    if (clampedMs === originalTimeoutMs) {
+      return Effect.void;
+    }
+    yield* targetConnection.executeUnprepared(`PRAGMA busy_timeout = ${clampedMs};`, [], undefined);
+    return targetConnection
+      .executeUnprepared(`PRAGMA busy_timeout = ${originalTimeoutMs};`, [], undefined)
+      .pipe(Effect.ignore);
+  });
   const borrowTarget = <A, E, R>(
     target: {
       readonly name: Acquired["connection"];
@@ -1150,13 +1195,15 @@ const make = Effect.fn("makeWithDatabase")(function* (
       readonly connection: Connection;
     },
     use: (connection: Connection) => Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E, R> =>
+  ): Effect.Effect<A, E | SqlError, R> =>
     Effect.withFiber((fiber) => {
       const clock = fiber.getRef(Clock.Clock);
       const start = clock.monotonicTimeNanosUnsafe();
       const ownerAtWaitStart = target.name === "writer" ? activeWriter : undefined;
       const owner = target.name === "writer" ? connectionOwner(fiber) : undefined;
-      const useConnection = Effect.suspend(() => {
+      const boundedBusyTimeoutMs =
+        target.name === "writer" ? fiber.getRef(WriterBusyTimeout) : undefined;
+      const useConnection = Effect.suspend((): Effect.Effect<A, E | SqlError, R> => {
         if (target.name === "writer") activeWriter = owner;
         if (
           fiber.getRef(References.TracerEnabled) &&
@@ -1164,7 +1211,16 @@ const make = Effect.fn("makeWithDatabase")(function* (
         ) {
           annotateAcquired(fiber, acquired(target, clock, start), ownerAtWaitStart);
         }
-        return use(target.connection);
+        if (boundedBusyTimeoutMs === undefined) {
+          return use(target.connection);
+        }
+        return Effect.uninterruptibleMask((restore) =>
+          Effect.flatMap(
+            applyBoundedBusyTimeout(target.connection, boundedBusyTimeoutMs),
+            (restoreBusyTimeout) =>
+              restore(use(target.connection)).pipe(Effect.ensuring(restoreBusyTimeout)),
+          ),
+        );
       });
       const useOwnedConnection =
         target.name === "writer"
@@ -1217,17 +1273,31 @@ const make = Effect.fn("makeWithDatabase")(function* (
         const pending = fiber.getRef(TransactionAcquire);
         const ownerAtWaitStart = target.name === "writer" ? activeWriter : undefined;
         const owner = target.name === "writer" ? connectionOwner(fiber) : undefined;
+        const boundedBusyTimeoutMs =
+          target.name === "writer" ? fiber.getRef(WriterBusyTimeout) : undefined;
         const acquire = Effect.tap((pending?.restore ?? restore)(target.lock.take(1)), () => {
           if (target.name === "writer") activeWriter = owner;
           if (pending !== undefined) {
             pending.acquired = acquired(target, clock, start);
             pending.ownerAtWaitStart = ownerAtWaitStart;
           }
-          return Scope.addFinalizer(
+          // Register lock release first; Scope runs finalizers LIFO so busy_timeout restores
+          // before the writer permit is released to any waiting fiber.
+          const registerRelease = Scope.addFinalizer(
             scope,
             Effect.sync(() => {
               if (target.name === "writer" && activeWriter === owner) activeWriter = undefined;
             }).pipe(Effect.andThen(target.lock.release(1))),
+          );
+          if (boundedBusyTimeoutMs === undefined) {
+            return registerRelease;
+          }
+          return Effect.andThen(
+            registerRelease,
+            Effect.flatMap(
+              applyBoundedBusyTimeout(target.connection, boundedBusyTimeoutMs),
+              (restoreBusyTimeout) => Scope.addFinalizer(scope, restoreBusyTimeout),
+            ),
           );
         });
         return Effect.as(

@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests exercise real node:sqlite WAL/locking/immutable controls and temp fixture files.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeURL from "node:url";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
@@ -701,16 +703,21 @@ describe("AntigravityCompactionReader", () => {
   );
 
   it.live(
-    "enforces hard 4-worker cap across 7 sequential 250ms timeouts on a stalled DB, fails fast on saturation, and recovers cleanly to read 256 rows",
+    "enforces hard 4-worker cap across 7 concurrent 250ms timeouts on stalled DBs, fails fast on saturation, and recovers cleanly to read 256 rows",
     () =>
       Effect.gen(function* () {
         // Wait for any terminating worker from prior tests to finish exiting so stats start clean.
         yield* waitForAntigravityCompactionWorkersDrained().pipe(Effect.timeoutOption(10_000));
 
-        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const fs = yield* FileSystem.FileSystem;
+        const profileDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-compaction-cap-",
+        });
+        const convDir = NodePath.join(profileDir, "antigravity-acp", "conversations");
+        yield* Effect.tryPromise(() => NodeFSP.mkdir(convDir, { recursive: true }));
 
         // Calibrate a stalled SQLite recursive CTE view to run >= 1,400 ms so all 4 workers
-        // remain terminating simultaneously across 7 sequential 250 ms timeouts.
+        // remain active simultaneously until their 250 ms timeout triggers SIGKILL.
         const probeDb = new NodeSqlite.DatabaseSync(":memory:");
         let targetIterations = 2_000_000;
         try {
@@ -736,74 +743,96 @@ describe("AntigravityCompactionReader", () => {
           probeDb.close();
         }
 
-        const slowDb = new NodeSqlite.DatabaseSync(dbPath);
-        try {
-          slowDb.exec(`
-            CREATE VIEW steps AS
-            WITH RECURSIVE slow(n) AS (
-              SELECT 1
-              UNION ALL
-              SELECT n + 1 FROM slow WHERE n < ${targetIterations}
-            )
-            SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
-            FROM (SELECT COUNT(*) FROM slow);
-          `);
-        } finally {
-          slowDb.close();
+        const sessionIds = Array.from(
+          { length: 7 },
+          (_, index) => `40000000-0000-4000-8000-00000000000${index + 1}`,
+        );
+        for (const sessionId of sessionIds) {
+          const slowDb = new NodeSqlite.DatabaseSync(NodePath.join(convDir, `${sessionId}.db`));
+          try {
+            slowDb.exec(`
+              CREATE VIEW steps AS
+              WITH RECURSIVE slow(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+              )
+              SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+              FROM (SELECT COUNT(*) FROM slow);
+            `);
+          } finally {
+            slowDb.close();
+          }
         }
 
         let peakTotalWorkers = 0;
-        let peakTerminatingWorkers = 0;
+        let peakActiveOrTerminating = 0;
+
+        // Fire 7 concurrent reads across 7 distinct stalled sessions: 4 occupy the bounded
+        // child-process pool and hit the 250 ms timeout (triggering immediate SIGKILL), while
+        // the extra 3 fail fast with `pool-saturated`.
+        const results = yield* Effect.forEach(
+          sessionIds,
+          (sessionId) =>
+            Effect.gen(function* () {
+              const callStart = yield* Clock.currentTimeMillis;
+              const outcome = yield* readAntigravityCompactions({
+                profileDirectory: profileDir,
+                sessionId,
+                afterStepIndex: -1,
+              }).pipe(Effect.timeoutOption(250));
+              const callElapsedMs = (yield* Clock.currentTimeMillis) - callStart;
+              const stats = getAntigravityCompactionWorkerPoolStats();
+              peakTotalWorkers = Math.max(peakTotalWorkers, stats.totalWorkers);
+              peakActiveOrTerminating = Math.max(
+                peakActiveOrTerminating,
+                stats.activeWorkers + stats.terminatingWorkers,
+              );
+              assert.isAtMost(stats.totalWorkers, stats.maxWorkers);
+              assert.isBelow(callElapsedMs, 600);
+              return { outcome, callElapsedMs };
+            }),
+          { concurrency: "unbounded" },
+        );
+
         let timedOutCalls = 0;
         let poolSaturatedCalls = 0;
-
-        for (let attempt = 0; attempt < 7; attempt += 1) {
-          const callStart = yield* Clock.currentTimeMillis;
-          const outcome = yield* readAntigravityCompactions({
-            profileDirectory: profileDir,
-            sessionId: VALID_UUID_1,
-            afterStepIndex: -1,
-          }).pipe(Effect.timeoutOption(250));
-          const callElapsedMs = (yield* Clock.currentTimeMillis) - callStart;
-
-          const stats = getAntigravityCompactionWorkerPoolStats();
-          peakTotalWorkers = Math.max(peakTotalWorkers, stats.totalWorkers);
-          peakTerminatingWorkers = Math.max(peakTerminatingWorkers, stats.terminatingWorkers);
-
-          assert.isBelow(callElapsedMs, 500);
-          assert.isAtMost(stats.totalWorkers, stats.maxWorkers);
-          assert.isAtMost(stats.terminatingWorkers, stats.maxWorkers);
-
-          if (Option.isNone(outcome)) {
+        for (const entry of results) {
+          if (Option.isNone(entry.outcome)) {
             timedOutCalls += 1;
           } else if (
-            outcome.value.state === "unknown" &&
-            outcome.value.reason === "pool-saturated"
+            entry.outcome.value.state === "unknown" &&
+            entry.outcome.value.reason === "pool-saturated"
           ) {
             poolSaturatedCalls += 1;
+            assert.isBelow(entry.callElapsedMs, 100);
           } else {
             assert.fail(
-              `Expected 250ms timeout or pool-saturated on stalled DB, got ${JSON.stringify(outcome.value)}`,
+              `Expected 250ms timeout or pool-saturated on stalled DB, got ${JSON.stringify(entry.outcome.value)}`,
             );
           }
         }
 
         // Peak live + terminating workers MUST NEVER exceed MAX_WORKERS (4).
         assert.isAtMost(peakTotalWorkers, 4);
-        assert.isAtMost(peakTerminatingWorkers, 4);
-        assert.isAtLeast(timedOutCalls, 4);
-        assert.isAtLeast(poolSaturatedCalls, 1);
+        assert.isAtMost(peakActiveOrTerminating, 4);
+        assert.equal(timedOutCalls, 4);
+        assert.equal(poolSaturatedCalls, 3);
 
-        // Wait for terminating workers to finish exiting so all pool slots recover cleanly.
+        // SIGKILL tears down stalled SQLite children in milliseconds; pool drains immediately.
+        const drainStart = yield* Clock.currentTimeMillis;
         const drained = yield* waitForAntigravityCompactionWorkersDrained().pipe(
-          Effect.timeoutOption(15_000),
+          Effect.timeoutOption(5_000),
         );
+        const drainElapsedMs = (yield* Clock.currentTimeMillis) - drainStart;
         assert.isTrue(Option.isSome(drained));
+        assert.isBelow(drainElapsedMs, 500);
         assert.equal(getAntigravityCompactionWorkerPoolStats().terminatingWorkers, 0);
 
         // Replace with a normal 256-row multi-page DB and verify full recovery.
-        yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
-        const recoveryDb = new NodeSqlite.DatabaseSync(dbPath);
+        const recoveryPath = NodePath.join(convDir, `${sessionIds[0]!}.db`);
+        yield* Effect.tryPromise(() => NodeFSP.rm(recoveryPath, { force: true }));
+        const recoveryDb = new NodeSqlite.DatabaseSync(recoveryPath);
         try {
           createStepsSchema(recoveryDb);
           recoveryDb.exec(`
@@ -821,13 +850,274 @@ describe("AntigravityCompactionReader", () => {
 
         const recovered = yield* readAntigravityCompactions({
           profileDirectory: profileDir,
-          sessionId: VALID_UUID_1,
+          sessionId: sessionIds[0]!,
           afterStepIndex: -1,
         });
         assert.equal(recovered.state, "ok");
         if (recovered.state === "ok") {
           assert.equal(recovered.compactions.length, 256);
           assert.equal(recovered.nextTerminalStepIndex, 256);
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "parent process exits naturally in < 300ms after a 250ms timeout on a >= 2500ms SQLite stall and leaves zero helper processes behind",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const healthyDbPath = NodePath.join(
+          profileDir,
+          "antigravity-acp",
+          "conversations",
+          `${VALID_UUID_2}.db`,
+        );
+
+        // Calibrate a stalled SQLite recursive CTE view to run >= 2,600 ms.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations = 4_000_000;
+        try {
+          const probeIterations = 250_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 2_800),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        const slowDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          slowDb.exec(`
+            CREATE VIEW steps AS
+            WITH RECURSIVE slow(n) AS (
+              SELECT 1
+              UNION ALL
+              SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+            )
+            SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+            FROM (SELECT COUNT(*) FROM slow);
+          `);
+        } finally {
+          slowDb.close();
+        }
+
+        const healthyDb = new NodeSqlite.DatabaseSync(healthyDbPath);
+        try {
+          createStepsSchema(healthyDb);
+          healthyDb.exec(`
+            INSERT INTO steps (idx, step_type, status, metadata, error_details)
+            VALUES (7, 23, 3, NULL, NULL);
+          `);
+        } finally {
+          healthyDb.close();
+        }
+
+        const clock = yield* Clock.Clock;
+        const readerUrl = new URL("./AntigravityCompactionReader.ts", import.meta.url).href;
+        const isPidAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (error) {
+            return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+          }
+        };
+        const waitForPidReaped = Effect.fnUntraced(function* (pid: number) {
+          const deadline = (yield* Clock.currentTimeMillis) + 500;
+          while (isPidAlive(pid)) {
+            if ((yield* Clock.currentTimeMillis) >= deadline) {
+              return false;
+            }
+            yield* Effect.callback<void>((resume) => {
+              const handle = setImmediate(() => resume(Effect.void));
+              return Effect.sync(() => clearImmediate(handle));
+            });
+          }
+          return true;
+        });
+
+        const runChildExitProbe = (mode: "stalled" | "healthy") =>
+          Effect.tryPromise(
+            () =>
+              new Promise<{
+                readonly exitCode: number | null;
+                readonly exitSignal: NodeJS.Signals | null;
+                readonly postDoneExitMs: number;
+                readonly workerPids: ReadonlyArray<number>;
+                readonly markerPayload: Record<string, unknown>;
+              }>((resolve, reject) => {
+                const script =
+                  mode === "stalled"
+                    ? `
+                      import * as Effect from "effect/Effect";
+                      import * as Option from "effect/Option";
+                      import {
+                        getAntigravityCompactionWorkerPoolStats,
+                        readAntigravityCompactions,
+                      } from ${JSON.stringify(readerUrl)};
+
+                      const observedPids = new Set();
+                      const sampleTimer = setInterval(() => {
+                        for (const pid of getAntigravityCompactionWorkerPoolStats().workerPids) {
+                          observedPids.add(pid);
+                        }
+                      }, 25);
+                      const outcome = await Effect.runPromise(
+                        readAntigravityCompactions({
+                          profileDirectory: process.argv[1],
+                          sessionId: process.argv[2],
+                          afterStepIndex: -1,
+                        }).pipe(Effect.timeoutOption(250)),
+                      );
+                      clearInterval(sampleTimer);
+                      for (const pid of getAntigravityCompactionWorkerPoolStats().workerPids) {
+                        observedPids.add(pid);
+                      }
+                      process.stdout.write(
+                        "PROBE_DONE " +
+                          JSON.stringify({
+                            timedOut: Option.isNone(outcome),
+                            workerPids: Array.from(observedPids),
+                          }) +
+                          "\\n",
+                      );
+                      // Intentionally do NOT call process.exit(); let Node exit naturally.
+                    `
+                    : `
+                      import * as Effect from "effect/Effect";
+                      import {
+                        getAntigravityCompactionWorkerPoolStats,
+                        readAntigravityCompactions,
+                      } from ${JSON.stringify(readerUrl)};
+
+                      const result = await Effect.runPromise(
+                        readAntigravityCompactions({
+                          profileDirectory: process.argv[1],
+                          sessionId: process.argv[2],
+                          afterStepIndex: -1,
+                        }),
+                      );
+                      const stats = getAntigravityCompactionWorkerPoolStats();
+                      process.stdout.write(
+                        "PROBE_DONE " +
+                          JSON.stringify({
+                            state: result.state,
+                            idleWorkers: stats.idleWorkers,
+                            workerPids: stats.workerPids,
+                          }) +
+                          "\\n",
+                      );
+                      // Intentionally do NOT call process.exit(); idle helper must NOT keep Node alive.
+                    `;
+
+                const childEnv: NodeJS.ProcessEnv = { ...process.env };
+                delete childEnv.NODE_OPTIONS;
+                const child = NodeChildProcess.spawn(
+                  process.execPath,
+                  [
+                    "--input-type=module",
+                    "-e",
+                    script,
+                    profileDir,
+                    mode === "stalled" ? VALID_UUID_1 : VALID_UUID_2,
+                  ],
+                  {
+                    cwd: NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+                    stdio: ["ignore", "pipe", "pipe"],
+                    env: childEnv,
+                  },
+                );
+
+                let stdout = "";
+                let stderr = "";
+                let doneSeenAt: number | null = null;
+                let markerPayload: Record<string, unknown> = {};
+
+                child.stdout.setEncoding("utf8");
+                child.stdout.on("data", (chunk: string) => {
+                  stdout += chunk;
+                  if (doneSeenAt === null) {
+                    const match = stdout.match(/^PROBE_DONE (.+)$/m);
+                    if (match) {
+                      doneSeenAt = clock.currentTimeMillisUnsafe();
+                      markerPayload = JSON.parse(match[1]!) as Record<string, unknown>;
+                    }
+                  }
+                });
+                child.stderr.setEncoding("utf8");
+                child.stderr.on("data", (chunk: string) => {
+                  stderr += chunk;
+                });
+                child.once("error", reject);
+                child.once("exit", (exitCode, exitSignal) => {
+                  if (doneSeenAt === null) {
+                    reject(
+                      new Error(
+                        `Child probe (${mode}) exited before PROBE_DONE (code=${String(exitCode)}, signal=${String(exitSignal)}): ${stderr}`,
+                      ),
+                    );
+                    return;
+                  }
+                  const postDoneExitMs = clock.currentTimeMillisUnsafe() - doneSeenAt;
+                  const workerPids = Array.isArray(markerPayload.workerPids)
+                    ? (markerPayload.workerPids as Array<number>)
+                    : [];
+                  resolve({
+                    exitCode,
+                    exitSignal,
+                    postDoneExitMs,
+                    workerPids,
+                    markerPayload,
+                  });
+                });
+              }),
+          );
+
+        // 1. Stalled >= 2,500 ms SQLite read under 250 ms timeout:
+        //    Parent must exit naturally in < 300 ms (NOT 2.40-3.68 s) with zero helper leftovers.
+        const stalledProbe = yield* runChildExitProbe("stalled");
+        assert.equal(stalledProbe.exitCode, 0);
+        assert.isNull(stalledProbe.exitSignal);
+        assert.equal(stalledProbe.markerPayload.timedOut, true);
+        assert.isAtLeast(stalledProbe.workerPids.length, 1);
+        assert.isBelow(stalledProbe.postDoneExitMs, 300);
+
+        for (const pid of stalledProbe.workerPids) {
+          assert.isTrue(
+            yield* waitForPidReaped(pid),
+            `Helper PID ${pid} remained alive after stalled exit`,
+          );
+        }
+
+        // 2. Healthy read leaving an idle warm helper in the pool:
+        //    Idle helper must NOT hold the parent open, and process.once('exit') must kill it cleanly.
+        const healthyProbe = yield* runChildExitProbe("healthy");
+        assert.equal(healthyProbe.exitCode, 0);
+        assert.isNull(healthyProbe.exitSignal);
+        assert.equal(healthyProbe.markerPayload.state, "ok");
+        assert.equal(healthyProbe.markerPayload.idleWorkers, 1);
+        assert.isAtLeast(healthyProbe.workerPids.length, 1);
+        assert.isBelow(healthyProbe.postDoneExitMs, 300);
+
+        for (const pid of healthyProbe.workerPids) {
+          assert.isTrue(
+            yield* waitForPidReaped(pid),
+            `Idle helper PID ${pid} remained alive after normal exit`,
+          );
         }
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );

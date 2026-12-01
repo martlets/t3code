@@ -472,9 +472,34 @@ const layerBase: Layer.Layer<
 
     // The enclosing write or commit span already traces this per-event projection merge.
     const updateAntigravityCompactionCursorOnly = Effect.fnUntraced(function* (
+      threadId: ThreadId,
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       providerThreadId: ProviderThreadId,
     ) {
+      // Recheck thread eligibility and (thread_id, provider_thread_id) ownership inside
+      // BEGIN IMMEDIATE before preparing or writing either compaction or cursor events.
+      const rows = yield* sql<{ readonly payload_json: string }>`
+        SELECT pt.payload_json
+        FROM orchestration_v2_projection_provider_threads pt
+        INNER JOIN orchestration_v2_projection_threads t
+          ON t.thread_id = pt.thread_id
+        WHERE pt.provider_thread_id = ${providerThreadId}
+          AND pt.thread_id = ${threadId}
+          AND COALESCE(pt.driver, pt.provider) = 'antigravity'
+          AND pt.owner_node_id IS NULL
+          AND t.deleted_at IS NULL
+          AND t.archived_at IS NULL
+        LIMIT 1
+      `;
+      const payloadJson = rows[0]?.payload_json;
+      if (payloadJson === undefined) {
+        return [] as ReadonlyArray<OrchestrationV2DomainEvent>;
+      }
+      const current = yield* decodeProviderThreadPayload(payloadJson);
+      if (current.ownerNodeId !== null || current.driver !== "antigravity") {
+        return [] as ReadonlyArray<OrchestrationV2DomainEvent>;
+      }
+
       const mergedEvents: Array<OrchestrationV2DomainEvent> = [];
       for (const event of events) {
         if (
@@ -493,17 +518,6 @@ const layerBase: Layer.Layer<
           continue;
         }
         if (event.type === "provider-thread.updated" && event.payload.id === providerThreadId) {
-          const rows = yield* sql<{ readonly payload_json: string }>`
-            SELECT payload_json
-            FROM orchestration_v2_projection_provider_threads
-            WHERE provider_thread_id = ${providerThreadId}
-            LIMIT 1
-          `;
-          const payloadJson = rows[0]?.payload_json;
-          if (payloadJson === undefined) {
-            continue;
-          }
-          const current = yield* decodeProviderThreadPayload(payloadJson);
           const incomingCursor = event.payload.nativeMetadata?.antigravityCompactionCursor;
           if (incomingCursor === undefined) {
             mergedEvents.push(event);
@@ -798,7 +812,11 @@ const layerBase: Layer.Layer<
           const preparedEvents =
             cursorProviderThreadId === undefined
               ? input.events
-              : yield* updateAntigravityCompactionCursorOnly(input.events, cursorProviderThreadId);
+              : yield* updateAntigravityCompactionCursorOnly(
+                  input.threadId,
+                  input.events,
+                  cursorProviderThreadId,
+                );
           if (
             cursorProviderThreadId !== undefined &&
             preparedEvents.length === 0 &&

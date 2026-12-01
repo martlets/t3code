@@ -10,6 +10,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -25,6 +26,7 @@ import * as SqlError from "effect/sql/SqlError";
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import {
   type AntigravityCompactionReadResult,
+  prewarmAntigravityCompactionReader,
   readAntigravityCompactions,
 } from "../provider/acp/AntigravityCompactionReader.ts";
 import * as EventSink from "./EventSink.ts";
@@ -36,9 +38,8 @@ const decodeProviderThread = Schema.decodeUnknownEffect(
 );
 
 export const DEFAULT_STARTUP_RECONCILE_BUDGET_MS = 2_000;
-const DEFAULT_STARTUP_BUDGET_HEADROOM_MS = 100;
+const DEFAULT_STARTUP_BUDGET_HEADROOM_MS = 400;
 const FOREGROUND_COMMIT_BUSY_TIMEOUT_MAX_MS = 100;
-const DEFAULT_APP_DB_BUSY_TIMEOUT_MS = 5_000;
 const PER_THREAD_READ_TIMEOUT_MS = 250;
 
 const isSqliteBusyError = (error: unknown, depth = 0, seen = new Set<unknown>()): boolean => {
@@ -76,32 +77,6 @@ const isSqliteBusyError = (error: unknown, depth = 0, seen = new Set<unknown>())
   }
   return false;
 };
-
-const withBoundedBusyTimeout = <A, E, R>(
-  sql: SqlClient.SqlClient,
-  boundedMs: number,
-  effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E | SqlError.SqlError, R> =>
-  Effect.uninterruptibleMask((restore) =>
-    Effect.gen(function* () {
-      const currentRows = yield* sql.unsafe<{
-        readonly timeout?: number;
-        readonly busy_timeout?: number;
-      }>("PRAGMA busy_timeout;");
-      const rawTimeout = currentRows[0]?.timeout ?? currentRows[0]?.busy_timeout;
-      const originalTimeoutMs =
-        typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 0
-          ? Math.floor(rawTimeout)
-          : DEFAULT_APP_DB_BUSY_TIMEOUT_MS;
-      const clampedMs = Math.max(0, Math.floor(boundedMs));
-      yield* sql.unsafe(`PRAGMA busy_timeout = ${clampedMs};`);
-      return yield* restore(effect).pipe(
-        Effect.ensuring(
-          sql.unsafe(`PRAGMA busy_timeout = ${originalTimeoutMs};`).pipe(Effect.ignore),
-        ),
-      );
-    }),
-  );
 
 const yieldToEventLoop: Effect.Effect<void> = Effect.callback<void>((resume) => {
   const handle = setImmediate(() => {
@@ -213,7 +188,7 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
   }> {
     const hasBudget = Number.isFinite(budgetMs);
     const headroomMs = hasBudget
-      ? Math.min(DEFAULT_STARTUP_BUDGET_HEADROOM_MS, Math.floor(Math.max(0, budgetMs) * 0.1))
+      ? Math.min(DEFAULT_STARTUP_BUDGET_HEADROOM_MS, Math.floor(Math.max(0, budgetMs) * 0.2))
       : 0;
     const effectiveBudgetMs = hasBudget
       ? Math.max(0, budgetMs - headroomMs)
@@ -438,8 +413,7 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
         });
 
         const commitOutcome = hasBudget
-          ? yield* withBoundedBusyTimeout(
-              sql,
+          ? yield* NodeSqliteClient.withWriterBusyTimeout(
               Math.max(
                 0,
                 Math.min(FOREGROUND_COMMIT_BUSY_TIMEOUT_MAX_MS, Math.floor(remainingBeforeCommit)),
@@ -552,6 +526,7 @@ export class AntigravityCompactionReconcilerService extends Context.Service<
 export const layer = Layer.effect(
   AntigravityCompactionReconcilerService,
   Effect.gen(function* () {
+    prewarmAntigravityCompactionReader();
     const sql = yield* SqlClient.SqlClient;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const eventSink = yield* EventSink.EventSinkV2;

@@ -1,8 +1,10 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Isolated child-process reader enables instant SIGKILL cancellation on stalled SQLite queries.
+import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Direct read-only lstat avoids Effect FileSystem overhead and keeps symlink checks exact.
 import * as NodeFSP from "node:fs/promises";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Path join for profile-local conversation DB path without requiring Path service.
 import * as NodePath from "node:path";
-import * as NodeWorkerThreads from "node:worker_threads";
+import * as NodeSea from "node:sea";
 
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
@@ -11,6 +13,11 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { fields, nested, numberAt, timestamp } from "../Drivers/antigravityProtobuf.ts";
+import {
+  ANTIGRAVITY_COMPACTION_READER_WORKER_ENV,
+  type CompactionWorkerWireReply,
+  type SerializedCheckpointRow,
+} from "./antigravityCompactionReaderWorker.ts";
 
 /**
  * Antigravity native `CortexStepType.CHECKPOINT`.
@@ -200,36 +207,28 @@ interface RawCheckpointRow {
   readonly error_details: unknown;
 }
 
-type CompactionWorkerReply =
-  | { readonly id: number; readonly rows: ReadonlyArray<RawCheckpointRow> }
-  | { readonly id: number; readonly corruptRow: true }
-  | { readonly id: number; readonly cancelled: true }
-  | {
-      readonly id: number;
-      readonly error: {
-        readonly message: string;
-        readonly code?: unknown;
-        readonly errcode?: unknown;
-        readonly errstr?: unknown;
-      };
-    };
+const NON_NULL_ERROR_DETAILS = new Uint8Array(0);
 
-// Inline worker source also runs in bundles and single-executable builds without module files.
-const compactionReaderWorkerSource = `
-const { parentPort } = require("node:worker_threads");
+// Inline child-process loop used in Vitest/Node source mode where process.execPath is `node`.
+// Compiled Node SEA binaries instead dispatch T3_ANTIGRAVITY_COMPACTION_READER_WORKER=1 in bin.ts.
+const compactionReaderChildSource = `
 const { DatabaseSync } = require("node:sqlite");
 
 const STEP_TYPE_CHECKPOINT = ${STEP_TYPE_CHECKPOINT};
 const COMPACTION_PAGE_ROWS = ${COMPACTION_PAGE_ROWS};
 
-parentPort.on("message", ({ id, dbPath, afterStepIndex, cancelFlag }) => {
-  const cancel = cancelFlag ? new Int32Array(cancelFlag) : null;
+function writeReply(reply) {
+  try {
+    process.stdout.write(JSON.stringify(reply) + "\\n");
+  } catch {
+    process.exit(0);
+  }
+}
+
+function handleRequest(request) {
+  const { id, dbPath, afterStepIndex } = request;
   let db;
   try {
-    if (cancel && Atomics.load(cancel, 0) !== 0) {
-      parentPort.postMessage({ id, cancelled: true });
-      return;
-    }
     // Strictly read-only without immutable=1 so WAL frames written by the live
     // Antigravity process are always visible to the reader.
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
@@ -240,16 +239,35 @@ parentPort.on("message", ({ id, dbPath, afterStepIndex, cancelFlag }) => {
     const allRows = [];
     let cursorIdx = afterStepIndex;
     while (true) {
-      if (cancel && Atomics.load(cancel, 0) !== 0) {
-        parentPort.postMessage({ id, cancelled: true });
-        return;
-      }
       const rows = stmt.all(STEP_TYPE_CHECKPOINT, cursorIdx, COMPACTION_PAGE_ROWS);
       if (rows.length === 0) {
         break;
       }
       for (let i = 0; i < rows.length; i += 1) {
-        allRows.push(rows[i]);
+        const row = rows[i];
+        const idx = typeof row.idx === "bigint" ? Number(row.idx) : row.idx;
+        const status = typeof row.status === "bigint" ? Number(row.status) : row.status;
+        const metadataKind =
+          row.metadata === null || row.metadata === undefined
+            ? "null"
+            : row.metadata instanceof Uint8Array
+              ? "bytes"
+              : "invalid";
+        const metadataBase64 =
+          row.metadata instanceof Uint8Array
+            ? Buffer.from(
+                row.metadata.buffer,
+                row.metadata.byteOffset,
+                row.metadata.byteLength,
+              ).toString("base64")
+            : null;
+        allRows.push({
+          idx,
+          status,
+          metadataKind,
+          metadataBase64,
+          errorDetailsIsNull: row.error_details === null,
+        });
       }
       if (rows.length < COMPACTION_PAGE_ROWS) {
         break;
@@ -257,14 +275,14 @@ parentPort.on("message", ({ id, dbPath, afterStepIndex, cancelFlag }) => {
       const lastRow = rows[rows.length - 1];
       const lastIdx = typeof lastRow.idx === "bigint" ? Number(lastRow.idx) : lastRow.idx;
       if (typeof lastIdx !== "number" || !Number.isSafeInteger(lastIdx) || lastIdx <= cursorIdx) {
-        parentPort.postMessage({ id, corruptRow: true });
+        writeReply({ id, corruptRow: true });
         return;
       }
       cursorIdx = lastIdx;
     }
-    parentPort.postMessage({ id, rows: allRows });
+    writeReply({ id, rows: allRows });
   } catch (error) {
-    parentPort.postMessage({
+    writeReply({
       id,
       error: {
         message: String(error && error.message ? error.message : error),
@@ -282,14 +300,93 @@ parentPort.on("message", ({ id, dbPath, afterStepIndex, cancelFlag }) => {
       }
     }
   }
+}
+
+process.stdout.on("error", () => {
+  process.exit(0);
 });
+process.stdin.setEncoding("utf8");
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let newlineIndex = buffer.indexOf("\\n");
+  while (newlineIndex >= 0) {
+    const line = buffer.slice(0, newlineIndex).trim();
+    buffer = buffer.slice(newlineIndex + 1);
+    if (line.length > 0) {
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        newlineIndex = buffer.indexOf("\\n");
+        continue;
+      }
+      handleRequest(parsed);
+    }
+    newlineIndex = buffer.indexOf("\\n");
+  }
+});
+process.stdin.on("end", () => {
+  process.exit(0);
+});
+process.stdin.on("close", () => {
+  process.exit(0);
+});
+process.stdin.resume();
+writeReply({ ready: true });
 `;
 
-const idleWorkers: Array<NodeWorkerThreads.Worker> = [];
-const activeWorkers = new Set<NodeWorkerThreads.Worker>();
-const terminatingWorkers = new Set<NodeWorkerThreads.Worker>();
+interface RefableStream {
+  ref?: () => void;
+  unref?: () => void;
+}
+
+const WORKER_STARTUP_TIMEOUT_NS = 2_500_000_000n;
+
+interface ActiveWorkerRequest {
+  readonly requestId: number;
+  readonly payloadLine: string;
+  readonly onReply: (reply: Exclude<CompactionWorkerWireReply, { readonly ready: true }>) => void;
+  readonly onFailure: (cause: unknown) => void;
+}
+
+interface ReaderWorker {
+  readonly child: NodeChildProcess.ChildProcess;
+  stdoutBuffer: string;
+  activeRequest: ActiveWorkerRequest | null;
+  ready: boolean;
+  queryDispatched: boolean;
+  readonly spawnedAtNs: bigint;
+  exited: boolean;
+}
+
+const idleWorkers: Array<ReaderWorker> = [];
+const bootingWorkers = new Set<ReaderWorker>();
+const activeWorkers = new Set<ReaderWorker>();
+const terminatingWorkers = new Set<ReaderWorker>();
 const terminationDrainWaiters = new Set<() => void>();
 let nextWorkerRequestId = 1;
+let processExitCleanupInstalled = false;
+
+function isRunningInsideSea(): boolean {
+  try {
+    return NodeSea.isSea();
+  } catch {
+    return false;
+  }
+}
+
+function unrefChild(worker: ReaderWorker): void {
+  worker.child.unref();
+  (worker.child.stdin as RefableStream | null)?.unref?.();
+  (worker.child.stdout as RefableStream | null)?.unref?.();
+}
+
+function refChild(worker: ReaderWorker): void {
+  worker.child.ref();
+  (worker.child.stdin as RefableStream | null)?.ref?.();
+  (worker.child.stdout as RefableStream | null)?.ref?.();
+}
 
 function notifyTerminationDrainIfEmpty(): void {
   if (terminatingWorkers.size > 0 || terminationDrainWaiters.size === 0) {
@@ -300,6 +397,34 @@ function notifyTerminationDrainIfEmpty(): void {
   for (const resolve of waiters) {
     resolve();
   }
+}
+
+function ensureProcessExitCleanup(): void {
+  if (processExitCleanupInstalled) {
+    return;
+  }
+  processExitCleanupInstalled = true;
+  process.once("exit", () => {
+    const allWorkers = new Set<ReaderWorker>([
+      ...idleWorkers,
+      ...bootingWorkers,
+      ...activeWorkers,
+      ...terminatingWorkers,
+    ]);
+    idleWorkers.length = 0;
+    bootingWorkers.clear();
+    activeWorkers.clear();
+    terminatingWorkers.clear();
+    for (const worker of allWorkers) {
+      if (!worker.exited) {
+        try {
+          worker.child.kill("SIGKILL");
+        } catch {
+          // ignore cleanup failure on process exit
+        }
+      }
+    }
+  });
 }
 
 export function waitForAntigravityCompactionWorkersDrained(): Effect.Effect<void> {
@@ -324,67 +449,227 @@ export interface AntigravityCompactionWorkerPoolStats {
   readonly idleWorkers: number;
   readonly terminatingWorkers: number;
   readonly totalWorkers: number;
+  readonly workerPids: ReadonlyArray<number>;
 }
 
 export function getAntigravityCompactionWorkerPoolStats(): AntigravityCompactionWorkerPoolStats {
+  const pids: Array<number> = [];
+  const seen = new Set<ReaderWorker>();
+  for (const worker of [
+    ...idleWorkers,
+    ...bootingWorkers,
+    ...activeWorkers,
+    ...terminatingWorkers,
+  ]) {
+    if (seen.has(worker) || worker.exited) {
+      continue;
+    }
+    seen.add(worker);
+    if (typeof worker.child.pid === "number") {
+      pids.push(worker.child.pid);
+    }
+  }
   return {
     maxWorkers: MAX_CONCURRENT_WORKERS,
     activeWorkers: activeWorkers.size,
     idleWorkers: idleWorkers.length,
     terminatingWorkers: terminatingWorkers.size,
-    totalWorkers: idleWorkers.length + activeWorkers.size + terminatingWorkers.size,
+    totalWorkers:
+      idleWorkers.length + bootingWorkers.size + activeWorkers.size + terminatingWorkers.size,
+    workerPids: pids,
   };
 }
 
 function totalWorkerCount(): number {
-  return idleWorkers.length + activeWorkers.size + terminatingWorkers.size;
+  return idleWorkers.length + bootingWorkers.size + activeWorkers.size + terminatingWorkers.size;
 }
 
-function removeIdleWorker(worker: NodeWorkerThreads.Worker): void {
+function removeIdleWorker(worker: ReaderWorker): void {
   const index = idleWorkers.indexOf(worker);
   if (index >= 0) {
     idleWorkers.splice(index, 1);
   }
 }
 
-function spawnWorker(): NodeWorkerThreads.Worker {
-  const worker = new NodeWorkerThreads.Worker(compactionReaderWorkerSource, { eval: true });
-  worker.unref();
-  worker.on("exit", () => {
-    removeIdleWorker(worker);
-    activeWorkers.delete(worker);
+function terminateTrackedWorker(worker: ReaderWorker): void {
+  worker.activeRequest = null;
+  worker.queryDispatched = false;
+  removeIdleWorker(worker);
+  bootingWorkers.delete(worker);
+  activeWorkers.delete(worker);
+  unrefChild(worker);
+  if (worker.exited) {
     terminatingWorkers.delete(worker);
     notifyTerminationDrainIfEmpty();
-  });
-  worker.on("error", () => {
-    removeIdleWorker(worker);
-  });
-  return worker;
-}
-
-function terminateTrackedWorker(worker: NodeWorkerThreads.Worker): void {
-  removeIdleWorker(worker);
-  activeWorkers.delete(worker);
+    return;
+  }
   if (terminatingWorkers.has(worker)) {
-    worker.unref();
     return;
   }
   terminatingWorkers.add(worker);
-  const releaseTerminatingSlot = () => {
+  try {
+    worker.child.stdin?.destroy();
+  } catch {
+    // ignore stream teardown failure
+  }
+  try {
+    worker.child.stdout?.destroy();
+  } catch {
+    // ignore stream teardown failure
+  }
+  let signaled = false;
+  try {
+    signaled = worker.child.kill("SIGKILL");
+  } catch {
+    signaled = false;
+  }
+  if (
+    !signaled &&
+    (worker.child.exitCode !== null ||
+      worker.child.signalCode !== null ||
+      worker.child.pid === undefined)
+  ) {
+    worker.exited = true;
     terminatingWorkers.delete(worker);
     notifyTerminationDrainIfEmpty();
-  };
-  worker.once("exit", releaseTerminatingSlot);
-  const termination = worker.terminate();
-  // Node 26's worker.terminate() calls ref() internally; immediately unref() after
-  // initiating termination so stalled workers never keep the Node event loop alive on exit.
-  worker.unref();
-  void termination.then(releaseTerminatingSlot, releaseTerminatingSlot);
+  }
 }
 
-function releaseIdleWorker(worker: NodeWorkerThreads.Worker): void {
+function spawnWorker(): ReaderWorker {
+  ensureProcessExitCleanup();
+  const isSea = isRunningInsideSea();
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete childEnv.NODE_OPTIONS;
+  if (isSea) {
+    childEnv[ANTIGRAVITY_COMPACTION_READER_WORKER_ENV] = "1";
+  } else {
+    childEnv.ELECTRON_RUN_AS_NODE = "1";
+    delete childEnv[ANTIGRAVITY_COMPACTION_READER_WORKER_ENV];
+  }
+
+  const child = NodeChildProcess.spawn(
+    process.execPath,
+    isSea ? [] : ["-e", compactionReaderChildSource],
+    {
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true,
+      env: childEnv,
+    },
+  );
+
+  const worker: ReaderWorker = {
+    child,
+    stdoutBuffer: "",
+    activeRequest: null,
+    ready: false,
+    queryDispatched: false,
+    spawnedAtNs: process.hrtime.bigint(),
+    exited: false,
+  };
+
+  child.stdin?.on("error", () => {
+    // Broken pipe errors during SIGKILL teardown are expected.
+  });
+  child.stdout?.on("error", () => {
+    // Broken pipe errors during SIGKILL teardown are expected.
+  });
+
+  if (child.stdout !== null) {
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      worker.stdoutBuffer += chunk;
+      let newlineIndex = worker.stdoutBuffer.indexOf("\n");
+      while (newlineIndex >= 0) {
+        const line = worker.stdoutBuffer.slice(0, newlineIndex).trim();
+        worker.stdoutBuffer = worker.stdoutBuffer.slice(newlineIndex + 1);
+        if (line.length > 0) {
+          let parsed: CompactionWorkerWireReply;
+          try {
+            parsed = JSON.parse(line) as CompactionWorkerWireReply;
+          } catch (cause) {
+            const pending = worker.activeRequest;
+            terminateTrackedWorker(worker);
+            pending?.onFailure(cause);
+            return;
+          }
+          if ("ready" in parsed && parsed.ready === true) {
+            worker.ready = true;
+            bootingWorkers.delete(worker);
+            const pending = worker.activeRequest;
+            if (pending !== null) {
+              dispatchRequestToWorker(worker, pending);
+            } else if (!activeWorkers.has(worker)) {
+              releaseIdleWorker(worker);
+            }
+            newlineIndex = worker.stdoutBuffer.indexOf("\n");
+            continue;
+          }
+          const pending = worker.activeRequest;
+          if (pending !== null && "id" in parsed && parsed.id === pending.requestId) {
+            worker.queryDispatched = false;
+            pending.onReply(parsed);
+          }
+        }
+        newlineIndex = worker.stdoutBuffer.indexOf("\n");
+      }
+    });
+  }
+
+  const onChildClosed = (cause: unknown) => {
+    worker.exited = true;
+    worker.queryDispatched = false;
+    removeIdleWorker(worker);
+    bootingWorkers.delete(worker);
+    activeWorkers.delete(worker);
+    terminatingWorkers.delete(worker);
+    notifyTerminationDrainIfEmpty();
+    const pending = worker.activeRequest;
+    worker.activeRequest = null;
+    pending?.onFailure(cause);
+  };
+
+  child.on("exit", (code, signal) => {
+    onChildClosed(
+      new Error(
+        `Antigravity compaction reader child exited (code=${String(code)}, signal=${String(signal)})`,
+      ),
+    );
+  });
+  child.on("error", (cause) => {
+    onChildClosed(cause);
+  });
+
+  unrefChild(worker);
+  return worker;
+}
+
+function dispatchRequestToWorker(worker: ReaderWorker, request: ActiveWorkerRequest): void {
+  if (worker.exited || worker.activeRequest?.requestId !== request.requestId) {
+    return;
+  }
+  refChild(worker);
+  try {
+    const stdin = worker.child.stdin;
+    if (stdin === null || stdin.destroyed) {
+      request.onFailure(new Error("Antigravity compaction reader child stdin unavailable"));
+      return;
+    }
+    worker.queryDispatched = true;
+    stdin.write(request.payloadLine);
+  } catch (cause) {
+    request.onFailure(cause);
+  }
+}
+
+function releaseIdleWorker(worker: ReaderWorker): void {
+  worker.activeRequest = null;
+  worker.queryDispatched = false;
+  bootingWorkers.delete(worker);
   activeWorkers.delete(worker);
-  worker.unref();
+  if (worker.exited || worker.child.killed || worker.child.exitCode !== null) {
+    return;
+  }
+  unrefChild(worker);
   if (idleWorkers.length < MAX_IDLE_WORKERS && totalWorkerCount() < MAX_CONCURRENT_WORKERS) {
     idleWorkers.push(worker);
     return;
@@ -392,14 +677,60 @@ function releaseIdleWorker(worker: NodeWorkerThreads.Worker): void {
   terminateTrackedWorker(worker);
 }
 
-function acquireWorker(): NodeWorkerThreads.Worker | null {
-  if (activeWorkers.size + terminatingWorkers.size >= MAX_CONCURRENT_WORKERS) {
-    return null;
+function parkBootingWorker(worker: ReaderWorker): void {
+  worker.activeRequest = null;
+  worker.queryDispatched = false;
+  activeWorkers.delete(worker);
+  if (worker.exited || worker.child.killed || worker.child.exitCode !== null) {
+    bootingWorkers.delete(worker);
+    return;
   }
-  const recycled = idleWorkers.pop();
-  if (recycled !== undefined) {
-    activeWorkers.add(recycled);
-    return recycled;
+  unrefChild(worker);
+  if (worker.ready) {
+    releaseIdleWorker(worker);
+    return;
+  }
+  if (
+    process.hrtime.bigint() - worker.spawnedAtNs <= WORKER_STARTUP_TIMEOUT_NS &&
+    totalWorkerCount() < MAX_CONCURRENT_WORKERS
+  ) {
+    bootingWorkers.add(worker);
+    return;
+  }
+  terminateTrackedWorker(worker);
+}
+
+function isWorkerUsable(worker: ReaderWorker): boolean {
+  return (
+    !worker.exited &&
+    !worker.child.killed &&
+    worker.child.exitCode === null &&
+    worker.child.signalCode === null &&
+    worker.child.stdin !== null &&
+    !worker.child.stdin.destroyed
+  );
+}
+
+function acquireWorker(): ReaderWorker | null {
+  while (idleWorkers.length > 0) {
+    const recycled = idleWorkers.pop()!;
+    if (isWorkerUsable(recycled)) {
+      activeWorkers.add(recycled);
+      return recycled;
+    }
+  }
+  const nowNs = process.hrtime.bigint();
+  for (const booting of Array.from(bootingWorkers)) {
+    bootingWorkers.delete(booting);
+    if (!isWorkerUsable(booting)) {
+      continue;
+    }
+    if (!booting.ready && nowNs - booting.spawnedAtNs > WORKER_STARTUP_TIMEOUT_NS) {
+      terminateTrackedWorker(booting);
+      continue;
+    }
+    activeWorkers.add(booting);
+    return booting;
   }
   if (totalWorkerCount() >= MAX_CONCURRENT_WORKERS) {
     return null;
@@ -409,12 +740,49 @@ function acquireWorker(): NodeWorkerThreads.Worker | null {
   return worker;
 }
 
+export function prewarmAntigravityCompactionReader(): void {
+  if (!isRunningInsideSea() || totalWorkerCount() > 0) {
+    return;
+  }
+  try {
+    const worker = spawnWorker();
+    bootingWorkers.add(worker);
+  } catch {
+    // Best-effort warmup; reads will lazily spawn and classify any failure.
+  }
+}
+
+const CompactionWorkerRequestJson = Schema.fromJsonString(
+  Schema.Struct({
+    id: Schema.Number,
+    dbPath: Schema.String,
+    afterStepIndex: Schema.Number,
+  }),
+);
+const encodeCompactionWorkerRequest = Schema.encodeSync(CompactionWorkerRequestJson);
+
+function deserializeWireRows(
+  wireRows: ReadonlyArray<SerializedCheckpointRow>,
+): ReadonlyArray<RawCheckpointRow> {
+  return wireRows.map((row) => ({
+    idx: row.idx,
+    status: row.status,
+    metadata:
+      row.metadataKind === "null"
+        ? null
+        : row.metadataKind === "bytes" && typeof row.metadataBase64 === "string"
+          ? Buffer.from(row.metadataBase64, "base64")
+          : "corrupt-step-metadata",
+    error_details: row.errorDetailsIsNull ? null : NON_NULL_ERROR_DETAILS,
+  }));
+}
+
 const queryCheckpointRowsOffThread = (
   dbPath: string,
   afterStepIndex: number,
 ): Effect.Effect<ReadonlyArray<RawCheckpointRow>, AntigravityCompactionReaderFailure> =>
   Effect.callback<ReadonlyArray<RawCheckpointRow>, AntigravityCompactionReaderFailure>((resume) => {
-    let worker: NodeWorkerThreads.Worker | null;
+    let worker: ReaderWorker | null;
     try {
       worker = acquireWorker();
     } catch (cause) {
@@ -442,62 +810,14 @@ const queryCheckpointRowsOffThread = (
 
     const leasedWorker = worker;
     const requestId = nextWorkerRequestId++;
-    const cancelBuffer = new SharedArrayBuffer(4);
-    const cancelFlag = new Int32Array(cancelBuffer);
     let settled = false;
 
-    const detachListeners = () => {
-      leasedWorker.off("message", onMessage);
-      leasedWorker.off("error", onError);
-      leasedWorker.off("exit", onExit);
-    };
-
-    const onMessage = (reply: CompactionWorkerReply) => {
-      if (reply.id !== requestId || settled) {
-        return;
-      }
-      settled = true;
-      detachListeners();
-      releaseIdleWorker(leasedWorker);
-      if ("rows" in reply) {
-        resume(Effect.succeed(reply.rows));
-        return;
-      }
-      if ("corruptRow" in reply && reply.corruptRow) {
-        resume(
-          Effect.fail(
-            new AntigravityCompactionReaderFailure({
-              reason: "corrupt-step-row",
-            }),
-          ),
-        );
-        return;
-      }
-      if ("cancelled" in reply && reply.cancelled) {
-        resume(
-          Effect.fail(
-            new AntigravityCompactionReaderFailure({
-              reason: "read-cancelled",
-            }),
-          ),
-        );
-        return;
-      }
-      const errCause = "error" in reply ? reply.error : undefined;
-      resume(
-        Effect.fail(
-          new AntigravityCompactionReaderFailure({
-            reason: classifySqliteFailure(errCause),
-            cause: errCause,
-          }),
-        ),
-      );
-    };
-
-    const onError = (cause: Error) => {
+    const failRequest = (cause: unknown) => {
       if (settled) return;
       settled = true;
-      detachListeners();
+      if (leasedWorker.activeRequest?.requestId === requestId) {
+        leasedWorker.activeRequest = null;
+      }
       terminateTrackedWorker(leasedWorker);
       resume(
         Effect.fail(
@@ -509,62 +829,63 @@ const queryCheckpointRowsOffThread = (
       );
     };
 
-    const onExit = (code: number) => {
-      if (settled) return;
-      settled = true;
-      detachListeners();
-      removeIdleWorker(leasedWorker);
-      activeWorkers.delete(leasedWorker);
-      terminatingWorkers.delete(leasedWorker);
-      notifyTerminationDrainIfEmpty();
-      resume(
-        Effect.fail(
-          new AntigravityCompactionReaderFailure({
-            reason: "sqlite-read-failed",
-            cause: new Error(`Antigravity compaction reader worker exited with code ${code}`),
-          }),
-        ),
-      );
-    };
-
-    leasedWorker.on("message", onMessage);
-    leasedWorker.on("error", onError);
-    leasedWorker.on("exit", onExit);
-    leasedWorker.ref();
-
-    try {
-      const message = {
-        id: requestId,
-        dbPath,
-        afterStepIndex,
-        cancelFlag: cancelBuffer,
-      };
-      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
-      leasedWorker.postMessage(message);
-    } catch (cause) {
-      if (!settled) {
+    const payloadLine = `${encodeCompactionWorkerRequest({ id: requestId, dbPath, afterStepIndex })}\n`;
+    const activeRequest: ActiveWorkerRequest = {
+      requestId,
+      payloadLine,
+      onReply: (reply) => {
+        if (settled) return;
         settled = true;
-        detachListeners();
-        terminateTrackedWorker(leasedWorker);
+        leasedWorker.activeRequest = null;
+        releaseIdleWorker(leasedWorker);
+        if ("rows" in reply) {
+          resume(Effect.succeed(deserializeWireRows(reply.rows)));
+          return;
+        }
+        if ("corruptRow" in reply && reply.corruptRow) {
+          resume(
+            Effect.fail(
+              new AntigravityCompactionReaderFailure({
+                reason: "corrupt-step-row",
+              }),
+            ),
+          );
+          return;
+        }
+        const errCause = "error" in reply ? reply.error : undefined;
         resume(
           Effect.fail(
             new AntigravityCompactionReaderFailure({
-              reason: classifySqliteFailure(cause),
-              cause,
+              reason: classifySqliteFailure(errCause),
+              cause: errCause,
             }),
           ),
         );
-      }
+      },
+      onFailure: failRequest,
+    };
+    leasedWorker.activeRequest = activeRequest;
+
+    if (leasedWorker.ready) {
+      dispatchRequestToWorker(leasedWorker, activeRequest);
+    } else {
+      refChild(leasedWorker);
     }
 
-    // On fiber interruption/timeout, detach and initiate termination without releasing
-    // the pool slot until the worker exits or terminate() settles.
+    // SIGKILL immediately once a SQLite query was dispatched so stalled sqlite3_step() exits
+    // in < 15 ms; if the child is still completing its one-time ready handshake with no query
+    // dispatched yet, detach it unref'd into bootingWorkers so cold SEA boot warms cleanly.
     return Effect.sync(() => {
       if (settled) return;
       settled = true;
-      Atomics.store(cancelFlag, 0, 1);
-      detachListeners();
-      terminateTrackedWorker(leasedWorker);
+      if (leasedWorker.activeRequest?.requestId === requestId) {
+        leasedWorker.activeRequest = null;
+      }
+      if (leasedWorker.queryDispatched) {
+        terminateTrackedWorker(leasedWorker);
+      } else {
+        parkBootingWorker(leasedWorker);
+      }
     });
   });
 

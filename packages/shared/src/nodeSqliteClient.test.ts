@@ -1,7 +1,10 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Spawns an independent OS SQLite locker process for the concurrency test.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
 import type * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -460,4 +463,115 @@ it.effect.each([
         masked ? [[1], [2]] : [[2]],
       );
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.live(
+  "withWriterBusyTimeout holds the writer permit exclusively so concurrent normal writes never observe the shortened timeout",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-busy-timeout-iso-" });
+      const dbPath = path.join(dir, "app.sqlite");
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = WAL;`;
+        yield* sql`PRAGMA busy_timeout = 5000;`;
+        yield* sql`CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT NOT NULL);`;
+
+        // Hold an external SQLite write lock from a separate OS process for 600 ms
+        // (> 100 ms bounded timeout, < 5,000 ms default busy_timeout).
+        const locker = NodeChildProcess.spawn(
+          process.execPath,
+          [
+            "-e",
+            `
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync(process.argv[1]);
+            db.exec("BEGIN IMMEDIATE;");
+            process.stdout.write("LOCKED\\n");
+            setTimeout(() => {
+              db.exec("ROLLBACK;");
+              db.close();
+              process.stdout.write("RELEASED\\n");
+              process.exit(0);
+            }, 600);
+            `,
+            dbPath,
+          ],
+          { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, NODE_OPTIONS: "" } },
+        );
+
+        let lockerOut = "";
+        const lockedPromise = new Promise<void>((resolve, reject) => {
+          locker.stdout!.setEncoding("utf8");
+          locker.stdout!.on("data", (chunk: string) => {
+            lockerOut += chunk;
+            if (lockerOut.includes("LOCKED")) resolve();
+          });
+          locker.once("error", reject);
+        });
+        const lockerDone = new Promise<void>((resolve) => {
+          locker.once("exit", () => resolve());
+        });
+
+        try {
+          yield* Effect.tryPromise(() => lockedPromise);
+
+          // Launch a bounded-timeout write (100 ms) AND an interleaved normal write (5000 ms)
+          // while the external lock is held.
+          const boundedFiber = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              const start = yield* Clock.currentTimeMillis;
+              const exit = yield* SqliteClient.withWriterBusyTimeout(
+                100,
+                sql.withTransaction(sql`INSERT INTO entries (label) VALUES ('bounded')`),
+              ).pipe(Effect.exit);
+              return { exit, elapsedMs: (yield* Clock.currentTimeMillis) - start };
+            }),
+          );
+
+          // Concurrently schedule a normal write fiber on the same SqlClient writer connection.
+          const normalWriteFiber = yield* Effect.forkChild(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const pragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                  "PRAGMA busy_timeout;",
+                );
+                yield* sql`INSERT INTO entries (label) VALUES ('normal-concurrent')`;
+                return pragma[0]?.timeout ?? -1;
+              }),
+            ),
+          );
+
+          const boundedResult = yield* Fiber.join(boundedFiber);
+          assert.equal(boundedResult.exit._tag, "Failure");
+          assert.isBelow(boundedResult.elapsedMs, 450);
+
+          // The normal write fiber must NOT have seen the 100 ms timeout; it waits on 5000 ms
+          // and commits cleanly once the external lock releases at ~600 ms.
+          const observedTimeout = yield* Fiber.join(normalWriteFiber);
+          assert.equal(observedTimeout, 5_000);
+
+          const finalPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+            "PRAGMA busy_timeout;",
+          );
+          assert.equal(finalPragma[0]?.timeout, 5_000);
+
+          const rows = yield* sql<{ readonly label: string }>`
+            SELECT label FROM entries ORDER BY id ASC
+          `;
+          assert.deepEqual(
+            rows.map((r) => r.label),
+            ["normal-concurrent"],
+          );
+        } finally {
+          yield* Effect.try(() => {
+            locker.kill("SIGKILL");
+          }).pipe(Effect.ignore);
+          yield* Effect.tryPromise(() => lockerDone).pipe(Effect.ignore);
+        }
+      }).pipe(Effect.provide(SqliteClient.layer({ filename: dbPath })), Effect.scoped);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

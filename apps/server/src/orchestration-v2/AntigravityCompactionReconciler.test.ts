@@ -23,12 +23,15 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -1601,6 +1604,463 @@ describe("AntigravityCompactionReconciler", () => {
         assert.equal(
           updatedAdvancedPt.nativeMetadata?.antigravityCompactionCursor?.lastTerminalStepIndex,
           50,
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live(
+    "concurrent normal DB write never observes the 100ms foreground reconciliation busy_timeout under an external SQLite write lock",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-iso-" });
+        const stateDir = path.join(tempDir, "state");
+        const appDbPath = path.join(tempDir, "app-statev2.sqlite");
+
+        const fileDbLayer = makeLayerTestWithDb(
+          SqlitePersistence.layerFromPath(appDbPath).pipe(Layer.provide(NodeServices.layer)),
+        );
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const ids = yield* IdAllocator.IdAllocatorV2;
+          const crypto = yield* Crypto.Crypto;
+
+          const now = DateTime.makeUnsafe(1_770_150_000_000);
+          const agInstanceId = ProviderInstanceId.make("antigravity-lock-iso");
+          const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+            Effect.provideService(Crypto.Crypto, crypto),
+            Effect.provideService(Path.Path, path),
+          );
+          const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+          yield* fs.makeDirectory(convDir, { recursive: true });
+
+          const threadId = ThreadId.make("thread-lock-iso-1");
+          const providerThreadId = ProviderThreadId.make("pt-lock-iso-1");
+          const uuid = "31000000-0000-4000-8000-000000000001";
+          populateSyntheticConversationDb(path.join(convDir, `${uuid}.db`), [
+            {
+              idx: 12,
+              status: 3,
+              startedMs: 1_770_150_000_000,
+              completedMs: 1_770_150_005_000,
+              uncachedInput: 1_000,
+              cachedInput: 120_000,
+            },
+          ]);
+
+          const seedCmd = CommandId.make("cmd-seed-lock-iso-1");
+          yield* eventSink.commitCommand({
+            commandId: seedCmd,
+            threadId,
+            commandType: "thread.create",
+            acceptedAt: now,
+            events: [
+              {
+                id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeAppThread({
+                  id: threadId,
+                  providerInstanceId: agInstanceId,
+                  activeProviderThreadId: providerThreadId,
+                  now,
+                }),
+              },
+              {
+                id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+                type: "provider-thread.updated",
+                threadId,
+                providerInstanceId: agInstanceId,
+                occurredAt: now,
+                payload: makeProviderThread({
+                  id: providerThreadId,
+                  appThreadId: threadId,
+                  providerInstanceId: agInstanceId,
+                  driver: ANTIGRAVITY_DRIVER,
+                  nativeId: uuid,
+                  now,
+                }),
+              },
+            ],
+            effects: [],
+          });
+
+          yield* sql`CREATE TABLE concurrent_write_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL);`;
+
+          // Warm child-process compaction reader before holding the external app-DB write lock.
+          const warmRes = yield* readAntigravityCompactions({
+            profileDirectory: dirs.profile,
+            sessionId: uuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(warmRes.state, "ok");
+
+          // Hold a real 900 ms external SQLite write lock (> 100 ms bounded timeout, < 5,000 ms default).
+          const lockWorker = new NodeWorkerThreads.Worker(
+            `
+            const { parentPort, workerData } = require("node:worker_threads");
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync(workerData.dbPath);
+            db.exec("BEGIN IMMEDIATE;");
+            parentPort.postMessage("locked");
+            const sab = new SharedArrayBuffer(4);
+            Atomics.wait(new Int32Array(sab), 0, 0, workerData.holdMs);
+            db.exec("ROLLBACK;");
+            db.close();
+            parentPort.postMessage("released");
+            `,
+            { eval: true, workerData: { dbPath: appDbPath, holdMs: 1_100 } },
+          );
+
+          const lockReleased = new Promise<void>((resolve, reject) => {
+            lockWorker.on("message", (msg) => {
+              if (msg === "released") resolve();
+            });
+            lockWorker.on("error", reject);
+          });
+
+          try {
+            yield* Effect.tryPromise(
+              () =>
+                new Promise<void>((resolve, reject) => {
+                  const onMessage = (msg: unknown) => {
+                    if (msg === "locked") {
+                      lockWorker.off("message", onMessage);
+                      resolve();
+                    }
+                  };
+                  lockWorker.on("message", onMessage);
+                  lockWorker.once("error", reject);
+                }),
+            );
+
+            // Fork the concurrent normal DB write OUTSIDE withWriterBusyTimeout so it runs in an
+            // independent fiber context (default 5000 ms busy_timeout) and wakes at the exact moment
+            // foreground reconciliation enters commitCommand under the 100 ms bounded timeout.
+            const reconcileCommitEntered = yield* Deferred.make<void>();
+            const concurrentNormalWriteFiber = yield* Effect.forkDetach(
+              Deferred.await(reconcileCommitEntered).pipe(
+                Effect.andThen(Effect.yieldNow),
+                Effect.andThen(
+                  sql.withTransaction(
+                    Effect.gen(function* () {
+                      const pragmaRows = yield* sql.unsafe<{ readonly timeout: number }>(
+                        "PRAGMA busy_timeout;",
+                      );
+                      yield* sql`INSERT INTO concurrent_write_probe (note) VALUES ('survived-lock')`;
+                      return pragmaRows[0]?.timeout ?? -1;
+                    }),
+                  ),
+                ),
+              ),
+            );
+            const instrumentedEventSink = EventSink.EventSinkV2.of({
+              ...eventSink,
+              commitCommand: (input) =>
+                Effect.gen(function* () {
+                  if (input.commandType === "provider-runtime.reconcile") {
+                    yield* Deferred.succeed(reconcileCommitEntered, undefined);
+                  }
+                  return yield* eventSink.commitCommand(input);
+                }),
+            });
+            const wallStart = yield* Clock.currentTimeMillis;
+
+            const foreground = yield* reconcilePersistedAntigravityCompactions({
+              stateDir,
+              startupBudgetMs: 2_000,
+            }).pipe(Effect.provideService(EventSink.EventSinkV2, instrumentedEventSink));
+            const foregroundElapsedMs = (yield* Clock.currentTimeMillis) - wallStart;
+
+            // Foreground startup MUST finish strictly <= 2,000 ms (and well before lock release).
+            assert.isAtMost(foregroundElapsedMs, 1_950);
+            assert.isTrue(foreground.summary.budgetExhausted);
+            assert.equal(foreground.summary.deferredThreads, 1);
+
+            // Wait for the concurrent normal DB write fiber — it MUST NOT fail early on 100 ms,
+            // MUST observe PRAGMA busy_timeout === 5000, and MUST succeed cleanly once lock releases.
+            const observedTimeout = yield* Fiber.join(concurrentNormalWriteFiber);
+            assert.equal(observedTimeout, 5_000);
+
+            yield* Effect.tryPromise(() => lockReleased);
+
+            const probeRows = yield* sql<{ readonly note: string }>`
+              SELECT note FROM concurrent_write_probe
+            `;
+            assert.deepEqual(
+              probeRows.map((row) => row.note),
+              ["survived-lock"],
+            );
+
+            const finalPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+              "PRAGMA busy_timeout;",
+            );
+            assert.equal(finalPragma[0]?.timeout, 5_000);
+
+            // Deferred pass reconciles cleanly after lock release.
+            const deferred = yield* foreground.continueDeferred!;
+            assert.equal(deferred.scannedThreads, 1);
+            assert.equal(deferred.updatedThreads, 1);
+            assert.equal(deferred.projectedCompactions, 1);
+          } finally {
+            yield* Effect.tryPromise(() => lockWorker.terminate()).pipe(Effect.ignore);
+          }
+        }).pipe(Effect.provide(fileDbLayer), Effect.scoped);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "writes 0 compactions and 0 cursor updates when a real thread.deleted event commits mid-read before the reconciliation transaction",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sql = yield* SqlClient.SqlClient;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const crypto = yield* Crypto.Crypto;
+
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-del-" });
+        const now = DateTime.makeUnsafe(1_770_250_000_000);
+        const agInstanceId = ProviderInstanceId.make("antigravity-del-midread");
+        const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+          Effect.provideService(Crypto.Crypto, crypto),
+          Effect.provideService(Path.Path, path),
+        );
+        const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(convDir, { recursive: true });
+
+        const threadId = ThreadId.make("thread-deleted-midread");
+        const ptId = ProviderThreadId.make("pt-deleted-midread");
+        const uuid = "32000000-0000-4000-8000-000000000001";
+        populateSyntheticConversationDb(path.join(convDir, `${uuid}.db`), [
+          {
+            idx: 15,
+            status: 3,
+            startedMs: 1_770_250_000_000,
+            completedMs: 1_770_250_005_000,
+            uncachedInput: 1_500,
+            cachedInput: 140_000,
+          },
+        ]);
+
+        const appThread = makeAppThread({
+          id: threadId,
+          providerInstanceId: agInstanceId,
+          activeProviderThreadId: ptId,
+          now,
+        });
+        const providerThread = makeProviderThread({
+          id: ptId,
+          appThreadId: threadId,
+          providerInstanceId: agInstanceId,
+          driver: ANTIGRAVITY_DRIVER,
+          nativeId: uuid,
+          now,
+        });
+
+        const seedCmd = CommandId.make("cmd-seed-del-midread");
+        yield* eventSink.commitCommand({
+          commandId: seedCmd,
+          threadId,
+          commandType: "thread.create",
+          acceptedAt: now,
+          events: [
+            {
+              id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+              type: "thread.created",
+              threadId,
+              occurredAt: now,
+              payload: appThread,
+            },
+            {
+              id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+              type: "provider-thread.updated",
+              threadId,
+              providerInstanceId: agInstanceId,
+              occurredAt: now,
+              payload: providerThread,
+            },
+          ],
+          effects: [],
+        });
+
+        const deleteNow = DateTime.makeUnsafe(1_770_250_010_000);
+        const result = yield* reconcilePersistedAntigravityCompactions({
+          stateDir,
+          readCompactions: (input) =>
+            Effect.gen(function* () {
+              const readRes = yield* readAntigravityCompactions(input);
+              // Commit a real `thread.deleted` event AFTER the scan and BEFORE reconciliation commits.
+              const deleteCmd = CommandId.make("cmd-delete-midread");
+              yield* eventSink.commitCommand({
+                commandId: deleteCmd,
+                threadId,
+                commandType: "thread.delete",
+                acceptedAt: deleteNow,
+                events: [
+                  {
+                    id: yield* ids.allocate.event({ threadId, commandId: deleteCmd }),
+                    type: "thread.deleted",
+                    threadId,
+                    occurredAt: deleteNow,
+                    payload: {
+                      ...appThread,
+                      deletedAt: deleteNow,
+                      updatedAt: deleteNow,
+                    },
+                  },
+                ],
+                effects: [],
+              });
+              return readRes;
+            }).pipe(Effect.orDie),
+        });
+
+        assert.equal(result.summary.updatedThreads, 0);
+        assert.equal(result.summary.projectedCompactions, 0);
+
+        // Verify 0 compaction items exist for the deleted thread.
+        const itemId = ids.derive.turnItemFromProviderItem({
+          driver: ANTIGRAVITY_DRIVER,
+          nativeItemId: `${uuid}:checkpoint:15`,
+        });
+        assert.isNull(yield* projections.getTurnItem({ threadId, itemId }));
+
+        // Verify 0 cursor updates were written to the deleted thread's provider-thread row.
+        const ptRows = yield* sql<{ readonly cursor: string | null }>`
+          SELECT json_extract(payload_json, '$.nativeMetadata.antigravityCompactionCursor') AS cursor
+          FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = ${ptId}
+        `;
+        assert.isNull(ptRows[0]?.cursor ?? null);
+
+        // Verify 0 compaction/provider-thread events were appended after `thread.deleted`.
+        const eventStore = yield* EventStore.EventStoreV2;
+        const storedEvents = Array.from(yield* Stream.runCollect(eventStore.read({ threadId })));
+        assert.deepEqual(
+          storedEvents.map((row) => row.event.type),
+          ["thread.created", "provider-thread.updated", "thread.deleted"],
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "writes 0 compactions and 0 cursor updates when the provider_threads row is removed mid-read before the reconciliation transaction",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sql = yield* SqlClient.SqlClient;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const crypto = yield* Crypto.Crypto;
+
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-rmpt-" });
+        const now = DateTime.makeUnsafe(1_770_260_000_000);
+        const agInstanceId = ProviderInstanceId.make("antigravity-rmpt-midread");
+        const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+          Effect.provideService(Crypto.Crypto, crypto),
+          Effect.provideService(Path.Path, path),
+        );
+        const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(convDir, { recursive: true });
+
+        const threadId = ThreadId.make("thread-rmpt-midread");
+        const ptId = ProviderThreadId.make("pt-rmpt-midread");
+        const uuid = "33000000-0000-4000-8000-000000000001";
+        populateSyntheticConversationDb(path.join(convDir, `${uuid}.db`), [
+          {
+            idx: 21,
+            status: 3,
+            startedMs: 1_770_260_000_000,
+            completedMs: 1_770_260_005_000,
+            uncachedInput: 1_200,
+            cachedInput: 160_000,
+          },
+        ]);
+
+        const seedCmd = CommandId.make("cmd-seed-rmpt-midread");
+        yield* eventSink.commitCommand({
+          commandId: seedCmd,
+          threadId,
+          commandType: "thread.create",
+          acceptedAt: now,
+          events: [
+            {
+              id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+              type: "thread.created",
+              threadId,
+              occurredAt: now,
+              payload: makeAppThread({
+                id: threadId,
+                providerInstanceId: agInstanceId,
+                activeProviderThreadId: ptId,
+                now,
+              }),
+            },
+            {
+              id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+              type: "provider-thread.updated",
+              threadId,
+              providerInstanceId: agInstanceId,
+              occurredAt: now,
+              payload: makeProviderThread({
+                id: ptId,
+                appThreadId: threadId,
+                providerInstanceId: agInstanceId,
+                driver: ANTIGRAVITY_DRIVER,
+                nativeId: uuid,
+                now,
+              }),
+            },
+          ],
+          effects: [],
+        });
+
+        const result = yield* reconcilePersistedAntigravityCompactions({
+          stateDir,
+          readCompactions: (input) =>
+            Effect.gen(function* () {
+              const readRes = yield* readAntigravityCompactions(input);
+              // Remove the provider_threads projection row AFTER the scan and BEFORE reconciliation commits.
+              yield* sql`
+                DELETE FROM orchestration_v2_projection_provider_threads
+                WHERE provider_thread_id = ${ptId}
+              `;
+              return readRes;
+            }).pipe(Effect.orDie),
+        });
+
+        assert.equal(result.summary.updatedThreads, 0);
+        assert.equal(result.summary.projectedCompactions, 0);
+
+        // Verify 0 compaction items exist for the thread.
+        const itemId = ids.derive.turnItemFromProviderItem({
+          driver: ANTIGRAVITY_DRIVER,
+          nativeItemId: `${uuid}:checkpoint:21`,
+        });
+        assert.isNull(yield* projections.getTurnItem({ threadId, itemId }));
+
+        // Verify provider_threads row was NOT re-created and 0 events were appended after seed.
+        const ptCountRows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count
+          FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = ${ptId}
+        `;
+        assert.equal(ptCountRows[0]?.count, 0);
+
+        const eventStore = yield* EventStore.EventStoreV2;
+        const storedEvents = Array.from(yield* Stream.runCollect(eventStore.read({ threadId })));
+        assert.deepEqual(
+          storedEvents.map((row) => row.event.type),
+          ["thread.created", "provider-thread.updated"],
         );
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
