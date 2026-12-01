@@ -5,9 +5,13 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 
 import { fields } from "../Drivers/antigravityProtobuf.ts";
 import { readAntigravityCompactions } from "./AntigravityCompactionReader.ts";
@@ -563,5 +567,132 @@ describe("AntigravityCompactionReader", () => {
         verifyDb.close();
       }
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "enforces nested 250ms/350ms timeouts off-thread during a >=650ms SQLite stall without blocking the event loop and recovers cleanly on the same session",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+
+        // Calibrate a recursive CTE view so a real read-only node:sqlite query stalls for >=650ms.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations: number;
+        try {
+          const probeIterations = 500_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 800),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        const slowDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          slowDb.exec(`
+            CREATE VIEW steps AS
+            WITH RECURSIVE slow(n) AS (
+              SELECT 1
+              UNION ALL
+              SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+            )
+            SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+            FROM (SELECT COUNT(*) FROM slow);
+          `);
+        } finally {
+          slowDb.close();
+        }
+
+        // Warm the worker pool on a separate tiny DB so this assertion measures pure read timeout.
+        const warmup = yield* makeProfileFixture(VALID_UUID_2);
+        const warmDb = new NodeSqlite.DatabaseSync(warmup.dbPath);
+        try {
+          createStepsSchema(warmDb);
+        } finally {
+          warmDb.close();
+        }
+        const warmRes = yield* readAntigravityCompactions({
+          profileDirectory: warmup.profileDir,
+          sessionId: VALID_UUID_2,
+          afterStepIndex: -1,
+        });
+        assert.equal(warmRes.state, "ok");
+
+        // Track 20ms live event-loop timer ticks while the >=650ms SQLite query runs off-thread under nested 250ms/350ms timeouts.
+        let eventLoopTicks = 0;
+        const tickerFiber = yield* Effect.forkChild(
+          Effect.repeat(
+            Effect.sync(() => {
+              eventLoopTicks += 1;
+            }),
+            // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- Intentionally verifies that real 20ms event-loop timers keep firing while a >=650ms SQLite stall runs off-thread.
+            Schedule.spaced("20 millis"),
+          ),
+        );
+        const startedAt = yield* Clock.currentTimeMillis;
+        const outcome = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        }).pipe(
+          Effect.timeoutOption(250),
+          Effect.timeoutOption(350),
+          Effect.ensuring(Fiber.interrupt(tickerFiber)),
+        );
+        const elapsedMs = (yield* Clock.currentTimeMillis) - startedAt;
+
+        // Outer 350ms timeout must NOT fire (inner 250ms timeout must fire first and return None).
+        assert.isTrue(Option.isSome(outcome));
+        if (Option.isSome(outcome)) {
+          assert.isTrue(Option.isNone(outcome.value));
+        }
+        assert.isAtLeast(elapsedMs, 220);
+        assert.isBelow(elapsedMs, 400);
+        // Main event loop stayed responsive throughout the off-thread SQLite stall.
+        assert.isAtLeast(eventLoopTicks, 5);
+
+        // Replace with a normal multi-page DB (256 checkpoint rows) for the SAME sessionId and verify immediate recovery.
+        yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
+        const recoveryDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(recoveryDb);
+          recoveryDb.exec(`
+            WITH RECURSIVE cnt(x) AS (
+              SELECT 1
+              UNION ALL
+              SELECT x + 1 FROM cnt WHERE x < 256
+            )
+            INSERT INTO steps (idx, step_type, status, metadata, error_details)
+            SELECT x, 23, 3, NULL, NULL FROM cnt;
+          `);
+        } finally {
+          recoveryDb.close();
+        }
+
+        const recovered = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(recovered.state, "ok");
+        if (recovered.state === "ok") {
+          assert.equal(recovered.compactions.length, 256);
+          assert.equal(recovered.nextTerminalStepIndex, 256);
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });

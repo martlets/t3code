@@ -2,7 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Path join for profile-local conversation DB path without requiring Path service.
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
@@ -32,15 +32,8 @@ const STATUS_ERROR = 7;
 const STATUS_INTERRUPTED = 12;
 
 const COMPACTION_PAGE_ROWS = 128;
-
-const yieldToEventLoop: Effect.Effect<void> = Effect.callback<void>((resume) => {
-  const handle = setImmediate(() => {
-    resume(Effect.void);
-  });
-  return Effect.sync(() => {
-    clearImmediate(handle);
-  });
-});
+const MAX_IDLE_WORKERS = 2;
+const MAX_CONCURRENT_WORKERS = 4;
 
 const NativeSessionUuidSchema = Schema.String.check(Schema.isUUID(4));
 const isNativeSessionId = Schema.is(NativeSessionUuidSchema);
@@ -207,174 +200,356 @@ interface RawCheckpointRow {
   readonly error_details: unknown;
 }
 
-const readCheckpointRowsFromFile = Effect.fn("AntigravityCompactionReader.readCheckpointRows")(
-  function* (dbPath: string, sessionId: string, afterStepIndex: number) {
-    return yield* Effect.acquireUseRelease(
-      Effect.try({
-        try: () => {
-          // Strictly read-only without `immutable=1` so WAL frames written by the live
-          // Antigravity process are always visible to the reader.
-          const db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
-          try {
-            db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 100;");
-            return db;
-          } catch (error) {
-            try {
-              db.close();
-            } catch {
-              // ignore close error on failed init
-            }
-            throw error;
-          }
-        },
-        catch: (cause) =>
-          isReaderFailure(cause)
-            ? cause
-            : new AntigravityCompactionReaderFailure({
-                reason: classifySqliteFailure(cause),
-                cause,
-              }),
-      }),
-      (db) =>
-        Effect.gen(function* () {
-          const stmt = yield* Effect.try({
-            try: () =>
-              db.prepare(
-                `SELECT idx, status, metadata, error_details
-                 FROM steps
-                 WHERE step_type = ? AND idx > ?
-                 ORDER BY idx ASC
-                 LIMIT ?`,
-              ),
-            catch: (cause) =>
+type CompactionWorkerReply =
+  | { readonly id: number; readonly rows: ReadonlyArray<RawCheckpointRow> }
+  | { readonly id: number; readonly corruptRow: true }
+  | { readonly id: number; readonly cancelled: true }
+  | {
+      readonly id: number;
+      readonly error: {
+        readonly message: string;
+        readonly code?: unknown;
+        readonly errcode?: unknown;
+        readonly errstr?: unknown;
+      };
+    };
+
+// Inline worker source also runs in bundles and single-executable builds without module files.
+const compactionReaderWorkerSource = `
+const { parentPort } = require("node:worker_threads");
+const { DatabaseSync } = require("node:sqlite");
+
+const STEP_TYPE_CHECKPOINT = ${STEP_TYPE_CHECKPOINT};
+const COMPACTION_PAGE_ROWS = ${COMPACTION_PAGE_ROWS};
+
+parentPort.on("message", ({ id, dbPath, afterStepIndex, cancelFlag }) => {
+  const cancel = cancelFlag ? new Int32Array(cancelFlag) : null;
+  let db;
+  try {
+    if (cancel && Atomics.load(cancel, 0) !== 0) {
+      parentPort.postMessage({ id, cancelled: true });
+      return;
+    }
+    // Strictly read-only without immutable=1 so WAL frames written by the live
+    // Antigravity process are always visible to the reader.
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
+    db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 100;");
+    const stmt = db.prepare(
+      "SELECT idx, status, metadata, error_details FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx ASC LIMIT ?",
+    );
+    const allRows = [];
+    let cursorIdx = afterStepIndex;
+    while (true) {
+      if (cancel && Atomics.load(cancel, 0) !== 0) {
+        parentPort.postMessage({ id, cancelled: true });
+        return;
+      }
+      const rows = stmt.all(STEP_TYPE_CHECKPOINT, cursorIdx, COMPACTION_PAGE_ROWS);
+      if (rows.length === 0) {
+        break;
+      }
+      for (let i = 0; i < rows.length; i += 1) {
+        allRows.push(rows[i]);
+      }
+      if (rows.length < COMPACTION_PAGE_ROWS) {
+        break;
+      }
+      const lastRow = rows[rows.length - 1];
+      const lastIdx = typeof lastRow.idx === "bigint" ? Number(lastRow.idx) : lastRow.idx;
+      if (typeof lastIdx !== "number" || !Number.isSafeInteger(lastIdx) || lastIdx <= cursorIdx) {
+        parentPort.postMessage({ id, corruptRow: true });
+        return;
+      }
+      cursorIdx = lastIdx;
+    }
+    parentPort.postMessage({ id, rows: allRows });
+  } catch (error) {
+    parentPort.postMessage({
+      id,
+      error: {
+        message: String(error && error.message ? error.message : error),
+        code: error && error.code,
+        errcode: error && error.errcode,
+        errstr: error && error.errstr,
+      },
+    });
+  } finally {
+    if (db !== undefined) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error on release
+      }
+    }
+  }
+});
+`;
+
+const workerPoolSemaphore = Semaphore.makeUnsafe(MAX_CONCURRENT_WORKERS);
+const idleWorkers: Array<NodeWorkerThreads.Worker> = [];
+let nextWorkerRequestId = 1;
+
+function removeIdleWorker(worker: NodeWorkerThreads.Worker): void {
+  const index = idleWorkers.indexOf(worker);
+  if (index >= 0) {
+    idleWorkers.splice(index, 1);
+  }
+}
+
+function spawnWorker(): NodeWorkerThreads.Worker {
+  const worker = new NodeWorkerThreads.Worker(compactionReaderWorkerSource, { eval: true });
+  worker.unref();
+  worker.on("exit", () => {
+    removeIdleWorker(worker);
+  });
+  worker.on("error", () => {
+    removeIdleWorker(worker);
+  });
+  return worker;
+}
+
+function releaseIdleWorker(worker: NodeWorkerThreads.Worker): void {
+  worker.unref();
+  if (idleWorkers.length < MAX_IDLE_WORKERS) {
+    idleWorkers.push(worker);
+    return;
+  }
+  void worker.terminate().catch(() => {});
+}
+
+function terminateDetachedWorker(worker: NodeWorkerThreads.Worker): void {
+  removeIdleWorker(worker);
+  worker.unref();
+  void worker.terminate().catch(() => {});
+}
+
+const queryCheckpointRowsOffThread = (
+  dbPath: string,
+  afterStepIndex: number,
+): Effect.Effect<ReadonlyArray<RawCheckpointRow>, AntigravityCompactionReaderFailure> =>
+  workerPoolSemaphore.withPermit(
+    Effect.callback<ReadonlyArray<RawCheckpointRow>, AntigravityCompactionReaderFailure>(
+      (resume) => {
+        let worker: NodeWorkerThreads.Worker;
+        try {
+          worker = idleWorkers.pop() ?? spawnWorker();
+        } catch (cause) {
+          resume(
+            Effect.fail(
               new AntigravityCompactionReaderFailure({
                 reason: classifySqliteFailure(cause),
                 cause,
               }),
-          });
+            ),
+          );
+          return;
+        }
 
-          const observationNow = yield* DateTime.now;
-          const compactions: Array<AntigravityNativeCompaction> = [];
-          let minNonTerminalIdx = Number.POSITIVE_INFINITY;
-          let highestTerminalBelowNonTerminal = afterStepIndex;
-          let cursorIdx = afterStepIndex;
+        const requestId = nextWorkerRequestId++;
+        const cancelBuffer = new SharedArrayBuffer(4);
+        const cancelFlag = new Int32Array(cancelBuffer);
+        let settled = false;
 
-          while (true) {
-            const rows = yield* Effect.try({
-              try: () =>
-                stmt.all(
-                  STEP_TYPE_CHECKPOINT,
-                  cursorIdx,
-                  COMPACTION_PAGE_ROWS,
-                ) as unknown as ReadonlyArray<RawCheckpointRow>,
-              catch: (cause) =>
+        const detachListeners = () => {
+          worker.off("message", onMessage);
+          worker.off("error", onError);
+          worker.off("exit", onExit);
+        };
+
+        const onMessage = (reply: CompactionWorkerReply) => {
+          if (reply.id !== requestId || settled) {
+            return;
+          }
+          settled = true;
+          detachListeners();
+          releaseIdleWorker(worker);
+          if ("rows" in reply) {
+            resume(Effect.succeed(reply.rows));
+            return;
+          }
+          if ("corruptRow" in reply && reply.corruptRow) {
+            resume(
+              Effect.fail(
+                new AntigravityCompactionReaderFailure({
+                  reason: "corrupt-step-row",
+                }),
+              ),
+            );
+            return;
+          }
+          if ("cancelled" in reply && reply.cancelled) {
+            resume(
+              Effect.fail(
+                new AntigravityCompactionReaderFailure({
+                  reason: "read-cancelled",
+                }),
+              ),
+            );
+            return;
+          }
+          const errCause = "error" in reply ? reply.error : undefined;
+          resume(
+            Effect.fail(
+              new AntigravityCompactionReaderFailure({
+                reason: classifySqliteFailure(errCause),
+                cause: errCause,
+              }),
+            ),
+          );
+        };
+
+        const onError = (cause: Error) => {
+          if (settled) return;
+          settled = true;
+          detachListeners();
+          terminateDetachedWorker(worker);
+          resume(
+            Effect.fail(
+              new AntigravityCompactionReaderFailure({
+                reason: classifySqliteFailure(cause),
+                cause,
+              }),
+            ),
+          );
+        };
+
+        const onExit = (code: number) => {
+          if (settled) return;
+          settled = true;
+          detachListeners();
+          removeIdleWorker(worker);
+          resume(
+            Effect.fail(
+              new AntigravityCompactionReaderFailure({
+                reason: "sqlite-read-failed",
+                cause: new Error(`Antigravity compaction reader worker exited with code ${code}`),
+              }),
+            ),
+          );
+        };
+
+        worker.on("message", onMessage);
+        worker.on("error", onError);
+        worker.on("exit", onExit);
+        worker.ref();
+
+        try {
+          const message = {
+            id: requestId,
+            dbPath,
+            afterStepIndex,
+            cancelFlag: cancelBuffer,
+          };
+          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+          worker.postMessage(message);
+        } catch (cause) {
+          if (!settled) {
+            settled = true;
+            detachListeners();
+            terminateDetachedWorker(worker);
+            resume(
+              Effect.fail(
                 new AntigravityCompactionReaderFailure({
                   reason: classifySqliteFailure(cause),
                   cause,
                 }),
-            });
-
-            if (rows.length === 0) {
-              break;
-            }
-
-            for (const row of rows) {
-              const idx = typeof row.idx === "bigint" ? Number(row.idx) : row.idx;
-              const status = typeof row.status === "bigint" ? Number(row.status) : row.status;
-              if (
-                typeof idx !== "number" ||
-                !Number.isSafeInteger(idx) ||
-                idx < 0 ||
-                typeof status !== "number" ||
-                !Number.isSafeInteger(status)
-              ) {
-                return yield* new AntigravityCompactionReaderFailure({
-                  reason: "corrupt-step-row",
-                });
-              }
-
-              const isTerminalStatus =
-                status === STATUS_DONE ||
-                status === STATUS_INVALID ||
-                status === STATUS_CLEARED ||
-                status === STATUS_CANCELED ||
-                status === STATUS_ERROR ||
-                status === STATUS_INTERRUPTED;
-
-              if (!isTerminalStatus) {
-                // Non-terminal (UNSPECIFIED=0, PENDING=1, RUNNING=2, or unknown status):
-                // unconditionally hold the watermark strictly below this idx — regardless of
-                // whether error_details is null or non-null — so it will be re-inspected once
-                // settled into a terminal status.
-                if (idx < minNonTerminalIdx) {
-                  minNonTerminalIdx = idx;
-                }
-                continue;
-              }
-
-              // Strict SQL `error_details IS NULL` semantics: empty non-null blobs
-              // (Uint8Array(0), Buffer.alloc(0), "") MUST be rejected as non-null.
-              const isCompleted =
-                (status === STATUS_DONE || status === STATUS_CLEARED) && row.error_details === null;
-
-              if (idx < minNonTerminalIdx && idx > highestTerminalBelowNonTerminal) {
-                highestTerminalBelowNonTerminal = idx;
-              }
-
-              if (isCompleted) {
-                const decoded = yield* Effect.try({
-                  try: () => decodeCheckpointMetadata(row.metadata, observationNow),
-                  catch: (cause) =>
-                    isReaderFailure(cause)
-                      ? cause
-                      : new AntigravityCompactionReaderFailure({
-                          reason: "corrupt-step-metadata",
-                          cause,
-                        }),
-                });
-                compactions.push({
-                  stepIndex: idx,
-                  nativeItemId: `${sessionId}:checkpoint:${idx}`,
-                  startedAt: decoded.startedAt,
-                  completedAt: decoded.completedAt,
-                  ...(decoded.beforeTokenCount === undefined
-                    ? {}
-                    : { beforeTokenCount: decoded.beforeTokenCount }),
-                });
-              }
-            }
-
-            if (rows.length < COMPACTION_PAGE_ROWS) {
-              break;
-            }
-            const lastRow = rows[rows.length - 1]!;
-            const lastIdx = typeof lastRow.idx === "bigint" ? Number(lastRow.idx) : lastRow.idx;
-            if (
-              typeof lastIdx !== "number" ||
-              !Number.isSafeInteger(lastIdx) ||
-              lastIdx <= cursorIdx
-            ) {
-              return yield* new AntigravityCompactionReaderFailure({ reason: "corrupt-step-row" });
-            }
-            cursorIdx = lastIdx;
-            yield* yieldToEventLoop;
+              ),
+            );
           }
+        }
 
-          return {
-            state: "ok" as const,
-            compactions,
-            nextTerminalStepIndex: highestTerminalBelowNonTerminal,
-          } satisfies AntigravityCompactionReadResult;
-        }),
-      (db) =>
-        Effect.sync(() => {
-          try {
-            db.close();
-          } catch {
-            // ignore close error on release
-          }
-        }),
-    );
+        // On fiber interruption/timeout, detach and terminate the stalled worker immediately
+        // without blocking cancellation on an in-flight synchronous SQLite call.
+        return Effect.sync(() => {
+          if (settled) return;
+          settled = true;
+          Atomics.store(cancelFlag, 0, 1);
+          detachListeners();
+          terminateDetachedWorker(worker);
+        });
+      },
+    ),
+  );
+
+const readCheckpointRowsFromFile = Effect.fn("AntigravityCompactionReader.readCheckpointRows")(
+  function* (dbPath: string, sessionId: string, afterStepIndex: number) {
+    const rows = yield* queryCheckpointRowsOffThread(dbPath, afterStepIndex);
+    const observationNow = yield* DateTime.now;
+    const compactions: Array<AntigravityNativeCompaction> = [];
+    let minNonTerminalIdx = Number.POSITIVE_INFINITY;
+    let highestTerminalBelowNonTerminal = afterStepIndex;
+
+    for (const row of rows) {
+      const idx = typeof row.idx === "bigint" ? Number(row.idx) : row.idx;
+      const status = typeof row.status === "bigint" ? Number(row.status) : row.status;
+      if (
+        typeof idx !== "number" ||
+        !Number.isSafeInteger(idx) ||
+        idx < 0 ||
+        typeof status !== "number" ||
+        !Number.isSafeInteger(status)
+      ) {
+        return yield* new AntigravityCompactionReaderFailure({
+          reason: "corrupt-step-row",
+        });
+      }
+
+      const isTerminalStatus =
+        status === STATUS_DONE ||
+        status === STATUS_INVALID ||
+        status === STATUS_CLEARED ||
+        status === STATUS_CANCELED ||
+        status === STATUS_ERROR ||
+        status === STATUS_INTERRUPTED;
+
+      if (!isTerminalStatus) {
+        // Non-terminal (UNSPECIFIED=0, PENDING=1, RUNNING=2, or unknown status):
+        // unconditionally hold the watermark strictly below this idx — regardless of
+        // whether error_details is null or non-null — so it will be re-inspected once
+        // settled into a terminal status.
+        if (idx < minNonTerminalIdx) {
+          minNonTerminalIdx = idx;
+        }
+        continue;
+      }
+
+      // Strict SQL `error_details IS NULL` semantics: empty non-null blobs
+      // (Uint8Array(0), Buffer.alloc(0), "") MUST be rejected as non-null.
+      const isCompleted =
+        (status === STATUS_DONE || status === STATUS_CLEARED) && row.error_details === null;
+
+      if (idx < minNonTerminalIdx && idx > highestTerminalBelowNonTerminal) {
+        highestTerminalBelowNonTerminal = idx;
+      }
+
+      if (isCompleted) {
+        const decoded = yield* Effect.try({
+          try: () => decodeCheckpointMetadata(row.metadata, observationNow),
+          catch: (cause) =>
+            isReaderFailure(cause)
+              ? cause
+              : new AntigravityCompactionReaderFailure({
+                  reason: "corrupt-step-metadata",
+                  cause,
+                }),
+        });
+        compactions.push({
+          stepIndex: idx,
+          nativeItemId: `${sessionId}:checkpoint:${idx}`,
+          startedAt: decoded.startedAt,
+          completedAt: decoded.completedAt,
+          ...(decoded.beforeTokenCount === undefined
+            ? {}
+            : { beforeTokenCount: decoded.beforeTokenCount }),
+        });
+      }
+    }
+
+    return {
+      state: "ok" as const,
+      compactions,
+      nextTerminalStepIndex: highestTerminalBelowNonTerminal,
+    } satisfies AntigravityCompactionReadResult;
   },
 );
 

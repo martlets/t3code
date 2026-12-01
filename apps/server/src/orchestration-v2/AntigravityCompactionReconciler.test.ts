@@ -18,6 +18,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -551,6 +552,88 @@ describe("AntigravityCompactionReconciler", () => {
         assert.equal(step10AfterIngest!.runId, originalRunId);
         assert.equal(step10AfterIngest!.ordinal, originalOrdinal);
 
+        // Verify ProviderEventIngestor STILL preserves later completed strong compaction updates
+        // that enrich token counts (e.g. Claude post-resume compact_boundary adding pre/post tokens).
+        const enrichedItemId = ids.derive.turnItemFromProviderItem({
+          driver: ProviderDriverKind.make("claudeAgent"),
+          nativeItemId: "claude-compact-enrichment-test",
+        });
+        yield* ingestor.ingestNormalized({
+          providerSessionId: ProviderSessionId.make("provider-session-reconcile"),
+          providerInstanceId: agInstanceId,
+          threadId: activeThreadId,
+          nodeId: activeRootNodeId,
+          event: {
+            type: "turn_item.updated",
+            driver: ProviderDriverKind.make("claudeAgent"),
+            turnItem: {
+              id: enrichedItemId,
+              threadId: activeThreadId,
+              runId: originalRunId,
+              nodeId: activeRootNodeId,
+              providerThreadId: activePtId,
+              providerTurnId: null,
+              nativeItemRef: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                nativeId: "claude-compact-enrichment-test",
+                strength: "strong",
+              },
+              parentItemId: null,
+              ordinal: 50,
+              type: "compaction",
+              driver: ProviderDriverKind.make("claudeAgent"),
+              status: "completed",
+              title: "Context compacted",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+        yield* ingestor.ingestNormalized({
+          providerSessionId: ProviderSessionId.make("provider-session-reconcile"),
+          providerInstanceId: agInstanceId,
+          threadId: activeThreadId,
+          nodeId: activeRootNodeId,
+          event: {
+            type: "turn_item.updated",
+            driver: ProviderDriverKind.make("claudeAgent"),
+            turnItem: {
+              id: enrichedItemId,
+              threadId: activeThreadId,
+              runId: originalRunId,
+              nodeId: activeRootNodeId,
+              providerThreadId: activePtId,
+              providerTurnId: null,
+              nativeItemRef: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                nativeId: "claude-compact-enrichment-test",
+                strength: "strong",
+              },
+              parentItemId: null,
+              ordinal: 50,
+              type: "compaction",
+              driver: ProviderDriverKind.make("claudeAgent"),
+              status: "completed",
+              title: "Context compacted",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              beforeTokenCount: 27_445,
+              afterTokenCount: 1_192,
+            },
+          },
+        });
+        const enrichedAfterIngest = yield* projections.getTurnItem({
+          threadId: activeThreadId,
+          itemId: enrichedItemId,
+        });
+        assert.isNotNull(enrichedAfterIngest);
+        if (enrichedAfterIngest?.type === "compaction") {
+          assert.equal(enrichedAfterIngest.beforeTokenCount, 27_445);
+          assert.equal(enrichedAfterIngest.afterTokenCount, 1_192);
+        }
+
         // Second reconciliation pass: must be completely idempotent (0 updates, 0 projected)
         const secondRun = yield* reconcilePersistedAntigravityCompactions({ stateDir });
         assert.isNull(secondRun.continueDeferred);
@@ -816,7 +899,8 @@ describe("AntigravityCompactionReconciler", () => {
           });
         }
 
-        // Simulate each thread read consuming 1,000 ms under a 2,000 ms startup budget.
+        // Simulate each thread read consuming 650 ms under a 2,000 ms startup budget (100 ms headroom => 1,900 ms soft limit).
+        // Threads 0 (650 ms) and 1 (1,300 ms) complete; thread 2's read crosses 1,900 ms (1,950 ms) and is deferred BEFORE projection/commit.
         let fakeClockMs = 0;
         let yieldCount = 0;
         let eventLoopInterleaved = false;
@@ -836,7 +920,7 @@ describe("AntigravityCompactionReconciler", () => {
           }),
           readCompactions: (readInput) =>
             Effect.suspend(() => {
-              fakeClockMs += 1_000;
+              fakeClockMs += 650;
               return readAntigravityCompactions(readInput);
             }),
         });
@@ -847,7 +931,7 @@ describe("AntigravityCompactionReconciler", () => {
         assert.equal(foregroundRun.summary.updatedThreads, 2);
         assert.equal(foregroundRun.summary.projectedCompactions, 2);
         assert.isTrue(foregroundRun.summary.budgetExhausted);
-        assert.equal(foregroundRun.summary.elapsedMs, 2_000);
+        assert.isAtMost(foregroundRun.summary.elapsedMs, 2_000);
         assert.equal(yieldCount, 2);
         assert.isTrue(eventLoopInterleaved);
         assert.isNotNull(foregroundRun.continueDeferred);
@@ -878,6 +962,180 @@ describe("AntigravityCompactionReconciler", () => {
           );
           assert.equal(ptRows[0]?.coverage, "verified");
         }
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live(
+    "enforces strict wall-clock startup budget even when a persisted SQLite DB stalls for >=650ms",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const crypto = yield* Crypto.Crypto;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+
+        const stateDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-reconcile-real-stall-",
+        });
+        const agInstanceId = ProviderInstanceId.make("antigravity");
+        const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+          Effect.provideService(Crypto.Crypto, crypto),
+          Effect.provideService(Path.Path, path),
+        );
+        const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(convDir, { recursive: true });
+
+        // Calibrate recursive CTE for a real >=650ms SQLite stall.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations: number;
+        try {
+          const probeIterations = 500_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 800),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        const stalledUuid1 = "20000000-0000-4000-8000-000000000001";
+        const stalledUuid2 = "20000000-0000-4000-8000-000000000002";
+        const healthyUuid = "20000000-0000-4000-8000-000000000003";
+
+        for (const stalledUuid of [stalledUuid1, stalledUuid2]) {
+          const stalledDb = new NodeSqlite.DatabaseSync(path.join(convDir, `${stalledUuid}.db`));
+          try {
+            stalledDb.exec(`
+              CREATE VIEW steps AS
+              WITH RECURSIVE slow(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+              )
+              SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+              FROM (SELECT COUNT(*) FROM slow);
+            `);
+          } finally {
+            stalledDb.close();
+          }
+        }
+
+        populateSyntheticConversationDb(path.join(convDir, `${healthyUuid}.db`), [
+          {
+            idx: 20,
+            status: 3,
+            startedMs: 1_770_000_000_000,
+            completedMs: 1_770_000_005_000,
+            uncachedInput: 1_000,
+            cachedInput: 180_000,
+          },
+        ]);
+
+        // Warm the worker pool once before measuring strict startup budget.
+        const warmRes = yield* readAntigravityCompactions({
+          profileDirectory: dirs.profile,
+          sessionId: healthyUuid,
+          afterStepIndex: -1,
+        });
+        assert.equal(warmRes.state, "ok");
+
+        const now = yield* DateTime.now;
+        const newerNow = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 10_000);
+        const seedThread = (
+          threadIdStr: string,
+          ptIdStr: string,
+          uuid: string,
+          updatedAt: DateTime.Utc,
+        ) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(threadIdStr);
+            const ptId = ProviderThreadId.make(ptIdStr);
+            const cmdId = CommandId.make(`cmd-seed-${threadIdStr}`);
+            yield* eventSink.commitCommand({
+              commandId: cmdId,
+              threadId,
+              commandType: "thread.create",
+              acceptedAt: updatedAt,
+              events: [
+                {
+                  id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+                  type: "thread.created",
+                  threadId,
+                  occurredAt: updatedAt,
+                  payload: makeAppThread({
+                    id: threadId,
+                    providerInstanceId: agInstanceId,
+                    activeProviderThreadId: ptId,
+                    now: updatedAt,
+                  }),
+                },
+                {
+                  id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+                  type: "provider-thread.updated",
+                  threadId,
+                  providerInstanceId: agInstanceId,
+                  occurredAt: updatedAt,
+                  payload: makeProviderThread({
+                    id: ptId,
+                    appThreadId: threadId,
+                    providerInstanceId: agInstanceId,
+                    driver: ANTIGRAVITY_DRIVER,
+                    nativeId: uuid,
+                    now: updatedAt,
+                  }),
+                },
+              ],
+              effects: [],
+            });
+          });
+
+        // Two stalled threads run first under ORDER BY t.updated_at DESC so the 300ms startup budget
+        // is guaranteed to exhaust deterministically regardless of host speed, deferring the rest cleanly.
+        const midNow = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 5_000);
+        yield* seedThread("thread-ag-stall-1", "pt-ag-stall-1", stalledUuid1, newerNow);
+        yield* seedThread("thread-ag-stall-2", "pt-ag-stall-2", stalledUuid2, midNow);
+        yield* seedThread("thread-ag-healthy-3", "pt-ag-healthy-3", healthyUuid, now);
+
+        const wallStart = yield* Clock.currentTimeMillis;
+        const foreground = yield* reconcilePersistedAntigravityCompactions({
+          stateDir,
+          startupBudgetMs: 300,
+        });
+        const wallElapsedMs = (yield* Clock.currentTimeMillis) - wallStart;
+
+        assert.isAtMost(foreground.summary.elapsedMs, 300);
+        assert.isBelow(wallElapsedMs, 400);
+        assert.isTrue(foreground.summary.budgetExhausted);
+        assert.isAtLeast(foreground.summary.deferredThreads, 1);
+        assert.isNotNull(foreground.continueDeferred);
+
+        // Deferred continuation must still reconcile the healthy thread cleanly.
+        yield* foreground.continueDeferred!;
+        const healthyItemId = ids.derive.turnItemFromProviderItem({
+          driver: ANTIGRAVITY_DRIVER,
+          nativeItemId: `${healthyUuid}:checkpoint:20`,
+        });
+        assert.isNotNull(
+          yield* projections.getTurnItem({
+            threadId: ThreadId.make("thread-ag-healthy-3"),
+            itemId: healthyItemId,
+          }),
+        );
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 });

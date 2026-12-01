@@ -8,6 +8,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
   type ModelSelection,
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
@@ -43,6 +44,18 @@ import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failu
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
+
+const hasCompactionEnrichment = (
+  existing: Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>,
+  incoming: Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>,
+): boolean =>
+  (incoming.beforeTokenCount !== undefined &&
+    incoming.beforeTokenCount !== existing.beforeTokenCount) ||
+  (incoming.afterTokenCount !== undefined &&
+    incoming.afterTokenCount !== existing.afterTokenCount) ||
+  (incoming.summary !== undefined && incoming.summary !== existing.summary) ||
+  (incoming.title !== null && incoming.title !== existing.title) ||
+  (incoming.completedAt !== null && existing.completedAt === null);
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
   "ProviderEventNormalizeError",
@@ -663,7 +676,12 @@ export const layer: Layer.Layer<
                   threadId: input.event.turnItem.threadId,
                   itemId: input.event.turnItem.id,
                 });
-                if (existing !== null && existing.status === "completed") {
+                if (
+                  existing !== null &&
+                  existing.type === "compaction" &&
+                  existing.status === "completed" &&
+                  !hasCompactionEnrichment(existing, input.event.turnItem)
+                ) {
                   return [];
                 }
               }

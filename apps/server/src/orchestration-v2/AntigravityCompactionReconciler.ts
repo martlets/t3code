@@ -36,7 +36,8 @@ const decodeProviderThread = Schema.decodeUnknownEffect(
 );
 
 export const DEFAULT_STARTUP_RECONCILE_BUDGET_MS = 2_000;
-const PER_THREAD_READ_TIMEOUT_MS = 500;
+const DEFAULT_STARTUP_BUDGET_HEADROOM_MS = 100;
+const PER_THREAD_READ_TIMEOUT_MS = 250;
 
 const yieldToEventLoop: Effect.Effect<void> = Effect.callback<void>((resume) => {
   const handle = setImmediate(() => {
@@ -124,6 +125,16 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
     readonly summary: AntigravityCompactionReconciliationSummary;
     readonly nextIndex: number;
   }> {
+    const hasBudget = Number.isFinite(budgetMs);
+    const headroomMs = hasBudget
+      ? Math.min(DEFAULT_STARTUP_BUDGET_HEADROOM_MS, Math.floor(Math.max(0, budgetMs) * 0.1))
+      : 0;
+    const effectiveBudgetMs = hasBudget
+      ? Math.max(0, budgetMs - headroomMs)
+      : Number.POSITIVE_INFINITY;
+    const remainingEffectiveBudgetMs = (): number =>
+      hasBudget ? effectiveBudgetMs - (nowMs() - batchStartMs) : Number.POSITIVE_INFINITY;
+
     let scannedThreads = 0;
     let updatedThreads = 0;
     let projectedCompactions = 0;
@@ -132,18 +143,18 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
     let nextIndex = 0;
 
     for (let index = 0; index < batchRows.length; index += 1) {
-      if (Number.isFinite(budgetMs) && nowMs() - batchStartMs >= budgetMs) {
+      if (hasBudget && remainingEffectiveBudgetMs() <= 0) {
         budgetExhausted = true;
         nextIndex = index;
         break;
       }
 
       const row = batchRows[index]!;
-      yield* Effect.gen(function* () {
+      const outcome = yield* Effect.gen(function* () {
         const providerThread = yield* decodeProviderThread(row.payload_json);
-        if (providerThread.ownerNodeId !== null) return;
+        if (providerThread.ownerNodeId !== null) return "scanned" as const;
         const sessionId = providerThread.nativeThreadRef?.nativeId;
-        if (!sessionId) return;
+        if (!sessionId) return "scanned" as const;
 
         const instanceKey = String(providerThread.providerInstanceId);
         let profileDirectory = profileDirectoryCache.get(instanceKey);
@@ -159,14 +170,17 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
           profileDirectoryCache.set(instanceKey, profileDirectory);
         }
 
+        const remainingBeforeRead = remainingEffectiveBudgetMs();
+        if (hasBudget && remainingBeforeRead <= 0) {
+          return "deferred" as const;
+        }
+
         const existingCursor = providerThread.nativeMetadata?.antigravityCompactionCursor;
         const afterStepIndex = existingCursor?.lastTerminalStepIndex ?? -1;
-        const readTimeoutMs = Number.isFinite(budgetMs)
-          ? Math.min(
-              PER_THREAD_READ_TIMEOUT_MS,
-              Math.max(1, Math.ceil(budgetMs - (nowMs() - batchStartMs))),
-            )
+        const readTimeoutMs = hasBudget
+          ? Math.min(PER_THREAD_READ_TIMEOUT_MS, Math.max(1, Math.floor(remainingBeforeRead)))
           : PER_THREAD_READ_TIMEOUT_MS;
+        const readTimeoutCappedByBudget = hasBudget && readTimeoutMs < PER_THREAD_READ_TIMEOUT_MS;
 
         const readResultOption = yield* readCompactions({
           profileDirectory,
@@ -194,6 +208,17 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
               ),
           ),
         );
+
+        // If the read was cut short only by the remaining startup budget, or if the
+        // soft startup budget has now elapsed, defer this thread before projection/commit
+        // so Boot 1 finishes strictly within startupBudgetMs and continuation runs cleanly.
+        if (
+          (Option.isNone(readResultOption) && readTimeoutCappedByBudget) ||
+          (hasBudget && remainingEffectiveBudgetMs() <= 0)
+        ) {
+          return "deferred" as const;
+        }
+
         const readResult: AntigravityCompactionReadResult = Option.isSome(readResultOption)
           ? readResultOption.value
           : { state: "unknown", reason: "read-timeout" };
@@ -212,6 +237,8 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
         );
         const events: Array<OrchestrationV2DomainEvent> = [];
         let nextCursor: OrchestrationV2AntigravityCompactionCursor;
+        let threadProjectedCompactions = 0;
+        let threadUnknown = false;
 
         if (readResult.state === "ok") {
           let nextOrdinal: number | undefined;
@@ -261,7 +288,7 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
               occurredAt: now,
               payload: turnItem,
             });
-            projectedCompactions += 1;
+            threadProjectedCompactions += 1;
           }
           nextCursor = {
             lastTerminalStepIndex: Math.max(afterStepIndex, readResult.nextTerminalStepIndex),
@@ -269,7 +296,7 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
             lastCheckedAt: nowIso,
           };
         } else {
-          unknownThreads += 1;
+          threadUnknown = true;
           nextCursor = {
             lastTerminalStepIndex: afterStepIndex,
             coverageState: "unknown",
@@ -285,7 +312,12 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
           existingCursor.reason !== nextCursor.reason;
 
         if (events.length === 0 && !cursorChanged) {
-          return;
+          if (threadUnknown) unknownThreads += 1;
+          return "scanned" as const;
+        }
+
+        if (hasBudget && remainingEffectiveBudgetMs() <= 0) {
+          return "deferred" as const;
         }
 
         const updatedProviderThread: OrchestrationV2ProviderThread = {
@@ -313,26 +345,39 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
           events,
           effects: [],
         });
+        projectedCompactions += threadProjectedCompactions;
+        if (threadUnknown) unknownThreads += 1;
         updatedThreads += 1;
+        return "scanned" as const;
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Failed to reconcile persisted Antigravity compactions for thread", {
             threadId: row.thread_id,
             error,
-          }),
+          }).pipe(Effect.as("scanned" as const)),
         ),
         Effect.catchDefect((defect) =>
           Effect.logWarning("Defect reconciling persisted Antigravity compactions for thread", {
             threadId: row.thread_id,
             defect,
-          }),
+          }).pipe(Effect.as("scanned" as const)),
         ),
       );
+
+      if (outcome === "deferred") {
+        budgetExhausted = true;
+        nextIndex = index;
+        break;
+      }
 
       scannedThreads += 1;
       nextIndex = index + 1;
 
       if (index + 1 < batchRows.length) {
+        if (hasBudget && remainingEffectiveBudgetMs() <= 0) {
+          budgetExhausted = true;
+          break;
+        }
         yield* yieldBetweenThreads;
       }
     }
