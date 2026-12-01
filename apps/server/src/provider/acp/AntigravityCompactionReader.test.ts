@@ -7,6 +7,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -24,6 +25,7 @@ import {
   getAntigravityCompactionWorkerPoolStats,
   readAntigravityCompactions,
   shutdownAntigravityCompactionReaderPool,
+  sweepStaleAntigravityCompactionSnapshotDirs,
   waitForAntigravityCompactionWorkersDrained,
 } from "./AntigravityCompactionReader.ts";
 
@@ -2717,6 +2719,249 @@ describe("AntigravityCompactionReader", () => {
           NodeFS.statSync(truncJournalPath, { bigint: true }).mtimeNs,
           truncJournalMtime,
         );
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "returns busy instead of reading an unstable final copy when WAL snapshot copy retries are exhausted in BOTH worker implementations",
+    () =>
+      Effect.gen(function* () {
+        const meta = (createdSec: number) =>
+          makeStepMetadata({
+            createdSec,
+            completedSec: createdSec + 5,
+            uncachedInput: 1_000,
+            cachedInput: 50_000,
+          });
+
+        // 1. Compiled SEA worker (antigravityCompactionReaderWorker.ts):
+        //    Mutate -wal between .db and -wal copy on EVERY attempt; verify retries exhaust
+        //    at 3 attempts, DatabaseSync is NEVER opened on the unstable copy, and reply is { id, busy: true }.
+        const workerUuid = "31313131-4242-4343-8484-575757575757";
+        const workerFixture = yield* makeProfileFixture(workerUuid);
+        const workerWalPath = `${workerFixture.dbPath}-wal`;
+        const workerWriter = new NodeSqlite.DatabaseSync(workerFixture.dbPath);
+        try {
+          workerWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(workerWriter);
+          workerWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (10, 23, 3, ?)")
+            .run(meta(1_796_000_000));
+          assert.isAbove(Number(NodeFS.statSync(workerWalPath, { bigint: true }).size), 0);
+
+          let copyAttempts = 0;
+          let snapshotOpenCalled = false;
+          const workerReply = executeCompactionWorkerRequest(
+            {
+              id: 401,
+              dbPath: workerFixture.dbPath,
+              afterStepIndex: -1,
+            },
+            {
+              onBetweenDbAndWalCopy: () => {
+                copyAttempts += 1;
+                workerWriter
+                  .prepare(
+                    "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, 3, ?)",
+                  )
+                  .run(10 + copyAttempts, meta(1_796_000_000 + copyAttempts * 10));
+              },
+              onBeforeSnapshotOpen: () => {
+                snapshotOpenCalled = true;
+              },
+            },
+          );
+          assert.equal(copyAttempts, 3);
+          assert.isFalse(snapshotOpenCalled);
+          assert.deepEqual(workerReply, { id: 401, busy: true });
+        } finally {
+          workerWriter.close();
+        }
+
+        // 2. Inline child-process worker (AntigravityCompactionReader.ts):
+        //    Pad a real WAL DB (~4 MiB) and continuously advance -wal mtime in a worker thread
+        //    so every snapshot copy attempt sees walChanged=true and returns { state: "unknown", reason: "busy" }
+        //    instead of reading the unstable final copy.
+        const poolUuid = "41414141-5252-4343-8484-585858585858";
+        const poolFixture = yield* makeProfileFixture(poolUuid);
+        const poolWalPath = `${poolFixture.dbPath}-wal`;
+        const poolWriter = new NodeSqlite.DatabaseSync(poolFixture.dbPath);
+        try {
+          poolWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(poolWriter);
+          poolWriter.exec("CREATE TABLE pad (blob BLOB NOT NULL);");
+          poolWriter.prepare("INSERT INTO pad (blob) VALUES (zeroblob(4 * 1024 * 1024))").run();
+          poolWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (10, 23, 3, ?)")
+            .run(meta(1_796_000_100));
+          assert.isAbove(Number(NodeFS.statSync(poolWalPath, { bigint: true }).size), 0);
+
+          const stopBuffer = new SharedArrayBuffer(4);
+          const stopView = new Int32Array(stopBuffer);
+          const mutator = new NodeWorkerThreads.Worker(
+            `
+            const fs = require("node:fs");
+            const { parentPort, workerData } = require("node:worker_threads");
+            const stopView = new Int32Array(workerData.stopBuffer);
+            let tick = 1_750_000_000;
+            parentPort.postMessage("ready");
+            while (Atomics.load(stopView, 0) === 0) {
+              tick += 1;
+              try {
+                fs.utimesSync(workerData.walPath, tick, tick);
+              } catch {
+                // ignore transient stat race
+              }
+            }
+            `,
+            { eval: true, workerData: { walPath: poolWalPath, stopBuffer } },
+          );
+          try {
+            yield* Effect.tryPromise(
+              () =>
+                new Promise<void>((resolve, reject) => {
+                  mutator.once("message", () => resolve());
+                  mutator.once("error", reject);
+                }),
+            );
+
+            const poolRes = yield* readAntigravityCompactions({
+              profileDirectory: poolFixture.profileDir,
+              sessionId: poolUuid,
+              afterStepIndex: -1,
+            });
+            assert.deepEqual(poolRes, { state: "unknown", reason: "busy" });
+          } finally {
+            Atomics.store(stopView, 0, 1);
+            yield* Effect.tryPromise(() => mutator.terminate()).pipe(Effect.ignore);
+          }
+
+          // Once the mutator stops, the same WAL DB reads cleanly as state: "ok".
+          const stableRes = yield* readAntigravityCompactions({
+            profileDirectory: poolFixture.profileDir,
+            sessionId: poolUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(stableRes.state, "ok");
+          if (stableRes.state === "ok") {
+            assert.deepEqual(
+              stableRes.compactions.map((c) => c.stepIndex),
+              [10],
+            );
+          }
+          assert.equal(getAntigravityCompactionWorkerPoolStats().activeSnapshotDirs, 0);
+        } finally {
+          poolWriter.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "sweeps stale dead-PID /tmp/t3-ag-wal-pool-<pid>-* directories without removing live-PID dirs, EPERM PIDs, regular files, or following/removing symlinks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-test-",
+        });
+
+        // Produce a guaranteed dead PID whose process.kill(deadPid, 0) throws ESRCH.
+        const deadChild = NodeChildProcess.spawnSync(process.execPath, ["-e", ""]);
+        const deadPid = deadChild.pid;
+        assert.isNumber(deadPid);
+        assert.isAbove(deadPid, 0);
+        const probePidKillCode = (pid: number): unknown => {
+          try {
+            process.kill(pid, 0);
+            return null;
+          } catch (error) {
+            return (error as { readonly code?: unknown }).code;
+          }
+        };
+        assert.equal(probePidKillCode(deadPid), "ESRCH");
+
+        // Spawn a real live child PID to verify live-PID dirs remain untouched.
+        const liveChild = NodeChildProcess.spawn(
+          process.execPath,
+          ["-e", "setTimeout(() => {}, 30_000)"],
+          { stdio: "ignore" },
+        );
+        const livePid = liveChild.pid;
+        assert.isDefined(livePid);
+
+        try {
+          const staleDeadDir = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-stale001`);
+          NodeFS.mkdirSync(NodePath.join(staleDeadDir, "req-1"), { recursive: true, mode: 0o700 });
+          NodeFS.writeFileSync(NodePath.join(staleDeadDir, "req-1", "session.db"), "stale");
+
+          // Symlink named t3-ag-wal-pool-<deadPid>-* pointing to an external real directory:
+          // MUST NOT be followed or removed!
+          const symlinkTargetDir = NodePath.join(baseDir, "protected-target-dir");
+          NodeFS.mkdirSync(symlinkTargetDir, { recursive: true });
+          const symlinkTargetSentinel = NodePath.join(symlinkTargetDir, "keep.txt");
+          NodeFS.writeFileSync(symlinkTargetSentinel, "do-not-delete");
+          const deadPidSymlink = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-symlink`);
+          NodeFS.symlinkSync(symlinkTargetDir, deadPidSymlink, "dir");
+
+          // Regular file matching the naming pattern: MUST NOT be removed.
+          const deadPidFile = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-plainfile`);
+          NodeFS.writeFileSync(deadPidFile, "keep-file");
+
+          // Live child PID directory: MUST NOT be removed.
+          const liveChildDir = NodePath.join(baseDir, `t3-ag-wal-pool-${livePid!}-live001`);
+          NodeFS.mkdirSync(liveChildDir, { mode: 0o700 });
+
+          // Current process PID directory: MUST NOT be removed.
+          const selfPidDir = NodePath.join(baseDir, `t3-ag-wal-pool-${process.pid}-self001`);
+          NodeFS.mkdirSync(selfPidDir, { mode: 0o700 });
+
+          // PID 1 (typically EPERM for non-root, or live if root): MUST NOT be removed.
+          const pidOneDir = NodePath.join(baseDir, "t3-ag-wal-pool-1-initpid");
+          NodeFS.mkdirSync(pidOneDir, { mode: 0o700 });
+
+          // Unrelated directory: MUST NOT be removed.
+          const unrelatedDir = NodePath.join(baseDir, `other-dir-${deadPid}-keep`);
+          NodeFS.mkdirSync(unrelatedDir, { mode: 0o700 });
+
+          const removed = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDir),
+          );
+          assert.deepEqual(removed, [staleDeadDir]);
+
+          assert.isFalse(NodeFS.existsSync(staleDeadDir));
+          assert.isTrue(NodeFS.lstatSync(deadPidSymlink).isSymbolicLink());
+          assert.equal(NodeFS.readFileSync(symlinkTargetSentinel, "utf8"), "do-not-delete");
+          assert.equal(NodeFS.readFileSync(deadPidFile, "utf8"), "keep-file");
+          assert.isTrue(NodeFS.existsSync(liveChildDir));
+          assert.isTrue(NodeFS.existsSync(selfPidDir));
+          assert.isTrue(NodeFS.existsSync(pidOneDir));
+          assert.isTrue(NodeFS.existsSync(unrelatedDir));
+
+          // Verify explicit EPERM handling via process.kill: EPERM must NEVER remove the directory,
+          // while ESRCH removes only real directories.
+          const epermPid = 999_991;
+          const epermDir = NodePath.join(baseDir, `t3-ag-wal-pool-${epermPid}-eperm001`);
+          NodeFS.mkdirSync(epermDir, { mode: 0o700 });
+          const originalKill = process.kill.bind(process);
+          const killSpy = (pid: number, signal?: string | number): true => {
+            if (pid === epermPid && signal === 0) {
+              throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+            }
+            return originalKill(pid, signal);
+          };
+          process.kill = killSpy as typeof process.kill;
+          try {
+            const epermRemoved = yield* Effect.promise(() =>
+              sweepStaleAntigravityCompactionSnapshotDirs(baseDir),
+            );
+            assert.deepEqual(epermRemoved, []);
+            assert.isTrue(NodeFS.existsSync(epermDir));
+          } finally {
+            process.kill = originalKill;
+          }
+        } finally {
+          liveChild.kill("SIGKILL");
+        }
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });

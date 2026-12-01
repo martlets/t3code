@@ -1432,8 +1432,8 @@ interface SnapshotMessageState {
 
 /** How long a Stop waits for the agent to confirm before the user is offered Force stop. */
 const ACP_STOP_CONFIRM_TIMEOUT_MS = 10_000;
-const NATIVE_COMPACTION_READ_TIMEOUT_MS = 250;
-const NATIVE_COMPACTION_SYNC_TIMEOUT_MS = 350;
+const NATIVE_COMPACTION_READ_TIMEOUT_MS = 1_500;
+const NATIVE_COMPACTION_SYNC_TIMEOUT_MS = 2_000;
 const TOOL_UPDATE_PERSIST_EVERY = 10;
 
 // CommandOutputHub reads the last 256 KiB; retain more so its display cut stays unchanged.

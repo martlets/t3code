@@ -40,7 +40,8 @@ const decodeProviderThread = Schema.decodeUnknownEffect(
 export const DEFAULT_STARTUP_RECONCILE_BUDGET_MS = 2_000;
 const DEFAULT_STARTUP_BUDGET_HEADROOM_MS = 400;
 const FOREGROUND_COMMIT_BUSY_TIMEOUT_MAX_MS = 100;
-const PER_THREAD_READ_TIMEOUT_MS = 250;
+const FOREGROUND_PER_THREAD_READ_TIMEOUT_MS = 250;
+const DEFERRED_PER_THREAD_READ_TIMEOUT_MS = 2_000;
 
 const isSqliteBusyError = (error: unknown, depth = 0, seen = new Set<unknown>()): boolean => {
   if (error === null || error === undefined || depth > 8 || seen.has(error)) {
@@ -262,9 +263,11 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
         const existingCursor = providerThread.nativeMetadata?.antigravityCompactionCursor;
         const afterStepIndex = existingCursor?.lastTerminalStepIndex ?? -1;
         const readTimeoutMs = hasBudget
-          ? Math.min(PER_THREAD_READ_TIMEOUT_MS, Math.max(1, Math.floor(remainingBeforeRead)))
-          : PER_THREAD_READ_TIMEOUT_MS;
-        const readTimeoutCappedByBudget = hasBudget && readTimeoutMs < PER_THREAD_READ_TIMEOUT_MS;
+          ? Math.min(
+              FOREGROUND_PER_THREAD_READ_TIMEOUT_MS,
+              Math.max(1, Math.floor(remainingBeforeRead)),
+            )
+          : DEFERRED_PER_THREAD_READ_TIMEOUT_MS;
 
         const readResultOption = yield* readCompactions({
           profileDirectory,
@@ -293,13 +296,10 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
           ),
         );
 
-        // If the read was cut short only by the remaining startup budget, or if the
-        // soft startup budget has now elapsed, defer this thread before projection/commit
-        // so Boot 1 finishes strictly within startupBudgetMs and continuation runs cleanly.
-        if (
-          (Option.isNone(readResultOption) && readTimeoutCappedByBudget) ||
-          (hasBudget && remainingEffectiveBudgetMs() <= 0)
-        ) {
+        // During the tight foreground startup pass, defer any thread whose read timed out
+        // (or whenever the soft startup budget has elapsed) so large active-WAL DBs are
+        // retried in the post-activation deferred pass instead of being stamped unknown/read-timeout.
+        if (hasBudget && (Option.isNone(readResultOption) || remainingEffectiveBudgetMs() <= 0)) {
           return "deferred" as const;
         }
 

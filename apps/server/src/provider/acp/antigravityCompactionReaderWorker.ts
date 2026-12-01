@@ -33,6 +33,7 @@ export type CompactionWorkerWireReply =
   | { readonly ready: true }
   | { readonly id: number; readonly rows: ReadonlyArray<SerializedCheckpointRow> }
   | { readonly id: number; readonly corruptRow: true }
+  | { readonly id: number; readonly busy: true }
   | {
       readonly id: number;
       readonly error: {
@@ -45,13 +46,15 @@ export type CompactionWorkerWireReply =
 
 type QueryRowsOutcome =
   | { readonly kind: "rows"; readonly rows: ReadonlyArray<SerializedCheckpointRow> }
-  | { readonly kind: "corruptRow" };
+  | { readonly kind: "corruptRow" }
+  | { readonly kind: "busy" };
 
 type SnapshotReadOutcome = QueryRowsOutcome | { readonly kind: "walVanished" };
 
 interface CompactionWorkerReadHooks {
   readonly onBeforeWalSnapshot?: () => void;
   readonly onBetweenDbAndWalCopy?: () => void;
+  readonly onBeforeSnapshotOpen?: () => void;
   readonly onBeforeImmutableOpen?: () => void;
 }
 
@@ -402,6 +405,7 @@ function readRowsFromWalSnapshot(
   const tmpWal = `${tmpDb}-wal`;
 
   try {
+    let copyStable = false;
     for (let copyAttempt = 0; copyAttempt <= MAX_SNAPSHOT_COPY_RETRIES; copyAttempt += 1) {
       if (copyAttempt > 0) {
         cleanSnapshotFiles(tmpDb);
@@ -440,10 +444,16 @@ function readRowsFromWalSnapshot(
       const dbChanged = statsChanged(dbBefore, dbAfter);
       const walChanged = statsChanged(walBefore, walAfter);
       if (!dbChanged && !walChanged) {
+        copyStable = true;
         break;
       }
     }
 
+    if (!copyStable) {
+      return { kind: "busy" };
+    }
+
+    hooks?.onBeforeSnapshotOpen?.();
     let db: NodeSqlite.DatabaseSync | undefined;
     try {
       db = new NodeSqlite.DatabaseSync(tmpDb, { readOnly: true, timeout: 100 });
@@ -563,6 +573,9 @@ export function executeCompactionWorkerRequest(
     const outcome = readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir, hooks);
     if (outcome.kind === "corruptRow") {
       return { id, corruptRow: true };
+    }
+    if (outcome.kind === "busy") {
+      return { id, busy: true };
     }
     return { id, rows: outcome.rows };
   } catch (error) {

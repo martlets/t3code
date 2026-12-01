@@ -547,6 +547,7 @@ function readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, assignedSnapsh
   const tmpWal = tmpDb + "-wal";
 
   try {
+    let copyStable = false;
     for (let copyAttempt = 0; copyAttempt <= MAX_SNAPSHOT_COPY_RETRIES; copyAttempt += 1) {
       if (copyAttempt > 0) {
         cleanSnapshotFiles(tmpDb);
@@ -583,8 +584,13 @@ function readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, assignedSnapsh
       const dbChanged = statsChanged(dbBefore, dbAfter);
       const walChanged = statsChanged(walBefore, walAfter);
       if (!dbChanged && !walChanged) {
+        copyStable = true;
         break;
       }
+    }
+
+    if (!copyStable) {
+      return { kind: "busy" };
     }
 
     let db;
@@ -682,6 +688,10 @@ function handleRequest(request) {
       writeReply({ id, corruptRow: true });
       return;
     }
+    if (outcome.kind === "busy") {
+      writeReply({ id, busy: true });
+      return;
+    }
     writeReply({ id, rows: outcome.rows });
   } catch (error) {
     writeReply({
@@ -765,9 +775,87 @@ const activeWorkers = new Set<ReaderWorker>();
 const terminatingWorkers = new Set<ReaderWorker>();
 const terminationDrainWaiters = new Set<() => void>();
 const trackedSnapshotDirs = new Set<string>();
+const STALE_POOL_SNAPSHOT_DIR_PATTERN = /^t3-ag-wal-pool-([1-9]\d*)-.+$/;
 let poolSnapshotRoot: string | null = null;
 let nextWorkerRequestId = 1;
 let processExitCleanupInstalled = false;
+let stalePoolSnapshotSweepStarted = false;
+
+function isPidDeadEsrch(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null
+        ? (error as { readonly code?: unknown }).code
+        : undefined;
+    return code === "ESRCH";
+  }
+}
+
+export async function sweepStaleAntigravityCompactionSnapshotDirs(
+  baseDir: string = NodeOS.tmpdir(),
+  isPidDead: (pid: number) => boolean = isPidDeadEsrch,
+): Promise<ReadonlyArray<string>> {
+  const removed: Array<string> = [];
+  let entries: ReadonlyArray<string>;
+  try {
+    entries = await NodeFSP.readdir(baseDir);
+  } catch {
+    return removed;
+  }
+
+  for (const entry of entries) {
+    const match = STALE_POOL_SNAPSHOT_DIR_PATTERN.exec(entry);
+    if (match === null) {
+      continue;
+    }
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) {
+      continue;
+    }
+    let dead = false;
+    try {
+      dead = isPidDead(pid);
+    } catch {
+      dead = false;
+    }
+    if (!dead) {
+      continue;
+    }
+    const candidatePath = NodePath.join(baseDir, entry);
+    let stat: NodeFS.Stats;
+    try {
+      stat = await NodeFSP.lstat(candidatePath);
+    } catch {
+      continue;
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      continue;
+    }
+    try {
+      await NodeFSP.rm(candidatePath, { recursive: true, force: true });
+      removed.push(candidatePath);
+    } catch {
+      // Best-effort non-blocking cleanup; ignore permission or concurrent removal races.
+    }
+  }
+  return removed;
+}
+
+function ensureStalePoolSnapshotSweepStarted(): void {
+  if (stalePoolSnapshotSweepStarted) {
+    return;
+  }
+  stalePoolSnapshotSweepStarted = true;
+  void sweepStaleAntigravityCompactionSnapshotDirs().catch(() => {
+    // Best-effort startup sweep must never reject unhandled.
+  });
+}
 
 function getPoolSnapshotRoot(): string {
   if (poolSnapshotRoot === null) {
@@ -906,6 +994,7 @@ export function shutdownAntigravityCompactionReaderPool(): void {
 }
 
 function ensureProcessExitCleanup(): void {
+  ensureStalePoolSnapshotSweepStarted();
   if (processExitCleanupInstalled) {
     return;
   }
@@ -1261,6 +1350,7 @@ function acquireWorker(): ReaderWorker | null {
 }
 
 export function prewarmAntigravityCompactionReader(): void {
+  ensureStalePoolSnapshotSweepStarted();
   if (!isRunningInsideSea() || totalWorkerCount() > 0) {
     return;
   }
@@ -1380,6 +1470,16 @@ const queryCheckpointRowsOffThread = (
             Effect.fail(
               new AntigravityCompactionReaderFailure({
                 reason: "corrupt-step-row",
+              }),
+            ),
+          );
+          return;
+        }
+        if ("busy" in reply && reply.busy) {
+          resume(
+            Effect.fail(
+              new AntigravityCompactionReaderFailure({
+                reason: "busy",
               }),
             ),
           );
