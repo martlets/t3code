@@ -1,0 +1,2722 @@
+// @effect-diagnostics nodeBuiltinImport:off - Tests exercise real node:sqlite WAL/locking/immutable controls and temp fixture files.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
+
+import { fields } from "../Drivers/antigravityProtobuf.ts";
+import { executeCompactionWorkerRequest } from "./antigravityCompactionReaderWorker.ts";
+import {
+  getAntigravityCompactionWorkerPoolStats,
+  readAntigravityCompactions,
+  shutdownAntigravityCompactionReaderPool,
+  waitForAntigravityCompactionWorkersDrained,
+} from "./AntigravityCompactionReader.ts";
+
+const VALID_UUID_1 = "11111111-2222-4333-8444-555555555555";
+const VALID_UUID_2 = "aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee";
+
+function protoVarint(value: number): number[] {
+  const bytes: number[] = [];
+  let n = value;
+  do {
+    const byte = n % 128;
+    n = Math.floor(n / 128);
+    bytes.push(byte + (n > 0 ? 128 : 0));
+  } while (n > 0);
+  return bytes;
+}
+
+function protoNumber(field: number, value: number): number[] {
+  return [...protoVarint(field * 8), ...protoVarint(value)];
+}
+
+function protoBytes(field: number, payload: readonly number[]): number[] {
+  return [...protoVarint(field * 8 + 2), ...protoVarint(payload.length), ...payload];
+}
+
+function protoTimestamp(epochSeconds: number, nanos = 0): number[] {
+  return [...protoNumber(1, epochSeconds), ...(nanos > 0 ? protoNumber(2, nanos) : [])];
+}
+
+function makeStepMetadata(options: {
+  readonly createdSec?: number;
+  readonly startedSec?: number;
+  readonly completedSec?: number;
+  readonly uncachedInput?: number;
+  readonly cachedInput?: number;
+}): Uint8Array {
+  const bytes: number[] = [];
+  if (options.createdSec !== undefined) {
+    bytes.push(...protoBytes(1, protoTimestamp(options.createdSec, 250_000_000)));
+  }
+  if (options.completedSec !== undefined) {
+    bytes.push(...protoBytes(8, protoTimestamp(options.completedSec, 500_000_000)));
+  }
+  if (options.uncachedInput !== undefined || options.cachedInput !== undefined) {
+    const usage: number[] = [];
+    if (options.uncachedInput !== undefined) usage.push(...protoNumber(2, options.uncachedInput));
+    if (options.cachedInput !== undefined) usage.push(...protoNumber(5, options.cachedInput));
+    bytes.push(...protoBytes(9, usage));
+  }
+  if (options.startedSec !== undefined) {
+    bytes.push(...protoBytes(32, protoTimestamp(options.startedSec, 100_000_000)));
+  }
+  return new Uint8Array(bytes);
+}
+
+const makeProfileFixture = Effect.fn("AntigravityCompactionReaderTest.makeProfileFixture")(
+  function* (sessionId: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const profileDir = yield* fs.makeTempDirectoryScoped({ prefix: "ag-compaction-reader-" });
+    const convDir = NodePath.join(profileDir, "antigravity-acp", "conversations");
+    yield* Effect.tryPromise(() => NodeFSP.mkdir(convDir, { recursive: true }));
+    const dbPath = NodePath.join(convDir, `${sessionId}.db`);
+    return { profileDir, dbPath };
+  },
+);
+
+function createStepsSchema(db: NodeSqlite.DatabaseSync): void {
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE steps (
+      idx INTEGER PRIMARY KEY,
+      step_type INTEGER NOT NULL DEFAULT 0,
+      status INTEGER NOT NULL DEFAULT 0,
+      metadata BLOB,
+      error_details BLOB,
+      step_payload BLOB
+    );
+    CREATE INDEX idx_steps_step_type ON steps(step_type);
+  `);
+}
+
+describe("antigravityProtobuf", () => {
+  it("rejects corrupt, truncated, oversized, and invalid wire protobuf payloads", () => {
+    // Truncated varint
+    assert.throws(() => fields(new Uint8Array([0x08, 0x80])));
+    // Truncated length-delimited field
+    assert.throws(() => fields(new Uint8Array([0x0a, 0x10, 0x01, 0x02])));
+    // Invalid wire type 3 (start group)
+    assert.throws(() => fields(new Uint8Array([0x0b])));
+    // Field number 0
+    assert.throws(() => fields(new Uint8Array([0x00, 0x01])));
+    // Exceeds maxBytes bound
+    assert.throws(() => fields(new Uint8Array(64), { maxBytes: 16 }));
+    // Exceeds maxFields bound
+    const repeated = new Uint8Array(40);
+    for (let i = 0; i < 40; i += 2) {
+      repeated[i] = 0x08;
+      repeated[i + 1] = 0x01;
+    }
+    assert.throws(() => fields(repeated, { maxFields: 5 }));
+  });
+});
+
+describe("AntigravityCompactionReader", () => {
+  it.effect(
+    "applies exact status matrix and excludes error_details and non-checkpoint step types",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(db);
+          const insert = db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, ?, ?, ?, ?, ?)",
+          );
+          const meta1 = makeStepMetadata({
+            createdSec: 1_795_900_000,
+            startedSec: 1_795_900_001,
+            completedSec: 1_795_900_045,
+            uncachedInput: 4_000,
+            cachedInput: 250_000,
+          });
+          const meta2 = makeStepMetadata({
+            createdSec: 1_795_901_000,
+            completedSec: 1_795_901_030,
+            uncachedInput: 3_000,
+            cachedInput: 260_000,
+          });
+          // Non-checkpoint step types must be ignored.
+          for (const [idx, stepType] of [
+            [10, 14],
+            [11, 15],
+            [12, 21],
+            [13, 38],
+            [14, 101],
+            [15, 132],
+          ] as const) {
+            insert.run(idx, stepType, 3, meta1, null, null);
+          }
+          // Completed checkpoints: status 5 (CLEARED) and status 3 (DONE).
+          insert.run(100, 23, 5, meta1, null, null);
+          insert.run(200, 23, 3, meta2, null, null);
+          // Rejected terminal checkpoints: INVALID(4), CANCELED(6), ERROR(7), INTERRUPTED(12).
+          insert.run(210, 23, 4, meta1, null, null);
+          insert.run(220, 23, 6, meta1, null, null);
+          insert.run(230, 23, 7, meta1, new Uint8Array([1, 2, 3]), null);
+          insert.run(240, 23, 12, meta1, null, null);
+          // Status 3 with non-null error_details must also be rejected!
+          insert.run(250, 23, 3, meta1, new Uint8Array([9, 9]), null);
+        } finally {
+          db.close();
+        }
+
+        const result = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(result.state, "ok");
+        if (result.state !== "ok") return;
+        assert.equal(result.compactions.length, 2);
+        assert.equal(result.nextTerminalStepIndex, 250);
+        assert.equal(result.compactions[0]!.stepIndex, 100);
+        assert.equal(result.compactions[0]!.nativeItemId, `${VALID_UUID_1}:checkpoint:100`);
+        assert.equal(result.compactions[0]!.beforeTokenCount, 254_000);
+        assert.equal(DateTime.toEpochMillis(result.compactions[0]!.startedAt), 1_795_900_001_100);
+        assert.equal(DateTime.toEpochMillis(result.compactions[0]!.completedAt), 1_795_900_045_500);
+        assert.equal(result.compactions[1]!.stepIndex, 200);
+        assert.equal(result.compactions[1]!.nativeItemId, `${VALID_UUID_1}:checkpoint:200`);
+        assert.equal(result.compactions[1]!.beforeTokenCount, 263_000);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "holds watermark strictly below RUNNING checkpoints and handles 2->3 and 3->5 transitions cleanly",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(db);
+          const meta = makeStepMetadata({
+            createdSec: 1_795_902_000,
+            completedSec: 1_795_902_040,
+            uncachedInput: 2_500,
+            cachedInput: 240_000,
+          });
+          db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, ?, ?)",
+          ).run(180, 3, meta);
+          // In-flight RUNNING checkpoint at idx = 500
+          db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, ?, ?)",
+          ).run(500, 2, null);
+
+          const scan1 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(scan1.state, "ok");
+          if (scan1.state !== "ok") return;
+          assert.deepEqual(
+            scan1.compactions.map((c) => c.stepIndex),
+            [180],
+          );
+          assert.equal(scan1.nextTerminalStepIndex, 180);
+
+          // Flip 500 from RUNNING(2) -> DONE(3)
+          db.prepare("UPDATE steps SET status = 3, metadata = ? WHERE idx = 500").run(meta);
+
+          const scan2 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: scan1.nextTerminalStepIndex,
+          });
+          assert.equal(scan2.state, "ok");
+          if (scan2.state !== "ok") return;
+          assert.deepEqual(
+            scan2.compactions.map((c) => c.stepIndex),
+            [500],
+          );
+          assert.equal(scan2.nextTerminalStepIndex, 500);
+
+          // Later Antigravity prunes payload and flips 500 from DONE(3) -> CLEARED(5)
+          db.prepare("UPDATE steps SET status = 5 WHERE idx = 500").run();
+
+          const scan3 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: scan2.nextTerminalStepIndex,
+          });
+          assert.equal(scan3.state, "ok");
+          if (scan3.state !== "ok") return;
+          assert.equal(scan3.compactions.length, 0);
+          assert.equal(scan3.nextTerminalStepIndex, 500);
+
+          // Full replay from -1 yields identical fields with zero churn
+          const replay = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(replay.state, "ok");
+          if (replay.state !== "ok") return;
+          assert.deepEqual(replay.compactions[1], scan2.compactions[0]);
+        } finally {
+          db.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "rejects empty non-null error_details blobs/strings and pins watermark below RUNNING rows even when error_details is non-null",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(db);
+          const meta1 = makeStepMetadata({
+            createdSec: 1_795_903_000,
+            completedSec: 1_795_903_010,
+            uncachedInput: 1_000,
+            cachedInput: 200_000,
+          });
+          const meta2 = makeStepMetadata({
+            createdSec: 1_795_903_100,
+            completedSec: 1_795_903_120,
+            uncachedInput: 2_000,
+            cachedInput: 210_000,
+          });
+          const meta3 = makeStepMetadata({
+            createdSec: 1_795_903_200,
+            completedSec: 1_795_903_220,
+            uncachedInput: 3_000,
+            cachedInput: 220_000,
+          });
+
+          const insert = db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata, error_details) VALUES (?, 23, ?, ?, ?)",
+          );
+          // Step 1: DONE with empty non-null Uint8Array(0) error_details -> MUST NOT qualify
+          insert.run(1, 3, meta1, new Uint8Array(0));
+          // Step 2: RUNNING with non-null error_details -> MUST still pin watermark at 1
+          insert.run(2, 2, meta2, new Uint8Array([0x0a, 0x01, 0x01]));
+          // Step 3: DONE with strict SQL NULL error_details -> qualifies on scan 1
+          insert.run(3, 3, meta3, null);
+
+          const scan1 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(scan1.state, "ok");
+          if (scan1.state !== "ok") return;
+          assert.deepEqual(
+            scan1.compactions.map((c) => c.stepIndex),
+            [3],
+          );
+          assert.equal(scan1.nextTerminalStepIndex, 1);
+
+          // Track emitted nativeItemIds as reconciler/adapter consumers do.
+          const emittedNativeIds = new Set(scan1.compactions.map((c) => c.nativeItemId));
+
+          // Step 2 now finishes cleanly (DONE + error_details IS NULL)
+          db.prepare("UPDATE steps SET status = 3, error_details = NULL WHERE idx = 2").run();
+
+          const scan2 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: scan1.nextTerminalStepIndex,
+          });
+          assert.equal(scan2.state, "ok");
+          if (scan2.state !== "ok") return;
+          const newlyEmittedOnScan2 = scan2.compactions.filter(
+            (c) => !emittedNativeIds.has(c.nativeItemId),
+          );
+          assert.deepEqual(
+            newlyEmittedOnScan2.map((c) => c.stepIndex),
+            [2],
+          );
+          assert.equal(scan2.nextTerminalStepIndex, 3);
+
+          // Additional strict error_details IS NULL negative controls: Buffer.alloc(0) and ""
+          insert.run(4, 3, meta1, Buffer.alloc(0));
+          insert.run(5, 5, meta1, "");
+          insert.run(6, 5, meta1, new Uint8Array(0));
+
+          const scan3 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: scan2.nextTerminalStepIndex,
+          });
+          assert.equal(scan3.state, "ok");
+          if (scan3.state !== "ok") return;
+          assert.deepEqual(scan3.compactions, []);
+          assert.equal(scan3.nextTerminalStepIndex, 6);
+        } finally {
+          db.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "sees uncheckpointed WAL frames under mode=ro while immutable=1 negative control misses them",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_2);
+        const writer = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(writer);
+          writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          writer.exec("PRAGMA wal_autocheckpoint = 0;");
+          // Commit a new DONE checkpoint purely into the uncheckpointed -wal file.
+          const meta = makeStepMetadata({
+            createdSec: 1_795_905_000,
+            completedSec: 1_795_905_025,
+            uncachedInput: 5_000,
+            cachedInput: 255_000,
+          });
+          writer
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (77, 23, 3, ?)")
+            .run(meta);
+
+          const walStat = yield* Effect.tryPromise(() => NodeFSP.stat(`${dbPath}-wal`));
+          assert.isAbove(walStat.size, 0, "expected uncheckpointed WAL frames");
+
+          // Negative control: immutable=1 misses the WAL frame.
+          const immutableDb = new NodeSqlite.DatabaseSync(`file:${dbPath}?immutable=1`, {
+            readOnly: true,
+          });
+          try {
+            const immutableRows = immutableDb
+              .prepare("SELECT idx FROM steps WHERE step_type = 23")
+              .all();
+            assert.equal(immutableRows.length, 0);
+          } finally {
+            immutableDb.close();
+          }
+
+          // Our reader MUST see the uncheckpointed WAL frame!
+          const result = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_2,
+            afterStepIndex: -1,
+          });
+          assert.equal(result.state, "ok");
+          if (result.state !== "ok") return;
+          assert.deepEqual(
+            result.compactions.map((c) => c.stepIndex),
+            [77],
+          );
+          assert.equal(result.compactions[0]!.beforeTokenCount, 260_000);
+        } finally {
+          writer.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "returns unknown without throwing on invalid UUID, ENOENT, missing steps table, corrupt protobuf, corrupt DB, and SQLITE_BUSY",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+
+        // 1. Invalid UUID / path traversal
+        for (const badId of [
+          "../etc/passwd",
+          "not-a-uuid",
+          "11111111-2222-1333-8444-555555555555", // v1, not v4
+          `${VALID_UUID_1}/../../secret`,
+        ]) {
+          const res = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: badId,
+            afterStepIndex: -1,
+          });
+          assert.deepEqual(res, { state: "unknown", reason: "invalid-session-uuid" });
+        }
+
+        // 2. ENOENT (DB file missing)
+        const missing = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.deepEqual(missing, { state: "unknown", reason: "db-not-found" });
+
+        // 3. Missing steps table
+        const noStepsDb = new NodeSqlite.DatabaseSync(dbPath);
+        noStepsDb.exec("CREATE TABLE other (id INTEGER PRIMARY KEY);");
+        noStepsDb.close();
+        const missingTable = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.deepEqual(missingTable, { state: "unknown", reason: "missing-steps-table" });
+
+        // 4. Corrupt protobuf metadata
+        yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
+        const corruptMetaDb = new NodeSqlite.DatabaseSync(dbPath);
+        createStepsSchema(corruptMetaDb);
+        corruptMetaDb
+          .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 23, 3, ?)")
+          .run(new Uint8Array([0x0a, 0x7f, 0x01])); // truncated length-delimited field
+        corruptMetaDb.close();
+        const corruptMeta = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.deepEqual(corruptMeta, { state: "unknown", reason: "corrupt-step-metadata" });
+
+        // 5. SQLITE_BUSY (exclusive lock in rollback journal mode)
+        yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
+        yield* Effect.tryPromise(() => NodeFSP.rm(`${dbPath}-wal`, { force: true }));
+        yield* Effect.tryPromise(() => NodeFSP.rm(`${dbPath}-shm`, { force: true }));
+        const locker = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          locker.exec(
+            "PRAGMA journal_mode = DELETE; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB);",
+          );
+          locker.exec("BEGIN EXCLUSIVE; INSERT INTO steps VALUES (1, 23, 3, NULL, NULL);");
+          const busy = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(busy.state, "unknown");
+          if (busy.state === "unknown") {
+            assert.equal(busy.reason, "sqlite-busy");
+          }
+        } finally {
+          locker.exec("ROLLBACK;");
+          locker.close();
+        }
+
+        // 6. Corrupt non-SQLite file
+        yield* Effect.tryPromise(() =>
+          NodeFSP.writeFile(dbPath, Buffer.from("not a sqlite file!")),
+        );
+        const corruptFile = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(corruptFile.state, "unknown");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect("scans a 200k-row synthetic DB incrementally well under latency budget", () =>
+    Effect.gen(function* () {
+      const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_2);
+      const db = new NodeSqlite.DatabaseSync(dbPath);
+      try {
+        createStepsSchema(db);
+        const meta = makeStepMetadata({
+          createdSec: 1_795_910_000,
+          completedSec: 1_795_910_020,
+          uncachedInput: 3_000,
+          cachedInput: 250_000,
+        });
+        db.exec(`
+          WITH RECURSIVE cnt(x) AS (
+            SELECT 1
+            UNION ALL
+            SELECT x + 1 FROM cnt WHERE x < 200000
+          )
+          INSERT INTO steps (idx, step_type, status)
+          SELECT x, CASE WHEN x % 25000 = 0 THEN 23 ELSE 14 END, 3 FROM cnt;
+        `);
+        db.prepare("UPDATE steps SET metadata = ? WHERE step_type = 23").run(meta);
+      } finally {
+        db.close();
+      }
+
+      const full = yield* readAntigravityCompactions({
+        profileDirectory: profileDir,
+        sessionId: VALID_UUID_2,
+        afterStepIndex: -1,
+      });
+      assert.equal(full.state, "ok");
+      if (full.state !== "ok") return;
+      assert.equal(full.compactions.length, 8);
+      assert.equal(full.nextTerminalStepIndex, 200_000);
+
+      // Verify incremental watermark read skips all 200k rows and emits zero duplicates
+      const incremental = yield* readAntigravityCompactions({
+        profileDirectory: profileDir,
+        sessionId: VALID_UUID_2,
+        afterStepIndex: full.nextTerminalStepIndex,
+      });
+      assert.equal(incremental.state, "ok");
+      if (incremental.state === "ok") {
+        assert.equal(incremental.compactions.length, 0);
+        assert.equal(incremental.nextTerminalStepIndex, full.nextTerminalStepIndex);
+      }
+      // Verify the indexed query plan uses idx_steps_step_type without a full table scan or temp sort
+      const verifyDb = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const planRows = verifyDb
+          .prepare(
+            "EXPLAIN QUERY PLAN SELECT idx, status, metadata, error_details FROM steps WHERE step_type = 23 AND idx > ? ORDER BY idx ASC LIMIT 128",
+          )
+          .all(full.nextTerminalStepIndex) as ReadonlyArray<{ readonly detail?: string }>;
+        const planText = planRows.map((row) => row.detail ?? "").join(" ");
+        assert.include(planText, "idx_steps_step_type");
+        assert.notInclude(planText.toUpperCase(), "USE TEMP B-TREE");
+      } finally {
+        verifyDb.close();
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "enforces nested 250ms/350ms timeouts off-thread during a >=650ms SQLite stall without blocking the event loop and recovers cleanly on the same session",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+
+        // Calibrate a recursive CTE view so a real read-only node:sqlite query stalls for >=650ms.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations: number;
+        try {
+          const probeIterations = 500_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 800),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        const slowDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          slowDb.exec(`
+            CREATE VIEW steps AS
+            WITH RECURSIVE slow(n) AS (
+              SELECT 1
+              UNION ALL
+              SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+            )
+            SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+            FROM (SELECT COUNT(*) FROM slow);
+          `);
+        } finally {
+          slowDb.close();
+        }
+
+        // Warm the worker pool on a separate tiny DB so this assertion measures pure read timeout.
+        const warmup = yield* makeProfileFixture(VALID_UUID_2);
+        const warmDb = new NodeSqlite.DatabaseSync(warmup.dbPath);
+        try {
+          createStepsSchema(warmDb);
+        } finally {
+          warmDb.close();
+        }
+        const warmRes = yield* readAntigravityCompactions({
+          profileDirectory: warmup.profileDir,
+          sessionId: VALID_UUID_2,
+          afterStepIndex: -1,
+        });
+        assert.equal(warmRes.state, "ok");
+
+        // Track 20ms live event-loop timer ticks while the >=650ms SQLite query runs off-thread under nested 250ms/350ms timeouts.
+        let eventLoopTicks = 0;
+        const tickerFiber = yield* Effect.forkChild(
+          Effect.repeat(
+            Effect.sync(() => {
+              eventLoopTicks += 1;
+            }),
+            // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- Intentionally verifies that real 20ms event-loop timers keep firing while a >=650ms SQLite stall runs off-thread.
+            Schedule.spaced("20 millis"),
+          ),
+        );
+        const startedAt = yield* Clock.currentTimeMillis;
+        const outcome = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        }).pipe(
+          Effect.timeoutOption(250),
+          Effect.timeoutOption(350),
+          Effect.ensuring(Fiber.interrupt(tickerFiber)),
+        );
+        const elapsedMs = (yield* Clock.currentTimeMillis) - startedAt;
+
+        // Outer 350ms timeout must NOT fire (inner 250ms timeout must fire first and return None).
+        assert.isTrue(Option.isSome(outcome));
+        if (Option.isSome(outcome)) {
+          assert.isTrue(Option.isNone(outcome.value));
+        }
+        assert.isAtLeast(elapsedMs, 220);
+        assert.isBelow(elapsedMs, 400);
+        // Main event loop stayed responsive throughout the off-thread SQLite stall.
+        assert.isAtLeast(eventLoopTicks, 5);
+
+        // Replace with a normal multi-page DB (256 checkpoint rows) for the SAME sessionId and verify immediate recovery.
+        yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
+        const recoveryDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(recoveryDb);
+          recoveryDb.exec(`
+            WITH RECURSIVE cnt(x) AS (
+              SELECT 1
+              UNION ALL
+              SELECT x + 1 FROM cnt WHERE x < 256
+            )
+            INSERT INTO steps (idx, step_type, status, metadata, error_details)
+            SELECT x, 23, 3, NULL, NULL FROM cnt;
+          `);
+        } finally {
+          recoveryDb.close();
+        }
+
+        const recovered = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(recovered.state, "ok");
+        if (recovered.state === "ok") {
+          assert.equal(recovered.compactions.length, 256);
+          assert.equal(recovered.nextTerminalStepIndex, 256);
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "enforces hard 4-worker cap across 7 concurrent 250ms timeouts on stalled DBs, fails fast on saturation, and recovers cleanly to read 256 rows",
+    () =>
+      Effect.gen(function* () {
+        // Wait for any terminating worker from prior tests to finish exiting so stats start clean.
+        yield* waitForAntigravityCompactionWorkersDrained().pipe(Effect.timeoutOption(10_000));
+
+        const fs = yield* FileSystem.FileSystem;
+        const profileDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-compaction-cap-",
+        });
+        const convDir = NodePath.join(profileDir, "antigravity-acp", "conversations");
+        yield* Effect.tryPromise(() => NodeFSP.mkdir(convDir, { recursive: true }));
+
+        // Calibrate a stalled SQLite recursive CTE view to run >= 1,400 ms so all 4 workers
+        // remain active simultaneously until their 250 ms timeout triggers SIGKILL.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations = 2_000_000;
+        try {
+          const probeIterations = 250_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 1_600),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        const sessionIds = Array.from(
+          { length: 7 },
+          (_, index) => `40000000-0000-4000-8000-00000000000${index + 1}`,
+        );
+        for (const sessionId of sessionIds) {
+          const slowDb = new NodeSqlite.DatabaseSync(NodePath.join(convDir, `${sessionId}.db`));
+          try {
+            slowDb.exec(`
+              CREATE VIEW steps AS
+              WITH RECURSIVE slow(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+              )
+              SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+              FROM (SELECT COUNT(*) FROM slow);
+            `);
+          } finally {
+            slowDb.close();
+          }
+        }
+
+        let peakTotalWorkers = 0;
+        let peakActiveOrTerminating = 0;
+
+        // Fire 7 concurrent reads across 7 distinct stalled sessions: 4 occupy the bounded
+        // child-process pool and hit the 250 ms timeout (triggering immediate SIGKILL), while
+        // the extra 3 fail fast with `pool-saturated`.
+        const results = yield* Effect.forEach(
+          sessionIds,
+          (sessionId) =>
+            Effect.gen(function* () {
+              const callStart = yield* Clock.currentTimeMillis;
+              const outcome = yield* readAntigravityCompactions({
+                profileDirectory: profileDir,
+                sessionId,
+                afterStepIndex: -1,
+              }).pipe(Effect.timeoutOption(250));
+              const callElapsedMs = (yield* Clock.currentTimeMillis) - callStart;
+              const stats = getAntigravityCompactionWorkerPoolStats();
+              peakTotalWorkers = Math.max(peakTotalWorkers, stats.totalWorkers);
+              peakActiveOrTerminating = Math.max(
+                peakActiveOrTerminating,
+                stats.activeWorkers + stats.terminatingWorkers,
+              );
+              assert.isAtMost(stats.totalWorkers, stats.maxWorkers);
+              assert.isBelow(callElapsedMs, 600);
+              return { outcome, callElapsedMs };
+            }),
+          { concurrency: "unbounded" },
+        );
+
+        let timedOutCalls = 0;
+        let poolSaturatedCalls = 0;
+        for (const entry of results) {
+          if (Option.isNone(entry.outcome)) {
+            timedOutCalls += 1;
+          } else if (
+            entry.outcome.value.state === "unknown" &&
+            entry.outcome.value.reason === "pool-saturated"
+          ) {
+            poolSaturatedCalls += 1;
+            assert.isBelow(entry.callElapsedMs, 100);
+          } else {
+            assert.fail(
+              `Expected 250ms timeout or pool-saturated on stalled DB, got ${JSON.stringify(entry.outcome.value)}`,
+            );
+          }
+        }
+
+        // Peak live + terminating workers MUST NEVER exceed MAX_WORKERS (4).
+        assert.isAtMost(peakTotalWorkers, 4);
+        assert.isAtMost(peakActiveOrTerminating, 4);
+        assert.equal(timedOutCalls, 4);
+        assert.equal(poolSaturatedCalls, 3);
+
+        // SIGKILL tears down stalled SQLite children in milliseconds; pool drains immediately.
+        const drainStart = yield* Clock.currentTimeMillis;
+        const drained = yield* waitForAntigravityCompactionWorkersDrained().pipe(
+          Effect.timeoutOption(5_000),
+        );
+        const drainElapsedMs = (yield* Clock.currentTimeMillis) - drainStart;
+        assert.isTrue(Option.isSome(drained));
+        assert.isBelow(drainElapsedMs, 500);
+        assert.equal(getAntigravityCompactionWorkerPoolStats().terminatingWorkers, 0);
+
+        // Replace with a normal 256-row multi-page DB and verify full recovery.
+        const recoveryPath = NodePath.join(convDir, `${sessionIds[0]!}.db`);
+        yield* Effect.tryPromise(() => NodeFSP.rm(recoveryPath, { force: true }));
+        const recoveryDb = new NodeSqlite.DatabaseSync(recoveryPath);
+        try {
+          createStepsSchema(recoveryDb);
+          recoveryDb.exec(`
+            WITH RECURSIVE cnt(x) AS (
+              SELECT 1
+              UNION ALL
+              SELECT x + 1 FROM cnt WHERE x < 256
+            )
+            INSERT INTO steps (idx, step_type, status, metadata, error_details)
+            SELECT x, 23, 3, NULL, NULL FROM cnt;
+          `);
+        } finally {
+          recoveryDb.close();
+        }
+
+        const recovered = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: sessionIds[0]!,
+          afterStepIndex: -1,
+        });
+        assert.equal(recovered.state, "ok");
+        if (recovered.state === "ok") {
+          assert.equal(recovered.compactions.length, 256);
+          assert.equal(recovered.nextTerminalStepIndex, 256);
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "parent process exits naturally in < 300ms after a 250ms timeout on a >= 2500ms SQLite stall and leaves zero helper processes behind",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const healthyDbPath = NodePath.join(
+          profileDir,
+          "antigravity-acp",
+          "conversations",
+          `${VALID_UUID_2}.db`,
+        );
+
+        // Calibrate a stalled SQLite recursive CTE view to run >= 2,600 ms.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations = 4_000_000;
+        try {
+          const probeIterations = 250_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 2_800),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        const slowDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          slowDb.exec(`
+            CREATE VIEW steps AS
+            WITH RECURSIVE slow(n) AS (
+              SELECT 1
+              UNION ALL
+              SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+            )
+            SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+            FROM (SELECT COUNT(*) FROM slow);
+          `);
+        } finally {
+          slowDb.close();
+        }
+
+        const healthyDb = new NodeSqlite.DatabaseSync(healthyDbPath);
+        try {
+          createStepsSchema(healthyDb);
+          healthyDb.exec(`
+            INSERT INTO steps (idx, step_type, status, metadata, error_details)
+            VALUES (7, 23, 3, NULL, NULL);
+          `);
+        } finally {
+          healthyDb.close();
+        }
+
+        const clock = yield* Clock.Clock;
+        const readerUrl = new URL("./AntigravityCompactionReader.ts", import.meta.url).href;
+        const isPidAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (error) {
+            return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+          }
+        };
+        const waitForPidReaped = Effect.fnUntraced(function* (pid: number) {
+          const deadline = (yield* Clock.currentTimeMillis) + 500;
+          while (isPidAlive(pid)) {
+            if ((yield* Clock.currentTimeMillis) >= deadline) {
+              return false;
+            }
+            yield* Effect.callback<void>((resume) => {
+              const handle = setImmediate(() => resume(Effect.void));
+              return Effect.sync(() => clearImmediate(handle));
+            });
+          }
+          return true;
+        });
+
+        const runChildExitProbe = (mode: "stalled" | "healthy") =>
+          Effect.tryPromise(
+            () =>
+              new Promise<{
+                readonly exitCode: number | null;
+                readonly exitSignal: NodeJS.Signals | null;
+                readonly postDoneExitMs: number;
+                readonly workerPids: ReadonlyArray<number>;
+                readonly markerPayload: Record<string, unknown>;
+              }>((resolve, reject) => {
+                const script =
+                  mode === "stalled"
+                    ? `
+                      import * as Effect from "effect/Effect";
+                      import * as Option from "effect/Option";
+                      import {
+                        getAntigravityCompactionWorkerPoolStats,
+                        readAntigravityCompactions,
+                      } from ${JSON.stringify(readerUrl)};
+
+                      const observedPids = new Set();
+                      const sampleTimer = setInterval(() => {
+                        for (const pid of getAntigravityCompactionWorkerPoolStats().workerPids) {
+                          observedPids.add(pid);
+                        }
+                      }, 25);
+                      const outcome = await Effect.runPromise(
+                        readAntigravityCompactions({
+                          profileDirectory: process.argv[1],
+                          sessionId: process.argv[2],
+                          afterStepIndex: -1,
+                        }).pipe(Effect.timeoutOption(250)),
+                      );
+                      clearInterval(sampleTimer);
+                      for (const pid of getAntigravityCompactionWorkerPoolStats().workerPids) {
+                        observedPids.add(pid);
+                      }
+                      process.stdout.write(
+                        "PROBE_DONE " +
+                          JSON.stringify({
+                            timedOut: Option.isNone(outcome),
+                            workerPids: Array.from(observedPids),
+                          }) +
+                          "\\n",
+                      );
+                      // Intentionally do NOT call process.exit(); let Node exit naturally.
+                    `
+                    : `
+                      import * as Effect from "effect/Effect";
+                      import {
+                        getAntigravityCompactionWorkerPoolStats,
+                        readAntigravityCompactions,
+                      } from ${JSON.stringify(readerUrl)};
+
+                      const result = await Effect.runPromise(
+                        readAntigravityCompactions({
+                          profileDirectory: process.argv[1],
+                          sessionId: process.argv[2],
+                          afterStepIndex: -1,
+                        }),
+                      );
+                      const stats = getAntigravityCompactionWorkerPoolStats();
+                      process.stdout.write(
+                        "PROBE_DONE " +
+                          JSON.stringify({
+                            state: result.state,
+                            idleWorkers: stats.idleWorkers,
+                            workerPids: stats.workerPids,
+                          }) +
+                          "\\n",
+                      );
+                      // Intentionally do NOT call process.exit(); idle helper must NOT keep Node alive.
+                    `;
+
+                const childEnv: NodeJS.ProcessEnv = { ...process.env };
+                delete childEnv.NODE_OPTIONS;
+                const child = NodeChildProcess.spawn(
+                  process.execPath,
+                  [
+                    "--input-type=module",
+                    "-e",
+                    script,
+                    profileDir,
+                    mode === "stalled" ? VALID_UUID_1 : VALID_UUID_2,
+                  ],
+                  {
+                    cwd: NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+                    stdio: ["ignore", "pipe", "pipe"],
+                    env: childEnv,
+                  },
+                );
+
+                let stdout = "";
+                let stderr = "";
+                let doneSeenAt: number | null = null;
+                let markerPayload: Record<string, unknown> = {};
+
+                child.stdout.setEncoding("utf8");
+                child.stdout.on("data", (chunk: string) => {
+                  stdout += chunk;
+                  if (doneSeenAt === null) {
+                    const match = stdout.match(/^PROBE_DONE (.+)$/m);
+                    if (match) {
+                      doneSeenAt = clock.currentTimeMillisUnsafe();
+                      markerPayload = JSON.parse(match[1]!) as Record<string, unknown>;
+                    }
+                  }
+                });
+                child.stderr.setEncoding("utf8");
+                child.stderr.on("data", (chunk: string) => {
+                  stderr += chunk;
+                });
+                child.once("error", reject);
+                child.once("exit", (exitCode, exitSignal) => {
+                  if (doneSeenAt === null) {
+                    reject(
+                      new Error(
+                        `Child probe (${mode}) exited before PROBE_DONE (code=${String(exitCode)}, signal=${String(exitSignal)}): ${stderr}`,
+                      ),
+                    );
+                    return;
+                  }
+                  const postDoneExitMs = clock.currentTimeMillisUnsafe() - doneSeenAt;
+                  const workerPids = Array.isArray(markerPayload.workerPids)
+                    ? (markerPayload.workerPids as Array<number>)
+                    : [];
+                  resolve({
+                    exitCode,
+                    exitSignal,
+                    postDoneExitMs,
+                    workerPids,
+                    markerPayload,
+                  });
+                });
+              }),
+          );
+
+        // 1. Stalled >= 2,500 ms SQLite read under 250 ms timeout:
+        //    Parent must exit naturally in < 300 ms (NOT 2.40-3.68 s) with zero helper leftovers.
+        const stalledProbe = yield* runChildExitProbe("stalled");
+        assert.equal(stalledProbe.exitCode, 0);
+        assert.isNull(stalledProbe.exitSignal);
+        assert.equal(stalledProbe.markerPayload.timedOut, true);
+        assert.isAtLeast(stalledProbe.workerPids.length, 1);
+        assert.isBelow(stalledProbe.postDoneExitMs, 300);
+
+        for (const pid of stalledProbe.workerPids) {
+          assert.isTrue(
+            yield* waitForPidReaped(pid),
+            `Helper PID ${pid} remained alive after stalled exit`,
+          );
+        }
+
+        // 2. Healthy read leaving an idle warm helper in the pool:
+        //    Idle helper must NOT hold the parent open, and process.once('exit') must kill it cleanly.
+        const healthyProbe = yield* runChildExitProbe("healthy");
+        assert.equal(healthyProbe.exitCode, 0);
+        assert.isNull(healthyProbe.exitSignal);
+        assert.equal(healthyProbe.markerPayload.state, "ok");
+        assert.equal(healthyProbe.markerPayload.idleWorkers, 1);
+        assert.isAtLeast(healthyProbe.workerPids.length, 1);
+        assert.isBelow(healthyProbe.postDoneExitMs, 300);
+
+        for (const pid of healthyProbe.workerPids) {
+          assert.isTrue(
+            yield* waitForPidReaped(pid),
+            `Idle helper PID ${pid} remained alive after normal exit`,
+          );
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+  it.effect(
+    "creates zero -wal/-shm companion files across closed WAL, live WAL, uncheckpointed WAL without -shm, 0-byte -wal, and read-only dir in both source and worker paths",
+    () =>
+      Effect.gen(function* () {
+        const metaA = makeStepMetadata({
+          createdSec: 1_795_920_000,
+          completedSec: 1_795_920_010,
+          uncachedInput: 1_000,
+          cachedInput: 140_000,
+        });
+        const metaB = makeStepMetadata({
+          createdSec: 1_795_920_100,
+          completedSec: 1_795_920_115,
+          uncachedInput: 2_500,
+          cachedInput: 250_000,
+        });
+
+        // 1. Cleanly closed WAL-mode DB (no -wal, no -shm): ZERO companion files created, .db mtime/size unchanged.
+        const closedFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const closedDir = NodePath.dirname(closedFixture.dbPath);
+        const closedWriter = new NodeSqlite.DatabaseSync(closedFixture.dbPath);
+        try {
+          closedWriter.exec("PRAGMA journal_mode = WAL;");
+          createStepsSchema(closedWriter);
+          closedWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (11, 23, 3, ?)")
+            .run(metaA);
+        } finally {
+          closedWriter.close();
+        }
+        // Confirm WAL-mode DB closed cleanly with zero companion files.
+        const beforeClosedEntries = NodeFS.readdirSync(closedDir).sort();
+        assert.deepEqual(beforeClosedEntries, [`${VALID_UUID_1}.db`]);
+        const beforeClosedStat = NodeFS.statSync(closedFixture.dbPath);
+
+        // 1a. Source child-process pool path
+        const closedSourceRes = yield* readAntigravityCompactions({
+          profileDirectory: closedFixture.profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(closedSourceRes.state, "ok");
+        if (closedSourceRes.state === "ok") {
+          assert.deepEqual(
+            closedSourceRes.compactions.map((c) => c.stepIndex),
+            [11],
+          );
+        }
+        assert.deepEqual(NodeFS.readdirSync(closedDir).sort(), beforeClosedEntries);
+        assert.equal(NodeFS.statSync(closedFixture.dbPath).mtimeMs, beforeClosedStat.mtimeMs);
+        assert.equal(NodeFS.statSync(closedFixture.dbPath).size, beforeClosedStat.size);
+
+        // 1b. Direct worker path (exact code compiled into SEA T3_ANTIGRAVITY_COMPACTION_READER_WORKER=1)
+        const closedWorkerRes = executeCompactionWorkerRequest({
+          id: 1,
+          dbPath: closedFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("rows" in closedWorkerRes);
+        if ("rows" in closedWorkerRes) {
+          assert.deepEqual(
+            closedWorkerRes.rows.map((r) => r.idx),
+            [11],
+          );
+        }
+        assert.deepEqual(NodeFS.readdirSync(closedDir).sort(), beforeClosedEntries);
+        assert.equal(NodeFS.statSync(closedFixture.dbPath).mtimeMs, beforeClosedStat.mtimeMs);
+        assert.equal(NodeFS.statSync(closedFixture.dbPath).size, beforeClosedStat.size);
+
+        // 1c. Read-only directory (0500) succeeds cleanly via immutable=1 without directory writes
+        NodeFS.chmodSync(closedDir, 0o500);
+        try {
+          const roSourceRes = yield* readAntigravityCompactions({
+            profileDirectory: closedFixture.profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(roSourceRes.state, "ok");
+          const roWorkerRes = executeCompactionWorkerRequest({
+            id: 2,
+            dbPath: closedFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in roWorkerRes);
+        } finally {
+          NodeFS.chmodSync(closedDir, 0o700);
+        }
+
+        // 1d. Empty 0-byte -wal without -shm: still treated under Case A (no -shm created!)
+        const emptyWalPath = `${closedFixture.dbPath}-wal`;
+        NodeFS.writeFileSync(emptyWalPath, Buffer.alloc(0));
+        const beforeEmptyWalEntries = NodeFS.readdirSync(closedDir).sort();
+        assert.deepEqual(beforeEmptyWalEntries, [`${VALID_UUID_1}.db`, `${VALID_UUID_1}.db-wal`]);
+        const emptyWalSourceRes = yield* readAntigravityCompactions({
+          profileDirectory: closedFixture.profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(emptyWalSourceRes.state, "ok");
+        const emptyWalWorkerRes = executeCompactionWorkerRequest({
+          id: 3,
+          dbPath: closedFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("rows" in emptyWalWorkerRes);
+        assert.deepEqual(NodeFS.readdirSync(closedDir).sort(), beforeEmptyWalEntries);
+        NodeFS.rmSync(emptyWalPath, { force: true });
+
+        // 2. Live open WAL-mode DB with uncheckpointed WAL rows (-wal + -shm present):
+        //    Sees ALL uncheckpointed rows immediately and leaves readdirSync unchanged.
+        const liveFixture = yield* makeProfileFixture(VALID_UUID_2);
+        const liveDir = NodePath.dirname(liveFixture.dbPath);
+        const liveWriter = new NodeSqlite.DatabaseSync(liveFixture.dbPath);
+        try {
+          liveWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(liveWriter);
+          liveWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (21, 23, 3, ?)")
+            .run(metaA);
+          liveWriter.exec("PRAGMA wal_checkpoint(FULL);");
+          liveWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (22, 23, 3, ?)")
+            .run(metaB);
+
+          const beforeLiveEntries = NodeFS.readdirSync(liveDir).sort();
+          assert.deepEqual(beforeLiveEntries, [
+            `${VALID_UUID_2}.db`,
+            `${VALID_UUID_2}.db-shm`,
+            `${VALID_UUID_2}.db-wal`,
+          ]);
+
+          const liveSourceRes = yield* readAntigravityCompactions({
+            profileDirectory: liveFixture.profileDir,
+            sessionId: VALID_UUID_2,
+            afterStepIndex: -1,
+          });
+          assert.equal(liveSourceRes.state, "ok");
+          if (liveSourceRes.state === "ok") {
+            assert.deepEqual(
+              liveSourceRes.compactions.map((c) => c.stepIndex),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeLiveEntries);
+
+          const liveWorkerRes = executeCompactionWorkerRequest({
+            id: 4,
+            dbPath: liveFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in liveWorkerRes);
+          if ("rows" in liveWorkerRes) {
+            assert.deepEqual(
+              liveWorkerRes.rows.map((r) => r.idx),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeLiveEntries);
+
+          // 3. Uncheckpointed WAL-mode DB with non-empty -wal and NO -shm:
+          //    Copy live .db and -wal into a separate fixture directory (no -shm).
+          const noShmUuid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+          const noShmFixture = yield* makeProfileFixture(noShmUuid);
+          const noShmDir = NodePath.dirname(noShmFixture.dbPath);
+          NodeFS.copyFileSync(liveFixture.dbPath, noShmFixture.dbPath);
+          NodeFS.copyFileSync(`${liveFixture.dbPath}-wal`, `${noShmFixture.dbPath}-wal`);
+
+          const beforeNoShmEntries = NodeFS.readdirSync(noShmDir).sort();
+          assert.deepEqual(beforeNoShmEntries, [`${noShmUuid}.db`, `${noShmUuid}.db-wal`]);
+          const beforeNoShmDbStat = NodeFS.statSync(noShmFixture.dbPath);
+          const beforeNoShmWalStat = NodeFS.statSync(`${noShmFixture.dbPath}-wal`);
+          assert.isAbove(beforeNoShmWalStat.size, 0);
+
+          // 3a. Source child-process pool path sees ALL uncheckpointed WAL rows and creates ZERO -shm!
+          const noShmSourceRes = yield* readAntigravityCompactions({
+            profileDirectory: noShmFixture.profileDir,
+            sessionId: noShmUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(noShmSourceRes.state, "ok");
+          if (noShmSourceRes.state === "ok") {
+            assert.deepEqual(
+              noShmSourceRes.compactions.map((c) => c.stepIndex),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(noShmDir).sort(), beforeNoShmEntries);
+          assert.equal(NodeFS.statSync(noShmFixture.dbPath).mtimeMs, beforeNoShmDbStat.mtimeMs);
+          assert.equal(NodeFS.statSync(noShmFixture.dbPath).size, beforeNoShmDbStat.size);
+          assert.equal(
+            NodeFS.statSync(`${noShmFixture.dbPath}-wal`).mtimeMs,
+            beforeNoShmWalStat.mtimeMs,
+          );
+          assert.equal(NodeFS.statSync(`${noShmFixture.dbPath}-wal`).size, beforeNoShmWalStat.size);
+
+          // 3b. Direct worker path sees ALL uncheckpointed WAL rows and creates ZERO -shm!
+          const noShmWorkerRes = executeCompactionWorkerRequest({
+            id: 5,
+            dbPath: noShmFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in noShmWorkerRes);
+          if ("rows" in noShmWorkerRes) {
+            assert.deepEqual(
+              noShmWorkerRes.rows.map((r) => r.idx),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(noShmDir).sort(), beforeNoShmEntries);
+          assert.equal(NodeFS.statSync(noShmFixture.dbPath).mtimeMs, beforeNoShmDbStat.mtimeMs);
+          assert.equal(NodeFS.statSync(noShmFixture.dbPath).size, beforeNoShmDbStat.size);
+          assert.equal(
+            NodeFS.statSync(`${noShmFixture.dbPath}-wal`).mtimeMs,
+            beforeNoShmWalStat.mtimeMs,
+          );
+          assert.equal(NodeFS.statSync(`${noShmFixture.dbPath}-wal`).size, beforeNoShmWalStat.size);
+        } finally {
+          liveWriter.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "handles mid-read writer-close TOCTOU without recreating -wal or -shm in worker hooks and source pool",
+    () =>
+      Effect.gen(function* () {
+        const metaA = makeStepMetadata({
+          createdSec: 1_700_200_100,
+          uncachedInput: 100_000,
+          cachedInput: 5_000,
+        });
+        const metaB = makeStepMetadata({
+          createdSec: 1_700_200_200,
+          uncachedInput: 120_000,
+          cachedInput: 6_000,
+        });
+
+        // 1. Direct worker paused right after header/WAL detection (before snapshot copy):
+        //    Closing the last writer removes -wal/-shm; resuming must return all rows and recreate ZERO companions.
+        const hookBeforeFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const hookBeforeDir = NodePath.dirname(hookBeforeFixture.dbPath);
+        const writer1 = new NodeSqlite.DatabaseSync(hookBeforeFixture.dbPath);
+        let writer1Closed = false;
+        const closeWriter1 = () => {
+          if (!writer1Closed) {
+            writer1Closed = true;
+            writer1.close();
+          }
+        };
+        try {
+          writer1.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(writer1);
+          writer1
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (21, 23, 3, ?)")
+            .run(metaA);
+          writer1.exec("PRAGMA wal_checkpoint(FULL);");
+          writer1
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (22, 23, 3, ?)")
+            .run(metaB);
+          assert.deepEqual(NodeFS.readdirSync(hookBeforeDir).sort(), [
+            `${VALID_UUID_1}.db`,
+            `${VALID_UUID_1}.db-shm`,
+            `${VALID_UUID_1}.db-wal`,
+          ]);
+
+          const assignedSnap1 = NodePath.join(
+            NodeOS.tmpdir(),
+            `t3-ag-test-toctou-1-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+          );
+          let hooked = false;
+          const res1 = executeCompactionWorkerRequest(
+            {
+              id: 101,
+              dbPath: hookBeforeFixture.dbPath,
+              afterStepIndex: -1,
+              snapshotDir: assignedSnap1,
+            },
+            {
+              onBeforeWalSnapshot: () => {
+                if (!hooked) {
+                  hooked = true;
+                  closeWriter1();
+                  assert.deepEqual(NodeFS.readdirSync(hookBeforeDir).sort(), [
+                    `${VALID_UUID_1}.db`,
+                  ]);
+                }
+              },
+            },
+          );
+          assert.isTrue(hooked, "expected onBeforeWalSnapshot hook to fire");
+          assert.isTrue("rows" in res1);
+          if ("rows" in res1) {
+            assert.deepEqual(
+              res1.rows.map((r) => r.idx),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(hookBeforeDir).sort(), [`${VALID_UUID_1}.db`]);
+          assert.isFalse(NodeFS.existsSync(assignedSnap1));
+        } finally {
+          closeWriter1();
+        }
+
+        // 2. Direct worker paused right between copying .db and copying -wal:
+        //    Closing the last writer causes ENOENT on -wal copy; worker cleans snapshotDir,
+        //    retries via ?immutable=1, returns all rows, and recreates ZERO companions.
+        const hookMidFixture = yield* makeProfileFixture(VALID_UUID_2);
+        const hookMidDir = NodePath.dirname(hookMidFixture.dbPath);
+        const writer2 = new NodeSqlite.DatabaseSync(hookMidFixture.dbPath);
+        let writer2Closed = false;
+        const closeWriter2 = () => {
+          if (!writer2Closed) {
+            writer2Closed = true;
+            writer2.close();
+          }
+        };
+        try {
+          writer2.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(writer2);
+          writer2
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (31, 23, 3, ?)")
+            .run(metaA);
+          writer2.exec("PRAGMA wal_checkpoint(FULL);");
+          writer2
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (32, 23, 3, ?)")
+            .run(metaB);
+
+          const assignedSnap2 = NodePath.join(
+            NodeOS.tmpdir(),
+            `t3-ag-test-toctou-2-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+          );
+          let midHooked = false;
+          const res2 = executeCompactionWorkerRequest(
+            {
+              id: 102,
+              dbPath: hookMidFixture.dbPath,
+              afterStepIndex: -1,
+              snapshotDir: assignedSnap2,
+            },
+            {
+              onBetweenDbAndWalCopy: () => {
+                if (!midHooked) {
+                  midHooked = true;
+                  closeWriter2();
+                  assert.deepEqual(NodeFS.readdirSync(hookMidDir).sort(), [`${VALID_UUID_2}.db`]);
+                }
+              },
+            },
+          );
+          assert.isTrue(midHooked, "expected onBetweenDbAndWalCopy hook to fire");
+          assert.isTrue("rows" in res2);
+          if ("rows" in res2) {
+            assert.deepEqual(
+              res2.rows.map((r) => r.idx),
+              [31, 32],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(hookMidDir).sort(), [`${VALID_UUID_2}.db`]);
+          assert.isFalse(NodeFS.existsSync(assignedSnap2));
+        } finally {
+          closeWriter2();
+        }
+
+        // 3. Source child-process pool with live WAL writer closed while worker is paused via SIGSTOP:
+        //    Resuming via SIGCONT returns accurate rows and leaves ONLY .db in the directory.
+        const poolUuid = "cccccccc-dddd-4eee-8fff-111111111111";
+        const poolFixture = yield* makeProfileFixture(poolUuid);
+        const poolDir = NodePath.dirname(poolFixture.dbPath);
+        const warmFixture = yield* makeProfileFixture("dddddddd-eeee-4fff-8aaa-222222222222");
+        const warmDb = new NodeSqlite.DatabaseSync(warmFixture.dbPath);
+        try {
+          createStepsSchema(warmDb);
+        } finally {
+          warmDb.close();
+        }
+        yield* readAntigravityCompactions({
+          profileDirectory: warmFixture.profileDir,
+          sessionId: "dddddddd-eeee-4fff-8aaa-222222222222",
+          afterStepIndex: -1,
+        });
+
+        const writer3 = new NodeSqlite.DatabaseSync(poolFixture.dbPath);
+        let writer3Closed = false;
+        const closeWriter3 = () => {
+          if (!writer3Closed) {
+            writer3Closed = true;
+            writer3.close();
+          }
+        };
+        const trySignalPid = (pid: number, signal: NodeJS.Signals): boolean => {
+          try {
+            process.kill(pid, signal);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        const pausedPids: Array<number> = [];
+        try {
+          writer3.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(writer3);
+          writer3.exec("CREATE TABLE pad (id INTEGER PRIMARY KEY, blob BLOB);");
+          const padBlob = Buffer.alloc(64 * 1024, 0x41);
+          const padStmt = writer3.prepare("INSERT INTO pad (id, blob) VALUES (?, ?)");
+          for (let i = 0; i < 64; i += 1) {
+            padStmt.run(i, padBlob);
+          }
+          writer3
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (41, 23, 3, ?)")
+            .run(metaA);
+          writer3.exec("PRAGMA wal_checkpoint(FULL);");
+          writer3
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (42, 23, 3, ?)")
+            .run(metaB);
+          assert.deepEqual(NodeFS.readdirSync(poolDir).sort(), [
+            `${poolUuid}.db`,
+            `${poolUuid}.db-shm`,
+            `${poolUuid}.db-wal`,
+          ]);
+
+          const fiber = yield* Effect.forkChild(
+            readAntigravityCompactions({
+              profileDirectory: poolFixture.profileDir,
+              sessionId: poolUuid,
+              afterStepIndex: -1,
+            }),
+          );
+          for (const pid of getAntigravityCompactionWorkerPoolStats().workerPids) {
+            if (trySignalPid(pid, "SIGSTOP")) {
+              pausedPids.push(pid);
+            }
+          }
+          closeWriter3();
+          assert.deepEqual(NodeFS.readdirSync(poolDir).sort(), [`${poolUuid}.db`]);
+          for (const pid of pausedPids.splice(0)) {
+            trySignalPid(pid, "SIGCONT");
+          }
+          const poolRes = yield* Fiber.join(fiber);
+          assert.equal(poolRes.state, "ok");
+          if (poolRes.state === "ok") {
+            assert.deepEqual(
+              poolRes.compactions.map((c) => c.stepIndex),
+              [41, 42],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(poolDir).sort(), [`${poolUuid}.db`]);
+        } finally {
+          for (const pid of pausedPids) {
+            trySignalPid(pid, "SIGCONT");
+          }
+          closeWriter3();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "keeps live WAL -shm, -wal, and .db bytes 100% immutable across source pool and worker reads",
+    () =>
+      Effect.gen(function* () {
+        const sha256File = (filePath: string): string =>
+          NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(filePath)).digest("hex");
+
+        const metaA = makeStepMetadata({
+          createdSec: 1_700_300_100,
+          uncachedInput: 91_000,
+          cachedInput: 3_000,
+        });
+        const metaB = makeStepMetadata({
+          createdSec: 1_700_300_200,
+          uncachedInput: 92_000,
+          cachedInput: 4_000,
+        });
+
+        const liveFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const liveDir = NodePath.dirname(liveFixture.dbPath);
+        const walPath = `${liveFixture.dbPath}-wal`;
+        const shmPath = `${liveFixture.dbPath}-shm`;
+        const liveWriter = new NodeSqlite.DatabaseSync(liveFixture.dbPath);
+        try {
+          liveWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(liveWriter);
+          liveWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (51, 23, 3, ?)")
+            .run(metaA);
+          liveWriter.exec("PRAGMA wal_checkpoint(FULL);");
+          liveWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (52, 23, 3, ?)")
+            .run(metaB);
+
+          // 1. Live WAL with non-empty -wal + -shm present
+          const beforeEntries = NodeFS.readdirSync(liveDir).sort();
+          assert.deepEqual(beforeEntries, [
+            `${VALID_UUID_1}.db`,
+            `${VALID_UUID_1}.db-shm`,
+            `${VALID_UUID_1}.db-wal`,
+          ]);
+          const beforeDbHash = sha256File(liveFixture.dbPath);
+          const beforeWalHash = sha256File(walPath);
+          const beforeShmHash = sha256File(shmPath);
+          assert.isAbove(NodeFS.statSync(walPath).size, 0);
+
+          const sourceRes = yield* readAntigravityCompactions({
+            profileDirectory: liveFixture.profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(sourceRes.state, "ok");
+          if (sourceRes.state === "ok") {
+            assert.deepEqual(
+              sourceRes.compactions.map((c) => c.stepIndex),
+              [51, 52],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeEntries);
+          assert.equal(sha256File(liveFixture.dbPath), beforeDbHash);
+          assert.equal(sha256File(walPath), beforeWalHash);
+          assert.equal(sha256File(shmPath), beforeShmHash);
+
+          const assignedSnap = NodePath.join(
+            NodeOS.tmpdir(),
+            `t3-ag-test-shm-immut-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+          );
+          const workerResWithSnap = executeCompactionWorkerRequest({
+            id: 201,
+            dbPath: liveFixture.dbPath,
+            afterStepIndex: -1,
+            snapshotDir: assignedSnap,
+          });
+          assert.isTrue("rows" in workerResWithSnap);
+          if ("rows" in workerResWithSnap) {
+            assert.deepEqual(
+              workerResWithSnap.rows.map((r) => r.idx),
+              [51, 52],
+            );
+          }
+          assert.isFalse(NodeFS.existsSync(assignedSnap));
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeEntries);
+          assert.equal(sha256File(liveFixture.dbPath), beforeDbHash);
+          assert.equal(sha256File(walPath), beforeWalHash);
+          assert.equal(sha256File(shmPath), beforeShmHash);
+
+          // Standalone worker invocation (snapshotDir omitted -> fallback mkdtemp cleaned up)
+          const workerResFallback = executeCompactionWorkerRequest({
+            id: 202,
+            dbPath: liveFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in workerResFallback);
+          if ("rows" in workerResFallback) {
+            assert.deepEqual(
+              workerResFallback.rows.map((r) => r.idx),
+              [51, 52],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeEntries);
+          assert.equal(sha256File(liveFixture.dbPath), beforeDbHash);
+          assert.equal(sha256File(walPath), beforeWalHash);
+          assert.equal(sha256File(shmPath), beforeShmHash);
+
+          // 2. Live WAL with 0-byte -wal (after TRUNCATE checkpoint) + -shm still present
+          liveWriter.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          assert.equal(NodeFS.statSync(walPath).size, 0);
+          const truncDbHash = sha256File(liveFixture.dbPath);
+          const truncWalHash = sha256File(walPath);
+          const truncShmHash = sha256File(shmPath);
+
+          const truncSourceRes = yield* readAntigravityCompactions({
+            profileDirectory: liveFixture.profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(truncSourceRes.state, "ok");
+          if (truncSourceRes.state === "ok") {
+            assert.deepEqual(
+              truncSourceRes.compactions.map((c) => c.stepIndex),
+              [51, 52],
+            );
+          }
+          assert.equal(sha256File(liveFixture.dbPath), truncDbHash);
+          assert.equal(sha256File(walPath), truncWalHash);
+          assert.equal(sha256File(shmPath), truncShmHash);
+
+          const truncWorkerRes = executeCompactionWorkerRequest({
+            id: 203,
+            dbPath: liveFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in truncWorkerRes);
+          if ("rows" in truncWorkerRes) {
+            assert.deepEqual(
+              truncWorkerRes.rows.map((r) => r.idx),
+              [51, 52],
+            );
+          }
+          assert.equal(sha256File(liveFixture.dbPath), truncDbHash);
+          assert.equal(sha256File(walPath), truncWalHash);
+          assert.equal(sha256File(shmPath), truncShmHash);
+        } finally {
+          liveWriter.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "cleans up parent-owned WAL snapshot directories after SIGKILL timeout with < 100ms parent exit and zero leftover temp files",
+    () =>
+      Effect.gen(function* () {
+        const sha256File = (filePath: string): string =>
+          NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(filePath)).digest("hex");
+
+        // Calibrate a stalled SQLite recursive CTE view to run >= 2,600 ms.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations = 4_000_000;
+        try {
+          const probeIterations = 250_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 2_800),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        // Create a live WAL DB with a stalled steps view and uncheckpointed rows in -wal (+ -shm).
+        const liveWalFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const liveWalDir = NodePath.dirname(liveWalFixture.dbPath);
+        const warmDbPath = NodePath.join(liveWalDir, `${VALID_UUID_2}.db`);
+        const warmDb = new NodeSqlite.DatabaseSync(warmDbPath);
+        try {
+          createStepsSchema(warmDb);
+          warmDb.exec("INSERT INTO steps (idx, step_type, status) VALUES (1, 23, 3);");
+        } finally {
+          warmDb.close();
+        }
+
+        const liveWalWriter = new NodeSqlite.DatabaseSync(liveWalFixture.dbPath);
+        try {
+          liveWalWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          liveWalWriter.exec("CREATE TABLE marker (id INTEGER PRIMARY KEY, val TEXT);");
+          liveWalWriter.exec(`
+            CREATE VIEW steps AS
+            WITH RECURSIVE slow(n) AS (
+              SELECT 1
+              UNION ALL
+              SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+            )
+            SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+            FROM (SELECT COUNT(*) FROM slow);
+          `);
+          liveWalWriter.exec("PRAGMA wal_checkpoint(FULL);");
+          // Write committed uncheckpointed WAL frames so -wal size > 0.
+          liveWalWriter.exec("INSERT INTO marker (id, val) VALUES (1, 'uncheckpointed-wal-row');");
+          assert.isAbove(NodeFS.statSync(`${liveWalFixture.dbPath}-wal`).size, 0);
+
+          // Copy .db and -wal into a separate WAL-only fixture directory (NO -shm).
+          const walOnlyUuid = "eeeeeeee-ffff-4000-8111-222222222222";
+          const walOnlyFixture = yield* makeProfileFixture(walOnlyUuid);
+          const walOnlyDir = NodePath.dirname(walOnlyFixture.dbPath);
+          const walOnlyWarmDbPath = NodePath.join(walOnlyDir, `${VALID_UUID_2}.db`);
+          NodeFS.copyFileSync(warmDbPath, walOnlyWarmDbPath);
+          NodeFS.copyFileSync(liveWalFixture.dbPath, walOnlyFixture.dbPath);
+          NodeFS.copyFileSync(`${liveWalFixture.dbPath}-wal`, `${walOnlyFixture.dbPath}-wal`);
+
+          const clock = yield* Clock.Clock;
+          const readerUrl = new URL("./AntigravityCompactionReader.ts", import.meta.url).href;
+          const isPidAlive = (pid: number): boolean => {
+            try {
+              process.kill(pid, 0);
+              return true;
+            } catch (error) {
+              return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+            }
+          };
+          const waitForPidReaped = Effect.fnUntraced(function* (pid: number) {
+            const deadline = (yield* Clock.currentTimeMillis) + 2_000;
+            while (isPidAlive(pid)) {
+              if ((yield* Clock.currentTimeMillis) >= deadline) {
+                return false;
+              }
+              yield* Effect.callback<void>((resume) => {
+                const handle = setImmediate(() => resume(Effect.void));
+                return Effect.sync(() => clearImmediate(handle));
+              });
+            }
+            return true;
+          });
+
+          const runStalledWalSnapshotParentProbe = (profileDir: string, sessionId: string) =>
+            Effect.promise(
+              () =>
+                new Promise<{
+                  readonly exitCode: number | null;
+                  readonly exitSignal: NodeJS.Signals | null;
+                  readonly postDoneExitMs: number;
+                  readonly parentPid: number;
+                  readonly workerPids: ReadonlyArray<number>;
+                  readonly snapshotRoot: string | null;
+                  readonly timedOut: boolean;
+                }>((resolve, reject) => {
+                  const script = `
+                    import * as Effect from "effect/Effect";
+                    import * as Option from "effect/Option";
+                    import {
+                      getAntigravityCompactionWorkerPoolStats,
+                      readAntigravityCompactions,
+                    } from ${JSON.stringify(readerUrl)};
+
+                    // Pre-warm the worker pool on a tiny healthy DB so the 250ms timeout hits mid-snapshot-query.
+                    await Effect.runPromise(
+                      readAntigravityCompactions({
+                        profileDirectory: process.argv[1],
+                        sessionId: ${JSON.stringify(VALID_UUID_2)},
+                        afterStepIndex: -1,
+                      }),
+                    );
+
+                    const observedPids = new Set();
+                    let observedSnapshotRoot = getAntigravityCompactionWorkerPoolStats().snapshotRoot;
+                    const sampleTimer = setInterval(() => {
+                      const stats = getAntigravityCompactionWorkerPoolStats();
+                      if (stats.snapshotRoot) observedSnapshotRoot = stats.snapshotRoot;
+                      for (const pid of stats.workerPids) observedPids.add(pid);
+                    }, 15);
+
+                    const outcome = await Effect.runPromise(
+                      readAntigravityCompactions({
+                        profileDirectory: process.argv[1],
+                        sessionId: process.argv[2],
+                        afterStepIndex: -1,
+                      }).pipe(Effect.timeoutOption(250)),
+                    );
+                    clearInterval(sampleTimer);
+                    const finalStats = getAntigravityCompactionWorkerPoolStats();
+                    if (finalStats.snapshotRoot) observedSnapshotRoot = finalStats.snapshotRoot;
+                    for (const pid of finalStats.workerPids) observedPids.add(pid);
+
+                    process.stdout.write(
+                      "PROBE_DONE " +
+                        JSON.stringify({
+                          parentPid: process.pid,
+                          timedOut: Option.isNone(outcome),
+                          workerPids: Array.from(observedPids),
+                          snapshotRoot: observedSnapshotRoot,
+                        }) +
+                        "\\n",
+                    );
+                    // Intentionally do NOT call process.exit(); let Node exit naturally after SIGKILL reap.
+                  `;
+
+                  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+                  delete childEnv.NODE_OPTIONS;
+                  const child = NodeChildProcess.spawn(
+                    process.execPath,
+                    ["--input-type=module", "-e", script, profileDir, sessionId],
+                    {
+                      cwd: NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+                      stdio: ["ignore", "pipe", "pipe"],
+                      env: childEnv,
+                    },
+                  );
+
+                  let stdout = "";
+                  let stderr = "";
+                  let doneSeenAt: number | null = null;
+                  let payload: {
+                    readonly parentPid: number;
+                    readonly timedOut: boolean;
+                    readonly workerPids: ReadonlyArray<number>;
+                    readonly snapshotRoot: string | null;
+                  } | null = null;
+
+                  child.stdout.setEncoding("utf8");
+                  child.stdout.on("data", (chunk: string) => {
+                    stdout += chunk;
+                    if (doneSeenAt === null) {
+                      const match = stdout.match(/^PROBE_DONE (.+)$/m);
+                      if (match) {
+                        doneSeenAt = clock.currentTimeMillisUnsafe();
+                        payload = JSON.parse(match[1]!) as {
+                          readonly parentPid: number;
+                          readonly timedOut: boolean;
+                          readonly workerPids: ReadonlyArray<number>;
+                          readonly snapshotRoot: string | null;
+                        };
+                      }
+                    }
+                  });
+                  child.stderr.setEncoding("utf8");
+                  child.stderr.on("data", (chunk: string) => {
+                    stderr += chunk;
+                  });
+                  child.once("error", reject);
+                  child.once("exit", (exitCode, exitSignal) => {
+                    if (doneSeenAt === null || payload === null) {
+                      reject(
+                        new Error(
+                          `WAL snapshot probe exited before PROBE_DONE (code=${String(exitCode)}, signal=${String(exitSignal)}): ${stderr}`,
+                        ),
+                      );
+                      return;
+                    }
+                    resolve({
+                      exitCode,
+                      exitSignal,
+                      postDoneExitMs: clock.currentTimeMillisUnsafe() - doneSeenAt,
+                      parentPid: payload.parentPid,
+                      workerPids: payload.workerPids,
+                      snapshotRoot: payload.snapshotRoot,
+                      timedOut: payload.timedOut,
+                    });
+                  });
+                }),
+            );
+
+          // Case 1: Stalled WAL snapshot read WITH -shm present
+          const liveBeforeEntries = NodeFS.readdirSync(liveWalDir).sort();
+          const liveBeforeShmHash = sha256File(`${liveWalFixture.dbPath}-shm`);
+          const liveBeforeWalHash = sha256File(`${liveWalFixture.dbPath}-wal`);
+          const liveBeforeDbHash = sha256File(liveWalFixture.dbPath);
+
+          const liveProbe = yield* runStalledWalSnapshotParentProbe(
+            liveWalFixture.profileDir,
+            VALID_UUID_1,
+          );
+          assert.equal(liveProbe.exitCode, 0);
+          assert.isNull(liveProbe.exitSignal);
+          assert.isTrue(liveProbe.timedOut);
+          assert.isAtLeast(liveProbe.workerPids.length, 1);
+          assert.isBelow(liveProbe.postDoneExitMs, 100);
+          assert.isString(liveProbe.snapshotRoot);
+          assert.isFalse(
+            NodeFS.existsSync(liveProbe.snapshotRoot!),
+            `Expected snapshot root ${liveProbe.snapshotRoot} to be removed before parent exit`,
+          );
+          const leftoverLive = NodeFS.readdirSync(NodeOS.tmpdir()).filter((name) =>
+            name.startsWith(`t3-ag-wal-pool-${liveProbe.parentPid}-`),
+          );
+          assert.deepEqual(leftoverLive, []);
+          for (const pid of liveProbe.workerPids) {
+            assert.isTrue(yield* waitForPidReaped(pid), `Helper PID ${pid} remained alive`);
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveWalDir).sort(), liveBeforeEntries);
+          assert.equal(sha256File(liveWalFixture.dbPath), liveBeforeDbHash);
+          assert.equal(sha256File(`${liveWalFixture.dbPath}-wal`), liveBeforeWalHash);
+          assert.equal(sha256File(`${liveWalFixture.dbPath}-shm`), liveBeforeShmHash);
+
+          // Case 2: Stalled WAL snapshot read WITHOUT -shm present (non-empty -wal only)
+          const walOnlyBeforeEntries = NodeFS.readdirSync(walOnlyDir).sort();
+          const walOnlyBeforeDbStat = NodeFS.statSync(walOnlyFixture.dbPath);
+          const walOnlyBeforeWalStat = NodeFS.statSync(`${walOnlyFixture.dbPath}-wal`);
+
+          const walOnlyProbe = yield* runStalledWalSnapshotParentProbe(
+            walOnlyFixture.profileDir,
+            walOnlyUuid,
+          );
+          assert.equal(walOnlyProbe.exitCode, 0);
+          assert.isNull(walOnlyProbe.exitSignal);
+          assert.isTrue(walOnlyProbe.timedOut);
+          assert.isAtLeast(walOnlyProbe.workerPids.length, 1);
+          assert.isBelow(walOnlyProbe.postDoneExitMs, 100);
+          assert.isString(walOnlyProbe.snapshotRoot);
+          assert.isFalse(
+            NodeFS.existsSync(walOnlyProbe.snapshotRoot!),
+            `Expected snapshot root ${walOnlyProbe.snapshotRoot} to be removed before parent exit`,
+          );
+          const leftoverWalOnly = NodeFS.readdirSync(NodeOS.tmpdir()).filter((name) =>
+            name.startsWith(`t3-ag-wal-pool-${walOnlyProbe.parentPid}-`),
+          );
+          assert.deepEqual(leftoverWalOnly, []);
+          for (const pid of walOnlyProbe.workerPids) {
+            assert.isTrue(yield* waitForPidReaped(pid), `Helper PID ${pid} remained alive`);
+          }
+          assert.deepEqual(NodeFS.readdirSync(walOnlyDir).sort(), walOnlyBeforeEntries);
+          assert.equal(NodeFS.statSync(walOnlyFixture.dbPath).mtimeMs, walOnlyBeforeDbStat.mtimeMs);
+          assert.equal(NodeFS.statSync(walOnlyFixture.dbPath).size, walOnlyBeforeDbStat.size);
+          assert.equal(
+            NodeFS.statSync(`${walOnlyFixture.dbPath}-wal`).mtimeMs,
+            walOnlyBeforeWalStat.mtimeMs,
+          );
+          assert.equal(
+            NodeFS.statSync(`${walOnlyFixture.dbPath}-wal`).size,
+            walOnlyBeforeWalStat.size,
+          );
+
+          // Case 3: In-process stalled WAL-only read + drain + explicit pool shutdown removes all snapshots
+          const inProcOutcome = yield* readAntigravityCompactions({
+            profileDirectory: walOnlyFixture.profileDir,
+            sessionId: walOnlyUuid,
+            afterStepIndex: -1,
+          }).pipe(Effect.timeoutOption(250));
+          assert.isTrue(Option.isNone(inProcOutcome));
+          yield* waitForAntigravityCompactionWorkersDrained().pipe(Effect.timeoutOption(5_000));
+          const statsAfterDrain = getAntigravityCompactionWorkerPoolStats();
+          assert.equal(statsAfterDrain.activeSnapshotDirs, 0);
+          if (statsAfterDrain.snapshotRoot !== null) {
+            assert.isFalse(NodeFS.existsSync(statsAfterDrain.snapshotRoot));
+          }
+          shutdownAntigravityCompactionReaderPool();
+          const statsAfterShutdown = getAntigravityCompactionWorkerPoolStats();
+          assert.equal(statsAfterShutdown.totalWorkers, 0);
+          assert.equal(statsAfterShutdown.activeSnapshotDirs, 0);
+          assert.isNull(statsAfterShutdown.snapshotRoot);
+        } finally {
+          liveWalWriter.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "eliminates rollback-to-WAL mid-read companion creation and detects BEGIN EXCLUSIVE via /proc/locks without live mode=ro opens",
+    () =>
+      Effect.gen(function* () {
+        const meta10 = makeStepMetadata({
+          createdSec: 1_700_700_010,
+          uncachedInput: 1000,
+        });
+        const meta20 = makeStepMetadata({
+          createdSec: 1_700_700_020,
+          uncachedInput: 2000,
+        });
+        const meta30 = makeStepMetadata({
+          createdSec: 1_700_700_030,
+          uncachedInput: 3000,
+        });
+        const meta40 = makeStepMetadata({
+          createdSec: 1_700_700_040,
+          uncachedInput: 4000,
+        });
+
+        const sha256File = (filePath: string): string =>
+          NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(filePath)).digest("hex");
+
+        const seedRollbackDb = (dbPath: string): void => {
+          const db = new NodeSqlite.DatabaseSync(dbPath);
+          try {
+            createStepsSchema(db);
+            db.exec("PRAGMA journal_mode = DELETE;");
+            const insert = db.prepare(
+              "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, 3, ?)",
+            );
+            insert.run(10, meta10);
+            insert.run(20, meta20);
+            insert.run(30, meta30);
+          } finally {
+            db.close();
+          }
+          const header = NodeFS.readFileSync(dbPath).subarray(0, 20);
+          assert.equal(header[18], 1);
+          assert.equal(header[19], 1);
+        };
+
+        // 1. Direct worker paused right before SQLite opens rollback-journal DB:
+        //    Switch DB to WAL, commit row 40, close writer (only .db on disk).
+        //    Worker returns [10, 20, 30, 40] and creates ZERO -wal/-shm companion files.
+        const closedSwitchFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const closedSwitchDir = NodePath.dirname(closedSwitchFixture.dbPath);
+        seedRollbackDb(closedSwitchFixture.dbPath);
+        assert.deepEqual(NodeFS.readdirSync(closedSwitchDir).sort(), [`${VALID_UUID_1}.db`]);
+
+        const snapDir1 = NodePath.join(
+          NodeOS.tmpdir(),
+          `t3-ag-test-r2w-closed-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+        );
+        let switchedClosed = false;
+        const closedSwitchReply = executeCompactionWorkerRequest(
+          {
+            id: 201,
+            dbPath: closedSwitchFixture.dbPath,
+            afterStepIndex: -1,
+            snapshotDir: snapDir1,
+          },
+          {
+            onBeforeImmutableOpen: () => {
+              if (!switchedClosed) {
+                switchedClosed = true;
+                const writer = new NodeSqlite.DatabaseSync(closedSwitchFixture.dbPath);
+                try {
+                  writer.exec("PRAGMA journal_mode = WAL;");
+                  writer
+                    .prepare(
+                      "INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)",
+                    )
+                    .run(meta40);
+                } finally {
+                  writer.close();
+                }
+                const header = NodeFS.readFileSync(closedSwitchFixture.dbPath).subarray(0, 20);
+                assert.equal(header[18], 2);
+                assert.equal(header[19], 2);
+                assert.deepEqual(NodeFS.readdirSync(closedSwitchDir).sort(), [
+                  `${VALID_UUID_1}.db`,
+                ]);
+              }
+            },
+          },
+        );
+        assert.isTrue(switchedClosed, "expected onBeforeImmutableOpen hook to fire");
+        assert.isTrue("rows" in closedSwitchReply);
+        if ("rows" in closedSwitchReply) {
+          assert.deepEqual(
+            closedSwitchReply.rows.map((r) => r.idx),
+            [10, 20, 30, 40],
+          );
+        }
+        assert.deepEqual(NodeFS.readdirSync(closedSwitchDir).sort(), [`${VALID_UUID_1}.db`]);
+        assert.isFalse(NodeFS.existsSync(snapDir1));
+
+        // 2. Direct worker paused right before SQLite opens rollback-journal DB:
+        //    Switch DB to WAL, commit row 40, keep writer OPEN (-wal non-empty, -shm present).
+        //    Post-read validation detects -wal appeared, retries via snapshotDir, returns [10,20,30,40],
+        //    leaves .db/-wal/-shm bytes 100% immutable, and cleans up snapshotDir.
+        const liveSwitchFixture = yield* makeProfileFixture(VALID_UUID_2);
+        const liveSwitchDir = NodePath.dirname(liveSwitchFixture.dbPath);
+        seedRollbackDb(liveSwitchFixture.dbPath);
+
+        const snapDir2 = NodePath.join(
+          NodeOS.tmpdir(),
+          `t3-ag-test-r2w-live-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+        );
+        const liveWriterRef: { current: NodeSqlite.DatabaseSync | null } = { current: null };
+        let preReadDbHash = "";
+        let preReadWalHash = "";
+        let preReadShmHash = "";
+        try {
+          let switchedLive = false;
+          const liveSwitchReply = executeCompactionWorkerRequest(
+            {
+              id: 202,
+              dbPath: liveSwitchFixture.dbPath,
+              afterStepIndex: -1,
+              snapshotDir: snapDir2,
+            },
+            {
+              onBeforeImmutableOpen: () => {
+                if (!switchedLive) {
+                  switchedLive = true;
+                  const writer = new NodeSqlite.DatabaseSync(liveSwitchFixture.dbPath);
+                  liveWriterRef.current = writer;
+                  writer.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+                  writer
+                    .prepare(
+                      "INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)",
+                    )
+                    .run(meta40);
+                  assert.isAbove(NodeFS.statSync(`${liveSwitchFixture.dbPath}-wal`).size, 0);
+                  preReadDbHash = sha256File(liveSwitchFixture.dbPath);
+                  preReadWalHash = sha256File(`${liveSwitchFixture.dbPath}-wal`);
+                  preReadShmHash = sha256File(`${liveSwitchFixture.dbPath}-shm`);
+                }
+              },
+            },
+          );
+          assert.isTrue(switchedLive);
+          assert.isTrue("rows" in liveSwitchReply);
+          if ("rows" in liveSwitchReply) {
+            assert.deepEqual(
+              liveSwitchReply.rows.map((r) => r.idx),
+              [10, 20, 30, 40],
+            );
+          }
+          assert.equal(sha256File(liveSwitchFixture.dbPath), preReadDbHash);
+          assert.equal(sha256File(`${liveSwitchFixture.dbPath}-wal`), preReadWalHash);
+          assert.equal(sha256File(`${liveSwitchFixture.dbPath}-shm`), preReadShmHash);
+          assert.deepEqual(NodeFS.readdirSync(liveSwitchDir).sort(), [
+            `${VALID_UUID_2}.db`,
+            `${VALID_UUID_2}.db-shm`,
+            `${VALID_UUID_2}.db-wal`,
+          ]);
+          assert.isFalse(NodeFS.existsSync(snapDir2));
+        } finally {
+          liveWriterRef.current?.close();
+        }
+
+        // 3. Source child-process pool paused via SIGSTOP during rollback-to-WAL transition:
+        //    Resuming returns [10, 20, 30, 40] and leaves ONLY <uuid>.db in the directory.
+        const poolSwitchUuid = "eeeeeeee-ffff-4aaa-8bbb-333333333333";
+        const poolSwitchFixture = yield* makeProfileFixture(poolSwitchUuid);
+        const poolSwitchDir = NodePath.dirname(poolSwitchFixture.dbPath);
+        seedRollbackDb(poolSwitchFixture.dbPath);
+
+        // Warm one worker so we have a live PID to pause deterministically.
+        const warmUuid = "ffffffff-aaaa-4bbb-8ccc-444444444444";
+        const warmFixture = yield* makeProfileFixture(warmUuid);
+        seedRollbackDb(warmFixture.dbPath);
+        yield* readAntigravityCompactions({
+          profileDirectory: warmFixture.profileDir,
+          sessionId: warmUuid,
+          afterStepIndex: -1,
+        });
+
+        const trySignalPid = (pid: number, signal: NodeJS.Signals): boolean => {
+          try {
+            process.kill(pid, signal);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        const tryRollbackAndClose = (db: NodeSqlite.DatabaseSync): void => {
+          try {
+            db.exec("ROLLBACK;");
+          } catch {
+            // already rolled back
+          }
+          db.close();
+        };
+
+        const pausedPids: Array<number> = [];
+        try {
+          const fiber = yield* Effect.forkChild(
+            readAntigravityCompactions({
+              profileDirectory: poolSwitchFixture.profileDir,
+              sessionId: poolSwitchUuid,
+              afterStepIndex: -1,
+            }),
+          );
+          for (const pid of getAntigravityCompactionWorkerPoolStats().workerPids) {
+            if (trySignalPid(pid, "SIGSTOP")) {
+              pausedPids.push(pid);
+            }
+          }
+          const switcher = new NodeSqlite.DatabaseSync(poolSwitchFixture.dbPath);
+          try {
+            switcher.exec("PRAGMA journal_mode = WAL;");
+            switcher
+              .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)")
+              .run(meta40);
+          } finally {
+            switcher.close();
+          }
+          assert.deepEqual(NodeFS.readdirSync(poolSwitchDir).sort(), [`${poolSwitchUuid}.db`]);
+          for (const pid of pausedPids.splice(0)) {
+            trySignalPid(pid, "SIGCONT");
+          }
+          const poolRes = yield* Fiber.join(fiber);
+          assert.equal(poolRes.state, "ok");
+          if (poolRes.state === "ok") {
+            assert.deepEqual(
+              poolRes.compactions.map((c) => c.stepIndex),
+              [10, 20, 30, 40],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(poolSwitchDir).sort(), [`${poolSwitchUuid}.db`]);
+        } finally {
+          for (const pid of pausedPids) {
+            trySignalPid(pid, "SIGCONT");
+          }
+        }
+
+        // 4. BEGIN EXCLUSIVE on rollback-journal DB WITHOUT any write (so NO -journal file exists!)
+        //    proves Linux /proc/locks detection returns sqlite-busy with ZERO companion files.
+        const lockUuid = "12121212-3434-4565-8787-909090909090";
+        const lockFixture = yield* makeProfileFixture(lockUuid);
+        const lockDir = NodePath.dirname(lockFixture.dbPath);
+        seedRollbackDb(lockFixture.dbPath);
+
+        const locker = new NodeSqlite.DatabaseSync(lockFixture.dbPath);
+        try {
+          locker.exec("BEGIN EXCLUSIVE;");
+          // No INSERT yet -> NO -journal file on disk; only POSIX WRITE lock in /proc/locks.
+          assert.deepEqual(NodeFS.readdirSync(lockDir).sort(), [`${lockUuid}.db`]);
+
+          const poolLocked = yield* readAntigravityCompactions({
+            profileDirectory: lockFixture.profileDir,
+            sessionId: lockUuid,
+            afterStepIndex: -1,
+          });
+          assert.deepEqual(poolLocked, { state: "unknown", reason: "sqlite-busy" });
+
+          const workerLocked = executeCompactionWorkerRequest({
+            id: 203,
+            dbPath: lockFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("error" in workerLocked);
+          if ("error" in workerLocked) {
+            assert.equal(workerLocked.error.errcode, 5);
+          }
+          assert.deepEqual(NodeFS.readdirSync(lockDir).sort(), [`${lockUuid}.db`]);
+
+          locker.exec("ROLLBACK;");
+          const unlocked = yield* readAntigravityCompactions({
+            profileDirectory: lockFixture.profileDir,
+            sessionId: lockUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(unlocked.state, "ok");
+          if (unlocked.state === "ok") {
+            assert.deepEqual(
+              unlocked.compactions.map((c) => c.stepIndex),
+              [10, 20, 30],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(lockDir).sort(), [`${lockUuid}.db`]);
+        } finally {
+          tryRollbackAndClose(locker);
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "reads idle PRAGMA journal_mode=PERSIST and TRUNCATE DBs while failing closed on active PERSIST writes and crashed hot journals",
+    () =>
+      Effect.gen(function* () {
+        const meta = (createdSec: number) =>
+          makeStepMetadata({
+            createdSec,
+            completedSec: createdSec + 5,
+            uncachedInput: 1_000,
+            cachedInput: 50_000,
+          });
+        const meta10 = meta(1_795_930_000);
+        const meta20 = meta(1_795_930_100);
+        const meta30 = meta(1_795_930_200);
+        const meta40 = meta(1_795_930_300);
+        const meta50 = meta(1_795_930_400);
+        const meta60 = meta(1_795_930_500);
+
+        const sha256File = (filePath: string): string =>
+          NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(filePath)).digest("hex");
+
+        const seedBaseRows = (db: NodeSqlite.DatabaseSync): void => {
+          createStepsSchema(db);
+          const insert = db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, 3, ?)",
+          );
+          insert.run(10, meta10);
+          insert.run(20, meta20);
+          insert.run(30, meta30);
+        };
+
+        const tryRollbackAndClose = (db: NodeSqlite.DatabaseSync): void => {
+          try {
+            db.exec("ROLLBACK;");
+          } catch {
+            // already rolled back
+          }
+          db.close();
+        };
+
+        // 1. PRAGMA journal_mode=PERSIST: idle open/closed reads succeed with 0 mutations,
+        //    while active uncommitted transactions return sqlite-busy until COMMIT/ROLLBACK.
+        const persistUuid = "21212121-3232-4343-8484-565656565656";
+        const persistFixture = yield* makeProfileFixture(persistUuid);
+        const persistDir = NodePath.dirname(persistFixture.dbPath);
+        const persistJournalPath = `${persistFixture.dbPath}-journal`;
+
+        const persistWriter = new NodeSqlite.DatabaseSync(persistFixture.dbPath);
+        try {
+          seedBaseRows(persistWriter);
+          persistWriter.exec("PRAGMA journal_mode = PERSIST;");
+          persistWriter.exec("BEGIN EXCLUSIVE;");
+          persistWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)")
+            .run(meta40);
+          persistWriter.exec("COMMIT;");
+
+          // PERSIST leaves a non-empty zeroed-header -journal file on disk after COMMIT.
+          const openJournalStatBefore = NodeFS.statSync(persistJournalPath, { bigint: true });
+          const openDbStatBefore = NodeFS.statSync(persistFixture.dbPath, { bigint: true });
+          assert.isAbove(Number(openJournalStatBefore.size), 0);
+          const openJournalHeader = NodeFS.readFileSync(persistJournalPath).subarray(0, 28);
+          assert.isTrue(openJournalHeader.every((b) => b === 0));
+          const openDbSha = sha256File(persistFixture.dbPath);
+          const openJournalSha = sha256File(persistJournalPath);
+
+          // Writer open idle: BOTH source pool and worker must read [10, 20, 30, 40].
+          const openPoolRes = yield* readAntigravityCompactions({
+            profileDirectory: persistFixture.profileDir,
+            sessionId: persistUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(openPoolRes.state, "ok");
+          if (openPoolRes.state === "ok") {
+            assert.deepEqual(
+              openPoolRes.compactions.map((c) => c.stepIndex),
+              [10, 20, 30, 40],
+            );
+          }
+          const openWorkerRes = executeCompactionWorkerRequest({
+            id: 301,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in openWorkerRes);
+          if ("rows" in openWorkerRes) {
+            assert.deepEqual(
+              openWorkerRes.rows.map((r) => r.idx),
+              [10, 20, 30, 40],
+            );
+          }
+          assert.equal(sha256File(persistFixture.dbPath), openDbSha);
+          assert.equal(sha256File(persistJournalPath), openJournalSha);
+          assert.equal(
+            NodeFS.statSync(persistFixture.dbPath, { bigint: true }).mtimeNs,
+            openDbStatBefore.mtimeNs,
+          );
+          assert.equal(
+            NodeFS.statSync(persistJournalPath, { bigint: true }).mtimeNs,
+            openJournalStatBefore.mtimeNs,
+          );
+
+          // Active uncommitted PERSIST transaction -> BOTH readers fail closed with sqlite-busy / errcode 5.
+          persistWriter.exec("BEGIN EXCLUSIVE;");
+          persistWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (50, 23, 3, ?)")
+            .run(meta50);
+          const activeHeader = NodeFS.readFileSync(persistJournalPath).subarray(0, 28);
+          assert.isTrue(activeHeader.some((b) => b !== 0));
+
+          const activePoolRes = yield* readAntigravityCompactions({
+            profileDirectory: persistFixture.profileDir,
+            sessionId: persistUuid,
+            afterStepIndex: -1,
+          });
+          assert.deepEqual(activePoolRes, { state: "unknown", reason: "sqlite-busy" });
+
+          const activeWorkerRes = executeCompactionWorkerRequest({
+            id: 302,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("error" in activeWorkerRes);
+          if ("error" in activeWorkerRes) {
+            assert.equal(activeWorkerRes.error.errcode, 5);
+          }
+
+          // After COMMIT -> BOTH return [10, 20, 30, 40, 50].
+          persistWriter.exec("COMMIT;");
+          const committedPoolRes = yield* readAntigravityCompactions({
+            profileDirectory: persistFixture.profileDir,
+            sessionId: persistUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(committedPoolRes.state, "ok");
+          if (committedPoolRes.state === "ok") {
+            assert.deepEqual(
+              committedPoolRes.compactions.map((c) => c.stepIndex),
+              [10, 20, 30, 40, 50],
+            );
+          }
+          const committedWorkerRes = executeCompactionWorkerRequest({
+            id: 303,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in committedWorkerRes);
+          if ("rows" in committedWorkerRes) {
+            assert.deepEqual(
+              committedWorkerRes.rows.map((r) => r.idx),
+              [10, 20, 30, 40, 50],
+            );
+          }
+
+          // Active uncommitted PERSIST transaction -> busy -> after ROLLBACK -> [10, 20, 30, 40, 50].
+          persistWriter.exec("BEGIN EXCLUSIVE;");
+          persistWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (60, 23, 3, ?)")
+            .run(meta60);
+          assert.deepEqual(
+            yield* readAntigravityCompactions({
+              profileDirectory: persistFixture.profileDir,
+              sessionId: persistUuid,
+              afterStepIndex: -1,
+            }),
+            { state: "unknown", reason: "sqlite-busy" },
+          );
+          const rbBusyWorker = executeCompactionWorkerRequest({
+            id: 304,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("error" in rbBusyWorker);
+          if ("error" in rbBusyWorker) {
+            assert.equal(rbBusyWorker.error.errcode, 5);
+          }
+          persistWriter.exec("ROLLBACK;");
+
+          const afterRollbackPool = yield* readAntigravityCompactions({
+            profileDirectory: persistFixture.profileDir,
+            sessionId: persistUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(afterRollbackPool.state, "ok");
+          if (afterRollbackPool.state === "ok") {
+            assert.deepEqual(
+              afterRollbackPool.compactions.map((c) => c.stepIndex),
+              [10, 20, 30, 40, 50],
+            );
+          }
+          const afterRollbackWorker = executeCompactionWorkerRequest({
+            id: 305,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in afterRollbackWorker);
+          if ("rows" in afterRollbackWorker) {
+            assert.deepEqual(
+              afterRollbackWorker.rows.map((r) => r.idx),
+              [10, 20, 30, 40, 50],
+            );
+          }
+
+          // Mid-read PERSIST commit triggers clean retry via journalStat/dbStat post-read check.
+          let midReadCommitted = false;
+          const midReadWorkerRes = executeCompactionWorkerRequest(
+            {
+              id: 306,
+              dbPath: persistFixture.dbPath,
+              afterStepIndex: -1,
+            },
+            {
+              onBeforeImmutableOpen: () => {
+                if (!midReadCommitted) {
+                  midReadCommitted = true;
+                  persistWriter.exec("BEGIN EXCLUSIVE;");
+                  persistWriter
+                    .prepare(
+                      "INSERT INTO steps (idx, step_type, status, metadata) VALUES (60, 23, 3, ?)",
+                    )
+                    .run(meta60);
+                  persistWriter.exec("COMMIT;");
+                }
+              },
+            },
+          );
+          assert.isTrue(midReadCommitted);
+          assert.isTrue("rows" in midReadWorkerRes);
+          if ("rows" in midReadWorkerRes) {
+            assert.deepEqual(
+              midReadWorkerRes.rows.map((r) => r.idx),
+              [10, 20, 30, 40, 50, 60],
+            );
+          }
+        } finally {
+          tryRollbackAndClose(persistWriter);
+        }
+
+        // After writer closes cleanly in PERSIST mode, zeroed -journal stays on disk; BOTH readers
+        // must still succeed with 0 byte/mtime mutations.
+        assert.deepEqual(NodeFS.readdirSync(persistDir).sort(), [
+          `${persistUuid}.db`,
+          `${persistUuid}.db-journal`,
+        ]);
+        const closedJournalStat = NodeFS.statSync(persistJournalPath, { bigint: true });
+        const closedDbStat = NodeFS.statSync(persistFixture.dbPath, { bigint: true });
+        assert.isAbove(Number(closedJournalStat.size), 0);
+        const closedDbSha = sha256File(persistFixture.dbPath);
+        const closedJournalSha = sha256File(persistJournalPath);
+
+        const closedPoolRes = yield* readAntigravityCompactions({
+          profileDirectory: persistFixture.profileDir,
+          sessionId: persistUuid,
+          afterStepIndex: -1,
+        });
+        assert.equal(closedPoolRes.state, "ok");
+        if (closedPoolRes.state === "ok") {
+          assert.deepEqual(
+            closedPoolRes.compactions.map((c) => c.stepIndex),
+            [10, 20, 30, 40, 50, 60],
+          );
+        }
+        const closedWorkerRes = executeCompactionWorkerRequest({
+          id: 307,
+          dbPath: persistFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("rows" in closedWorkerRes);
+        if ("rows" in closedWorkerRes) {
+          assert.deepEqual(
+            closedWorkerRes.rows.map((r) => r.idx),
+            [10, 20, 30, 40, 50, 60],
+          );
+        }
+        assert.equal(sha256File(persistFixture.dbPath), closedDbSha);
+        assert.equal(sha256File(persistJournalPath), closedJournalSha);
+        assert.equal(
+          NodeFS.statSync(persistFixture.dbPath, { bigint: true }).mtimeNs,
+          closedDbStat.mtimeNs,
+        );
+        assert.equal(
+          NodeFS.statSync(persistJournalPath, { bigint: true }).mtimeNs,
+          closedJournalStat.mtimeNs,
+        );
+
+        // 2. Crashed hot journal (no writer open, no lock held, -journal has SQLite hot-journal
+        //    magic d9 d5 05 f9 20 a1 63 d7): BOTH readers MUST fail closed with sqlite-busy / errcode 5
+        //    without modifying or recovering the live DB or -journal.
+        const hotUuid = "32323232-4343-4545-8686-676767676767";
+        const hotFixture = yield* makeProfileFixture(hotUuid);
+        const hotJournalPath = `${hotFixture.dbPath}-journal`;
+        const hotSetup = new NodeSqlite.DatabaseSync(hotFixture.dbPath);
+        try {
+          seedBaseRows(hotSetup);
+          hotSetup.exec("PRAGMA journal_mode = DELETE;");
+        } finally {
+          hotSetup.close();
+        }
+        const hotJournalBytes = Buffer.alloc(512, 0);
+        Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]).copy(hotJournalBytes, 0);
+        NodeFS.writeFileSync(hotJournalPath, hotJournalBytes);
+        const hotDbSha = sha256File(hotFixture.dbPath);
+        const hotJournalSha = sha256File(hotJournalPath);
+        const hotDbMtime = NodeFS.statSync(hotFixture.dbPath, { bigint: true }).mtimeNs;
+        const hotJournalMtime = NodeFS.statSync(hotJournalPath, { bigint: true }).mtimeNs;
+
+        const hotPoolRes = yield* readAntigravityCompactions({
+          profileDirectory: hotFixture.profileDir,
+          sessionId: hotUuid,
+          afterStepIndex: -1,
+        });
+        assert.deepEqual(hotPoolRes, { state: "unknown", reason: "sqlite-busy" });
+
+        const hotWorkerRes = executeCompactionWorkerRequest({
+          id: 308,
+          dbPath: hotFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("error" in hotWorkerRes);
+        if ("error" in hotWorkerRes) {
+          assert.equal(hotWorkerRes.error.errcode, 5);
+        }
+        assert.equal(sha256File(hotFixture.dbPath), hotDbSha);
+        assert.equal(sha256File(hotJournalPath), hotJournalSha);
+        assert.equal(NodeFS.statSync(hotFixture.dbPath, { bigint: true }).mtimeNs, hotDbMtime);
+        assert.equal(NodeFS.statSync(hotJournalPath, { bigint: true }).mtimeNs, hotJournalMtime);
+
+        // 3. PRAGMA journal_mode=TRUNCATE idle after COMMIT (0-byte -journal remains on disk):
+        //    BOTH readers return [10, 20, 30, 40] with 0 byte/mtime mutations.
+        const truncUuid = "43434343-5454-4656-8787-787878787878";
+        const truncFixture = yield* makeProfileFixture(truncUuid);
+        const truncJournalPath = `${truncFixture.dbPath}-journal`;
+        const truncWriter = new NodeSqlite.DatabaseSync(truncFixture.dbPath);
+        try {
+          seedBaseRows(truncWriter);
+          truncWriter.exec("PRAGMA journal_mode = TRUNCATE;");
+          truncWriter.exec("BEGIN EXCLUSIVE;");
+          truncWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)")
+            .run(meta40);
+          truncWriter.exec("COMMIT;");
+        } finally {
+          truncWriter.close();
+        }
+        assert.equal(NodeFS.statSync(truncJournalPath, { bigint: true }).size, 0n);
+        const truncDbSha = sha256File(truncFixture.dbPath);
+        const truncJournalMtime = NodeFS.statSync(truncJournalPath, { bigint: true }).mtimeNs;
+
+        const truncPoolRes = yield* readAntigravityCompactions({
+          profileDirectory: truncFixture.profileDir,
+          sessionId: truncUuid,
+          afterStepIndex: -1,
+        });
+        assert.equal(truncPoolRes.state, "ok");
+        if (truncPoolRes.state === "ok") {
+          assert.deepEqual(
+            truncPoolRes.compactions.map((c) => c.stepIndex),
+            [10, 20, 30, 40],
+          );
+        }
+        const truncWorkerRes = executeCompactionWorkerRequest({
+          id: 309,
+          dbPath: truncFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("rows" in truncWorkerRes);
+        if ("rows" in truncWorkerRes) {
+          assert.deepEqual(
+            truncWorkerRes.rows.map((r) => r.idx),
+            [10, 20, 30, 40],
+          );
+        }
+        assert.equal(sha256File(truncFixture.dbPath), truncDbSha);
+        assert.equal(NodeFS.statSync(truncJournalPath, { bigint: true }).size, 0n);
+        assert.equal(
+          NodeFS.statSync(truncJournalPath, { bigint: true }).mtimeNs,
+          truncJournalMtime,
+        );
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+});

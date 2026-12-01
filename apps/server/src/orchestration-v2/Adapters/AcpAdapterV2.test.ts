@@ -3026,16 +3026,15 @@ describe("AcpAdapterV2", () => {
         runtimePolicy,
       });
       const now = yield* DateTime.now;
-      yield* runtime.startTurn(
-        makeTurnInput({
-          threadId,
-          providerThread,
-          instanceId,
-          runtimePolicy,
-          now,
-          ordinal: 1,
-        }),
-      );
+      const turnInput = makeTurnInput({
+        threadId,
+        providerThread,
+        instanceId,
+        runtimePolicy,
+        now,
+        ordinal: 1,
+      });
+      yield* runtime.startTurn(turnInput);
       const events = Array.from(
         yield* runtime.events.pipe(
           Stream.takeUntil((event) => event.type === "turn.terminal"),
@@ -3136,6 +3135,16 @@ describe("AcpAdapterV2", () => {
       );
       assert.isDefined(completedCompaction);
       assert.notProperty(completedCompaction!, "afterTokenCount");
+      assert.equal(completedCompaction!.nodeId, turnInput.rootNodeId);
+      assert.isNull(completedCompaction!.parentItemId);
+      assert.equal(completedCompaction!.nativeItemRef?.strength, "strong");
+      const compactionToolNodes = events.filter(
+        (event) =>
+          event.type === "node.updated" &&
+          event.node.kind === "tool_call" &&
+          event.node.nativeItemRef?.nativeId?.startsWith("acp-compaction:") === true,
+      );
+      assert.isEmpty(compactionToolNodes);
 
       assert.isDefined(sessionUpdateHandler);
       yield* sessionUpdateHandler!({

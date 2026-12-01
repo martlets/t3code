@@ -41,6 +41,7 @@ import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
+import * as AntigravityCompactionReconciler from "./AntigravityCompactionReconciler.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as ProviderSwitchService from "./ProviderSwitchService.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
@@ -342,6 +343,11 @@ const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.laye
     ),
   ),
 );
+const layerAntigravityCompactionReconcilerProvided = AntigravityCompactionReconciler.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(layerStores, layerEventSink, IdAllocator.layer, ProjectionStore.layer),
+  ),
+);
 
 const layerMcpAppRequestsProvided = McpAppRequests.layer.pipe(
   Layer.provide(
@@ -363,6 +369,7 @@ export const layer = Layer.mergeAll(
   layerProviderSessionManagerProvided,
   layerProviderAuthServiceProvided,
   layerProviderRuntimeRecoveryProvided,
+  layerAntigravityCompactionReconcilerProvided,
   layerProjectionMaintenanceProvided,
   layerLegacyV1ThreadImporterProvided,
 );

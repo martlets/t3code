@@ -1,13 +1,18 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Spawns an independent OS SQLite locker process for the concurrency test.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
 import type * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 import type * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
@@ -460,4 +465,255 @@ it.effect.each([
         masked ? [[1], [2]] : [[2]],
       );
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.live(
+  "withWriterBusyTimeout holds the writer permit exclusively so concurrent normal writes never observe the shortened timeout",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-busy-timeout-iso-" });
+      const dbPath = path.join(dir, "app.sqlite");
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = WAL;`;
+        yield* sql`PRAGMA busy_timeout = 5000;`;
+        yield* sql`CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT NOT NULL);`;
+
+        // Hold an external SQLite write lock from a separate OS process for 600 ms
+        // (> 100 ms bounded timeout, < 5,000 ms default busy_timeout).
+        const locker = NodeChildProcess.spawn(
+          process.execPath,
+          [
+            "-e",
+            `
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync(process.argv[1]);
+            db.exec("BEGIN IMMEDIATE;");
+            process.stdout.write("LOCKED\\n");
+            setTimeout(() => {
+              db.exec("ROLLBACK;");
+              db.close();
+              process.stdout.write("RELEASED\\n");
+              process.exit(0);
+            }, 600);
+            `,
+            dbPath,
+          ],
+          { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, NODE_OPTIONS: "" } },
+        );
+
+        let lockerOut = "";
+        const lockedPromise = new Promise<void>((resolve, reject) => {
+          locker.stdout!.setEncoding("utf8");
+          locker.stdout!.on("data", (chunk: string) => {
+            lockerOut += chunk;
+            if (lockerOut.includes("LOCKED")) resolve();
+          });
+          locker.once("error", reject);
+        });
+        const lockerDone = new Promise<void>((resolve) => {
+          locker.once("exit", () => resolve());
+        });
+
+        try {
+          yield* Effect.tryPromise(() => lockedPromise);
+
+          // Launch a bounded-timeout write (100 ms) AND an interleaved normal write (5000 ms)
+          // while the external lock is held.
+          const boundedFiber = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              const start = yield* Clock.currentTimeMillis;
+              const exit = yield* SqliteClient.withWriterBusyTimeout(
+                100,
+                sql.withTransaction(sql`INSERT INTO entries (label) VALUES ('bounded')`),
+              ).pipe(Effect.exit);
+              return { exit, elapsedMs: (yield* Clock.currentTimeMillis) - start };
+            }),
+          );
+
+          // Concurrently schedule a normal write fiber on the same SqlClient writer connection.
+          const normalWriteFiber = yield* Effect.forkChild(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const pragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                  "PRAGMA busy_timeout;",
+                );
+                yield* sql`INSERT INTO entries (label) VALUES ('normal-concurrent')`;
+                return pragma[0]?.timeout ?? -1;
+              }),
+            ),
+          );
+
+          const boundedResult = yield* Fiber.join(boundedFiber);
+          assert.equal(boundedResult.exit._tag, "Failure");
+          assert.isBelow(boundedResult.elapsedMs, 450);
+
+          // The normal write fiber must NOT have seen the 100 ms timeout; it waits on 5000 ms
+          // and commits cleanly once the external lock releases at ~600 ms.
+          const observedTimeout = yield* Fiber.join(normalWriteFiber);
+          assert.equal(observedTimeout, 5_000);
+
+          const finalPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+            "PRAGMA busy_timeout;",
+          );
+          assert.equal(finalPragma[0]?.timeout, 5_000);
+
+          const rows = yield* sql<{ readonly label: string }>`
+            SELECT label FROM entries ORDER BY id ASC
+          `;
+          assert.deepEqual(
+            rows.map((r) => r.label),
+            ["normal-concurrent"],
+          );
+        } finally {
+          yield* Effect.try(() => {
+            locker.kill("SIGKILL");
+          }).pipe(Effect.ignore);
+          yield* Effect.tryPromise(() => lockerDone).pipe(Effect.ignore);
+        }
+      }).pipe(Effect.provide(SqliteClient.layer({ filename: dbPath })), Effect.scoped);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live(
+  "withWriterBusyTimeout bounds waiting on an in-process held writer.lock for both borrows and transactions without leaking permits or mutating busy_timeout",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-writer-lock-timeout-" });
+      const dbPath = path.join(dir, "app.sqlite");
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = WAL;`;
+        yield* sql`PRAGMA busy_timeout = 5000;`;
+        yield* sql`CREATE TABLE entries (id INTEGER PRIMARY KEY, label TEXT NOT NULL);`;
+
+        const holderLocked = yield* Deferred.make<void>();
+        const releaseHolder = yield* Deferred.make<void>();
+
+        // Hold the same SqlClient's in-process writer.lock in a write transaction.
+        const holderFiber = yield* Effect.forkChild(
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const beforePragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                "PRAGMA busy_timeout;",
+              );
+              yield* sql`INSERT INTO entries (label) VALUES ('holder-write')`;
+              yield* Deferred.succeed(holderLocked, undefined);
+              yield* Deferred.await(releaseHolder);
+              const afterPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                "PRAGMA busy_timeout;",
+              );
+              return {
+                before: beforePragma[0]?.timeout ?? -1,
+                after: afterPragma[0]?.timeout ?? -1,
+              };
+            }),
+          ),
+        );
+
+        yield* Deferred.await(holderLocked);
+
+        // 1. Bounded transaction acquisition must fail with LockTimeoutError well before release.
+        const txStart = yield* Clock.currentTimeMillis;
+        const txExit = yield* SqliteClient.withWriterBusyTimeout(
+          100,
+          sql.withTransaction(sql`INSERT INTO entries (label) VALUES ('bounded-tx')`),
+        ).pipe(Effect.exit);
+        const txElapsedMs = (yield* Clock.currentTimeMillis) - txStart;
+
+        assert.equal(txExit._tag, "Failure");
+        if (txExit._tag === "Failure") {
+          const failure = Cause.findErrorOption(txExit.cause);
+          assert.equal(failure._tag, "Some");
+          if (failure._tag === "Some") {
+            assert.isTrue(SqlError.isSqlError(failure.value));
+            if (SqlError.isSqlError(failure.value)) {
+              assert.equal(failure.value.reason._tag, "LockTimeoutError");
+            }
+          }
+        }
+        assert.isBelow(txElapsedMs, 500);
+
+        // 2. Bounded non-transaction borrow must also fail with LockTimeoutError without leaking permit.
+        const borrowStart = yield* Clock.currentTimeMillis;
+        const borrowExit = yield* SqliteClient.withWriterBusyTimeout(
+          100,
+          sql`SELECT COUNT(*) AS count FROM entries`,
+        ).pipe(Effect.exit);
+        const borrowElapsedMs = (yield* Clock.currentTimeMillis) - borrowStart;
+
+        assert.equal(borrowExit._tag, "Failure");
+        if (borrowExit._tag === "Failure") {
+          const failure = Cause.findErrorOption(borrowExit.cause);
+          assert.equal(failure._tag, "Some");
+          if (failure._tag === "Some") {
+            assert.isTrue(SqlError.isSqlError(failure.value));
+            if (SqlError.isSqlError(failure.value)) {
+              assert.equal(failure.value.reason._tag, "LockTimeoutError");
+            }
+          }
+        }
+        assert.isBelow(borrowElapsedMs, 500);
+
+        // 3. Release the holder and confirm it saw busy_timeout = 5000 throughout and committed cleanly.
+        yield* Deferred.succeed(releaseHolder, undefined);
+        const holderPragmas = yield* Fiber.join(holderFiber);
+        assert.equal(holderPragmas.before, 5_000);
+        assert.equal(holderPragmas.after, 5_000);
+
+        // 4. Subsequent bounded wait that succeeds before timeout restores busy_timeout = 5000 before release.
+        const shortHolderLocked = yield* Deferred.make<void>();
+        const releaseShortHolder = yield* Deferred.make<void>();
+        const shortHolder = yield* Effect.forkChild(
+          sql.withTransaction(
+            Effect.gen(function* () {
+              yield* Deferred.succeed(shortHolderLocked, undefined);
+              yield* Deferred.await(releaseShortHolder);
+              yield* sql`INSERT INTO entries (label) VALUES ('short-holder')`;
+            }),
+          ),
+        );
+        yield* Deferred.await(shortHolderLocked);
+
+        const waitingBoundedFiber = yield* Effect.forkChild(
+          SqliteClient.withWriterBusyTimeout(
+            400,
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const pragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                  "PRAGMA busy_timeout;",
+                );
+                yield* sql`INSERT INTO entries (label) VALUES ('bounded-succeeded')`;
+                return pragma[0]?.timeout ?? -1;
+              }),
+            ),
+          ),
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseShortHolder, undefined);
+        const observedBoundedTimeout = yield* Fiber.join(waitingBoundedFiber);
+        yield* Fiber.join(shortHolder);
+        assert.isAtMost(observedBoundedTimeout, 400);
+
+        const finalPragma = yield* sql.unsafe<{ readonly timeout: number }>("PRAGMA busy_timeout;");
+        assert.equal(finalPragma[0]?.timeout, 5_000);
+
+        const rows = yield* sql<{ readonly label: string }>`
+          SELECT label FROM entries ORDER BY id ASC
+        `;
+        assert.deepEqual(
+          rows.map((r) => r.label),
+          ["holder-write", "short-holder", "bounded-succeeded"],
+        );
+      }).pipe(
+        Effect.provide(SqliteClient.layer({ filename: dbPath, checkpointWorker: true })),
+        Effect.scoped,
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
