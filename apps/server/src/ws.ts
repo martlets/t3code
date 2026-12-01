@@ -168,6 +168,7 @@ import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import {
+  readSupervisorCustodyStatus,
   supervisorCustodyBinding,
   verifySupervisorStartFence,
 } from "./orchestration-v2/SupervisorColdCandidate.ts";
@@ -1762,6 +1763,7 @@ export const layerWsRpc = (
         );
 
         const supervisorColdCandidate = yield* supervisorCustodyBinding();
+        const supervisorCustodyStatus = yield* readSupervisorCustodyStatus(sql);
         return {
           environment,
           auth,
@@ -1814,6 +1816,7 @@ export const layerWsRpc = (
           ...(supervisorColdCandidate === undefined
             ? {}
             : { supervisorColdCandidate, supervisorStartFence: supervisorColdCandidate }),
+          supervisorCustodyStatus,
           threadFind: true,
           threadFindProgressive: true,
           secretProviderSettings: true,
@@ -2032,28 +2035,24 @@ export const layerWsRpc = (
             yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId });
             if (input.supervisorStartFence !== undefined) {
               const fence = input.supervisorStartFence;
-              yield* sql.withTransaction(
-                Effect.gen(function* () {
-                  yield* verifySupervisorStartFence(input.threadId, fence);
-                  const records = yield* threadManagement.getThreadRecords(input.threadId, [
-                    "runs",
-                    "runtimeRequests",
-                  ]);
-                  if (
-                    records.runs.some(
-                      (run) =>
-                        run.completedAt === null ||
-                        !ThreadManagementService.isTerminalRunStatus(run.status),
-                    ) ||
-                    records.runtimeRequests.some((request) => request.status === "pending")
-                  ) {
-                    return yield* new OrchestrationV2GetThreadProjectionError({
-                      threadId: input.threadId,
-                      message: "The fenced Supervisor still has unsettled work.",
-                    });
-                  }
-                }),
+              // Commit the verified fence before reading drain records so a projection read
+              // error or cancellation cannot roll back the durable hold.
+              yield* sql.withTransaction(verifySupervisorStartFence(sql, input.threadId, fence));
+              const records = yield* sql.withTransaction(
+                threadManagement.getThreadRecords(input.threadId, ["runs", "runtimeRequests"]),
               );
+              const hasUnsettledWork =
+                records.runs.some(
+                  (run) =>
+                    run.completedAt === null ||
+                    !ThreadManagementService.isTerminalRunStatus(run.status),
+                ) || records.runtimeRequests.some((request) => request.status === "pending");
+              if (hasUnsettledWork) {
+                return yield* new OrchestrationV2GetThreadProjectionError({
+                  threadId: input.threadId,
+                  message: "The fenced Supervisor still has unsettled work.",
+                });
+              }
             }
             // Bound compatibility snapshots so pre-pagination clients cannot materialize unlimited transcripts.
             const snapshot = yield* threadManagement.getThreadSnapshotWindow(input.threadId, {

@@ -629,6 +629,15 @@ export const ModelPickerPresentation = Schema.Struct({
 });
 export type ModelPickerPresentation = typeof ModelPickerPresentation.Type;
 
+const SupervisorCustodyHealthStatus = Schema.Literals(["ok", "absent", "corrupt"]);
+
+export const SupervisorCustodyStatus = Schema.Struct({
+  status: SupervisorCustodyHealthStatus,
+  generation: Schema.NullOr(NonNegativeInt),
+  enrolledCount: NonNegativeInt,
+});
+export type SupervisorCustodyStatus = typeof SupervisorCustodyStatus.Type;
+
 export const ServerConfig = Schema.Struct({
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
@@ -663,6 +672,7 @@ export const ServerConfig = Schema.Struct({
   conditionalIdleStart: Schema.optionalKey(Schema.Boolean),
   supervisorColdCandidate: Schema.optionalKey(Schema.String),
   supervisorStartFence: Schema.optionalKey(Schema.String),
+  supervisorCustodyStatus: Schema.optionalKey(SupervisorCustodyStatus),
   threadFind: Schema.optionalKey(Schema.Boolean),
   threadFindProgressive: Schema.optionalKey(Schema.Boolean),
   /** Settings patches may carry `secretProviders`; older servers drop the key without an error. */

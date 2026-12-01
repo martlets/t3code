@@ -14,9 +14,11 @@ import {
   type ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -28,7 +30,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import {
   guardSupervisorStarts,
   permitsColdCandidateCreate,
+  persistObservedSupervisorCustody,
+  reconcileSupervisorCustodyEnrollment,
   SUPERVISOR_CANDIDATE_PREFIX,
+  type ObservedSupervisorCustody,
 } from "./SupervisorColdCandidate.ts";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
@@ -227,6 +232,13 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    yield* sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logError("Failed to reconcile initial Supervisor custody enrollment", {
+          cause,
+        }),
+      ),
+    );
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventStore = yield* EventStore.EventStoreV2;
@@ -269,8 +281,11 @@ const layerBase: Layer.Layer<
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
+    let savepointCounter = 0;
     const commitThenPublish = <A, E, R>(
-      transaction: Effect.Effect<A, E, R>,
+      transaction: (
+        onObservedCustodyHold: (observation: ObservedSupervisorCustody) => void,
+      ) => Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
     ) =>
       Effect.uninterruptibleMask((restore) => {
@@ -283,12 +298,61 @@ const layerBase: Layer.Layer<
           ),
           Effect.uninterruptible,
         );
-        // Cancellation may roll back the transaction's work. Once it commits,
-        // every subscriber must hear about it before this writer can exit.
-        // Otherwise a failed child run can leave its parent's task running.
+        type TransactionOutcome =
+          | { readonly _tag: "Committed"; readonly value: A }
+          | { readonly _tag: "PersistedHoldAndFailed"; readonly cause: Cause.Cause<E> };
+
+        // Cancellation may roll back command work via savepoint while committing any
+        // validated Supervisor custody hold before releasing the SQLite writer. Once a
+        // command commits, every subscriber must hear about it before this writer exits.
         return sql
-          .withTransaction(Effect.tap(restore(transaction), () => takeLane))
+          .withTransaction(
+            Effect.gen(function* () {
+              let observedCustodyHold: ObservedSupervisorCustody | undefined;
+              const commandSavepoint = `orchestration_v2_cmd_${++savepointCounter}`;
+              yield* sql.unsafe(`SAVEPOINT ${commandSavepoint}`);
+              const exit = yield* Effect.exit(
+                Effect.tap(
+                  restore(
+                    transaction((observation) => {
+                      observedCustodyHold = observation;
+                    }),
+                  ),
+                  () => takeLane,
+                ),
+              );
+              if (Exit.isSuccess(exit)) {
+                yield* sql.unsafe(`RELEASE SAVEPOINT ${commandSavepoint}`);
+                return { _tag: "Committed", value: exit.value } as TransactionOutcome;
+              }
+              yield* sql.unsafe(`ROLLBACK TO SAVEPOINT ${commandSavepoint}`);
+              yield* sql.unsafe(`RELEASE SAVEPOINT ${commandSavepoint}`);
+              if (observedCustodyHold !== undefined) {
+                const holdSavepoint = `orchestration_v2_hold_${++savepointCounter}`;
+                yield* sql.unsafe(`SAVEPOINT ${holdSavepoint}`);
+                const persistExit = yield* Effect.exit(
+                  persistObservedSupervisorCustody(sql, observedCustodyHold),
+                );
+                if (Exit.isSuccess(persistExit)) {
+                  yield* sql.unsafe(`RELEASE SAVEPOINT ${holdSavepoint}`);
+                } else {
+                  yield* sql.unsafe(`ROLLBACK TO SAVEPOINT ${holdSavepoint}`);
+                  yield* sql.unsafe(`RELEASE SAVEPOINT ${holdSavepoint}`);
+                  yield* Effect.logError("Failed to persist observed Supervisor custody hold", {
+                    cause: persistExit.cause,
+                  });
+                }
+                return { _tag: "PersistedHoldAndFailed", cause: exit.cause } as TransactionOutcome;
+              }
+              return yield* Effect.failCause(exit.cause);
+            }),
+          )
           .pipe(
+            Effect.flatMap((outcome) =>
+              outcome._tag === "Committed"
+                ? Effect.succeed(outcome.value)
+                : Effect.failCause(outcome.cause),
+            ),
             Effect.tap(publish),
             Effect.ensuring(
               Effect.suspend(() => (holdsLane ? publishLane.release(1) : Effect.void)),
@@ -360,7 +424,7 @@ const layerBase: Layer.Layer<
             event.type === "thread.created" &&
             event.threadId.startsWith(SUPERVISOR_CANDIDATE_PREFIX)
           ) {
-            return permitsColdCandidateCreate(event.payload, coldCreateCommandId).pipe(
+            return permitsColdCandidateCreate(sql, event.payload, coldCreateCommandId).pipe(
               Effect.flatMap((allowed) =>
                 allowed
                   ? Effect.succeed(event)
@@ -583,11 +647,12 @@ const layerBase: Layer.Layer<
       });
 
       const { committed } = yield* commitThenPublish(
-        Effect.gen(function* () {
-          // Check ownership in the same transaction that claims the native session.
-          const imported = input.unlessNativeThreadOwned;
-          if (imported?.nativeThreadRef != null) {
-            const owners = yield* sql`
+        (onObservedCustodyHold) =>
+          Effect.gen(function* () {
+            // Check ownership in the same transaction that claims the native session.
+            const imported = input.unlessNativeThreadOwned;
+            if (imported?.nativeThreadRef != null) {
+              const owners = yield* sql`
               SELECT provider_thread_id
               FROM orchestration_v2_projection_provider_threads
               WHERE driver = ${imported.driver}
@@ -596,27 +661,29 @@ const layerBase: Layer.Layer<
                 AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${imported.nativeThreadRef.nativeId}
               LIMIT 1
             `;
-            if (owners.length > 0) return { committed: [], outcomes: [] };
-          }
-          // Checkpoint capture can finish after a cohort writer reads its parent run.
-          // Merge in this transaction so the event log and projection keep that completion.
-          const events = input.updateDelegatedCompletionOnly
-            ? yield* updateDelegatedCompletionOnly(input.events, () => true)
-            : input.events;
-          const normalized = yield* normalizeEvents(
-            input.guardPendingUserInputCancellations === true
-              ? yield* guardUserInputCancellations(events)
-              : events,
-          );
-          yield* guardSupervisorStarts(normalized, input.effects);
-          const committed = yield* eventStore.append({
-            ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-            events: normalized,
-          });
-          const outcomes = yield* applyStoredEvents(committed);
-          yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes };
-        }).pipe(Effect.withTracerEnabled(false)),
+              if (owners.length > 0) return { committed: [], outcomes: [] };
+            }
+            // Checkpoint capture can finish after a cohort writer reads its parent run.
+            // Merge in this transaction so the event log and projection keep that completion.
+            const events = input.updateDelegatedCompletionOnly
+              ? yield* updateDelegatedCompletionOnly(input.events, () => true)
+              : input.events;
+            const normalized = yield* normalizeEvents(
+              input.guardPendingUserInputCancellations === true
+                ? yield* guardUserInputCancellations(events)
+                : events,
+            );
+            yield* guardSupervisorStarts(sql, normalized, input.effects, undefined, undefined, {
+              onObservedCustodyHold,
+            });
+            const committed = yield* eventStore.append({
+              ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+              events: normalized,
+            });
+            const outcomes = yield* applyStoredEvents(committed);
+            yield* effectOutbox.enqueue(input.effects);
+            return { committed, outcomes };
+          }).pipe(Effect.withTracerEnabled(false)),
         ({ committed, outcomes }) =>
           Effect.gen(function* () {
             if (input.effects.length > 0) {
@@ -638,11 +705,12 @@ const layerBase: Layer.Layer<
         });
 
         return yield* commitThenPublish(
-          Effect.gen(function* () {
-            const rows = yield* sql<{
-              readonly status: string;
-              readonly active_attempt_id: string | null;
-            }>`
+          (onObservedCustodyHold) =>
+            Effect.gen(function* () {
+              const rows = yield* sql<{
+                readonly status: string;
+                readonly active_attempt_id: string | null;
+              }>`
             SELECT
               status,
               json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
@@ -651,32 +719,39 @@ const layerBase: Layer.Layer<
               AND thread_id = ${input.threadId}
             LIMIT 1
           `;
-            const current = rows[0];
-            if (
-              current === undefined ||
-              current.status !== input.expectedStatus ||
-              current.active_attempt_id !== input.activeAttemptId
-            ) {
-              return {
-                committed: false as const,
-                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-              };
-            }
+              const current = rows[0];
+              if (
+                current === undefined ||
+                current.status !== input.expectedStatus ||
+                current.active_attempt_id !== input.activeAttemptId
+              ) {
+                return {
+                  committed: false as const,
+                  storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                };
+              }
 
-            const normalized = yield* normalizeEvents(
-              input.guardPendingUserInputCancellations === true
-                ? yield* guardUserInputCancellations(input.events)
-                : input.events,
-            );
-            yield* guardSupervisorStarts(normalized, input.effects ?? []);
-            const storedEvents = yield* eventStore.append({
-              ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-              events: normalized,
-            });
-            const outcomes = yield* applyStoredEvents(storedEvents);
-            yield* effectOutbox.enqueue(input.effects ?? []);
-            return { committed: true as const, storedEvents, outcomes };
-          }),
+              const normalized = yield* normalizeEvents(
+                input.guardPendingUserInputCancellations === true
+                  ? yield* guardUserInputCancellations(input.events)
+                  : input.events,
+              );
+              yield* guardSupervisorStarts(
+                sql,
+                normalized,
+                input.effects ?? [],
+                undefined,
+                undefined,
+                { onObservedCustodyHold },
+              );
+              const storedEvents = yield* eventStore.append({
+                ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+                events: normalized,
+              });
+              const outcomes = yield* applyStoredEvents(storedEvents);
+              yield* effectOutbox.enqueue(input.effects ?? []);
+              return { committed: true as const, storedEvents, outcomes };
+            }),
           (result) =>
             Effect.gen(function* () {
               if (!result.committed) return;
@@ -702,11 +777,12 @@ const layerBase: Layer.Layer<
       });
 
       return yield* commitThenPublish(
-        Effect.gen(function* () {
-          const rows = yield* sql<{
-            readonly active_attempt_id: string | null;
-            readonly last_run_ordinal: number | null;
-          }>`
+        (onObservedCustodyHold) =>
+          Effect.gen(function* () {
+            const rows = yield* sql<{
+              readonly active_attempt_id: string | null;
+              readonly last_run_ordinal: number | null;
+            }>`
             SELECT
               json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt_id,
               p.last_run_ordinal
@@ -717,31 +793,33 @@ const layerBase: Layer.Layer<
             WHERE p.provider_thread_id = ${input.providerThreadId}
             LIMIT 1
           `;
-          const current = rows[0];
-          if (
-            current === undefined ||
-            current.active_attempt_id !== input.activeAttemptId ||
-            current.last_run_ordinal !== input.expectedLastRunOrdinal
-          ) {
-            return {
-              committed: false as const,
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-            };
-          }
+            const current = rows[0];
+            if (
+              current === undefined ||
+              current.active_attempt_id !== input.activeAttemptId ||
+              current.last_run_ordinal !== input.expectedLastRunOrdinal
+            ) {
+              return {
+                committed: false as const,
+                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              };
+            }
 
-          const normalized = yield* normalizeEvents(
-            input.guardPendingUserInputCancellations === true
-              ? yield* guardUserInputCancellations(input.events)
-              : input.events,
-          );
-          yield* guardSupervisorStarts(normalized, []);
-          const storedEvents = yield* eventStore.append({
-            ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-            events: normalized,
-          });
-          const outcomes = yield* applyStoredEvents(storedEvents);
-          return { committed: true as const, storedEvents, outcomes };
-        }),
+            const normalized = yield* normalizeEvents(
+              input.guardPendingUserInputCancellations === true
+                ? yield* guardUserInputCancellations(input.events)
+                : input.events,
+            );
+            yield* guardSupervisorStarts(sql, normalized, [], undefined, undefined, {
+              onObservedCustodyHold,
+            });
+            const storedEvents = yield* eventStore.append({
+              ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+              events: normalized,
+            });
+            const outcomes = yield* applyStoredEvents(storedEvents);
+            return { committed: true as const, storedEvents, outcomes };
+          }),
         (result) =>
           result.committed
             ? publishStoredEvents(result.storedEvents, result.outcomes)
@@ -759,26 +837,29 @@ const layerBase: Layer.Layer<
       const expectedJson = yield* ProjectionStore.encodeProviderThreadPayload(input.expected);
 
       return yield* commitThenPublish(
-        Effect.gen(function* () {
-          const rows = yield* sql<{ readonly payload_json: string }>`
+        (onObservedCustodyHold) =>
+          Effect.gen(function* () {
+            const rows = yield* sql<{ readonly payload_json: string }>`
             SELECT payload_json
             FROM orchestration_v2_projection_provider_threads
             WHERE provider_thread_id = ${input.expected.id}
             LIMIT 1
           `;
-          if (rows[0]?.payload_json !== expectedJson) {
-            return {
-              committed: false as const,
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-            };
-          }
+            if (rows[0]?.payload_json !== expectedJson) {
+              return {
+                committed: false as const,
+                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              };
+            }
 
-          const normalized = yield* normalizeEvents(input.events);
-          yield* guardSupervisorStarts(normalized, []);
-          const storedEvents = yield* eventStore.append({ events: normalized });
-          const outcomes = yield* applyStoredEvents(storedEvents);
-          return { committed: true as const, storedEvents, outcomes };
-        }),
+            const normalized = yield* normalizeEvents(input.events);
+            yield* guardSupervisorStarts(sql, normalized, [], undefined, undefined, {
+              onObservedCustodyHold,
+            });
+            const storedEvents = yield* eventStore.append({ events: normalized });
+            const outcomes = yield* applyStoredEvents(storedEvents);
+            return { committed: true as const, storedEvents, outcomes };
+          }),
         (result) =>
           result.committed
             ? publishStoredEvents(result.storedEvents, result.outcomes)
@@ -806,23 +887,42 @@ const layerBase: Layer.Layer<
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
       const result = yield* commitThenPublish(
-        Effect.gen(function* () {
-          const cursorProviderThreadId =
-            input.updateAntigravityCompactionCursorOnlyProviderThreadId;
-          const preparedEvents =
-            cursorProviderThreadId === undefined
-              ? input.events
-              : yield* updateAntigravityCompactionCursorOnly(
-                  input.threadId,
-                  input.events,
-                  cursorProviderThreadId,
-                );
-          if (
-            cursorProviderThreadId !== undefined &&
-            preparedEvents.length === 0 &&
-            input.effects.length === 0
-          ) {
-            const receipt: CommandReceiptStore.CommandReceiptV2 = {
+        (onObservedCustodyHold) =>
+          Effect.gen(function* () {
+            const cursorProviderThreadId =
+              input.updateAntigravityCompactionCursorOnlyProviderThreadId;
+            const preparedEvents =
+              cursorProviderThreadId === undefined
+                ? input.events
+                : yield* updateAntigravityCompactionCursorOnly(
+                    input.threadId,
+                    input.events,
+                    cursorProviderThreadId,
+                  );
+            if (
+              cursorProviderThreadId !== undefined &&
+              preparedEvents.length === 0 &&
+              input.effects.length === 0
+            ) {
+              const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                commandId: input.commandId,
+                threadId: input.threadId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: 0,
+                status: "accepted",
+                error: null,
+              };
+              return {
+                receipt,
+                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                outcomes: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+              };
+            }
+
+            const reserved = yield* commandReceipts.insertIfAbsent({
               commandId: input.commandId,
               threadId: input.threadId,
               commandType: input.commandType,
@@ -830,85 +930,75 @@ const layerBase: Layer.Layer<
               resultSequence: 0,
               status: "accepted",
               error: null,
+            });
+            if (!reserved) {
+              const existing = yield* existingCommandResult(input.commandId);
+              return { ...existing, committed: false as const, cancelledEffectIds: [] };
+            }
+
+            const runId = input.updateDelegatedCompletionOnlyRunId;
+            const normalized = yield* normalizeEvents(
+              runId === undefined
+                ? preparedEvents
+                : yield* updateDelegatedCompletionOnly(preparedEvents, (id) => id === runId),
+              input.commandType === "thread.create" &&
+                input.events.length === 1 &&
+                input.effects.length === 0
+                ? input.commandId
+                : undefined,
+            );
+            yield* guardSupervisorStarts(
+              sql,
+              normalized,
+              input.effects,
+              input.commandType === "message.dispatch" ? input.commandId : undefined,
+              input.commandType === "queue.resume" || input.commandType === "queued-run.start"
+                ? input.threadId
+                : undefined,
+              { onObservedCustodyHold },
+            );
+            const storedEvents = yield* eventStore.append({
+              commandId: input.commandId,
+              events: normalized,
+            });
+            // A Stop that changes nothing can still queue the stop of its delegated tasks.
+            const sequence =
+              storedEvents.at(-1)?.sequence ??
+              (input.effects.length === 0
+                ? undefined
+                : yield* eventStore.latestSequence({ threadId: input.threadId }));
+            if (sequence === undefined) {
+              return yield* Effect.die(
+                new Error(`Command ${input.commandId} produced no orchestration events.`),
+              );
+            }
+            const outcomes = yield* applyStoredEvents(storedEvents);
+            yield* effectOutbox.enqueue(input.effects);
+            const receipt: CommandReceiptStore.CommandReceiptV2 = {
+              commandId: input.commandId,
+              threadId: input.threadId,
+              commandType: input.commandType,
+              acceptedAt: input.acceptedAt,
+              resultSequence: sequence,
+              status: "accepted",
+              error: null,
             };
+            yield* commandReceipts.upsert(receipt);
+            const cancelledEffectIds =
+              input.cancelUnsettledEffects === undefined
+                ? []
+                : yield* effectOutbox.cancelUnsettled({
+                    threadId: input.threadId,
+                    ...input.cancelUnsettledEffects,
+                  });
             return {
               receipt,
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-              outcomes: [],
-              committed: false as const,
-              cancelledEffectIds: [],
+              storedEvents,
+              outcomes,
+              committed: true as const,
+              cancelledEffectIds,
             };
-          }
-
-          const reserved = yield* commandReceipts.insertIfAbsent({
-            commandId: input.commandId,
-            threadId: input.threadId,
-            commandType: input.commandType,
-            acceptedAt: input.acceptedAt,
-            resultSequence: 0,
-            status: "accepted",
-            error: null,
-          });
-          if (!reserved) {
-            const existing = yield* existingCommandResult(input.commandId);
-            return { ...existing, committed: false as const, cancelledEffectIds: [] };
-          }
-
-          const runId = input.updateDelegatedCompletionOnlyRunId;
-          const normalized = yield* normalizeEvents(
-            runId === undefined
-              ? preparedEvents
-              : yield* updateDelegatedCompletionOnly(preparedEvents, (id) => id === runId),
-            input.commandType === "thread.create" &&
-              input.events.length === 1 &&
-              input.effects.length === 0
-              ? input.commandId
-              : undefined,
-          );
-          yield* guardSupervisorStarts(
-            normalized,
-            input.effects,
-            input.commandType === "message.dispatch" ? input.commandId : undefined,
-            input.commandType === "queue.resume" || input.commandType === "queued-run.start"
-              ? input.threadId
-              : undefined,
-          );
-          const storedEvents = yield* eventStore.append({
-            commandId: input.commandId,
-            events: normalized,
-          });
-          // A Stop that changes nothing can still queue the stop of its delegated tasks.
-          const sequence =
-            storedEvents.at(-1)?.sequence ??
-            (input.effects.length === 0
-              ? undefined
-              : yield* eventStore.latestSequence({ threadId: input.threadId }));
-          if (sequence === undefined) {
-            return yield* Effect.die(
-              new Error(`Command ${input.commandId} produced no orchestration events.`),
-            );
-          }
-          const outcomes = yield* applyStoredEvents(storedEvents);
-          yield* effectOutbox.enqueue(input.effects);
-          const receipt: CommandReceiptStore.CommandReceiptV2 = {
-            commandId: input.commandId,
-            threadId: input.threadId,
-            commandType: input.commandType,
-            acceptedAt: input.acceptedAt,
-            resultSequence: sequence,
-            status: "accepted",
-            error: null,
-          };
-          yield* commandReceipts.upsert(receipt);
-          const cancelledEffectIds =
-            input.cancelUnsettledEffects === undefined
-              ? []
-              : yield* effectOutbox.cancelUnsettled({
-                  threadId: input.threadId,
-                  ...input.cancelUnsettledEffects,
-                });
-          return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
-        }),
+          }),
         (result) =>
           Effect.gen(function* () {
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
@@ -965,25 +1055,29 @@ const layerBase: Layer.Layer<
     const commitProjectCommandEffect = Effect.fn("orchestrationV2.EventSink.commitProjectCommand")(
       function* (input: Parameters<EventSinkV2Shape["commitProjectCommand"]>[0]) {
         const result = yield* commitThenPublish(
-          Effect.gen(function* () {
-            const reserved: CommandReceiptStore.ProjectCommandReceiptV2 = {
-              commandId: input.commandId,
-              projectId: input.projectId,
-              commandType: input.commandType,
-              acceptedAt: input.acceptedAt,
-              resultSequence: 0,
-              status: "accepted",
-              error: null,
-            };
-            if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
-              return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
-            }
-            const event = yield* eventStore.appendProjectEvent(input.event);
-            yield* projectStore.apply(event);
-            const receipt = { ...reserved, resultSequence: event.sequence };
-            yield* commandReceipts.upsert(receipt);
-            return { receipt, event };
-          }),
+          () =>
+            Effect.gen(function* () {
+              const reserved: CommandReceiptStore.ProjectCommandReceiptV2 = {
+                commandId: input.commandId,
+                projectId: input.projectId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: 0,
+                status: "accepted",
+                error: null,
+              };
+              if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
+                return {
+                  receipt: yield* existingProjectReceipt(input.commandId),
+                  event: undefined,
+                };
+              }
+              const event = yield* eventStore.appendProjectEvent(input.event);
+              yield* projectStore.apply(event);
+              const receipt = { ...reserved, resultSequence: event.sequence };
+              yield* commandReceipts.upsert(receipt);
+              return { receipt, event };
+            }),
           (result) =>
             result.event === undefined ? Effect.void : eventStore.publishCommitted([result.event]),
         );
