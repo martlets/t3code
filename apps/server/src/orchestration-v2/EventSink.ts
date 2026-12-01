@@ -1,8 +1,10 @@
 import {
   CommandId,
+  type OrchestrationV2AntigravityCompactionCursor,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderThreadJson,
   OrchestrationV2StoredEvent,
   ProviderThreadId,
   RunAttemptId,
@@ -153,6 +155,12 @@ export interface EventSinkV2Shape {
     };
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
+    /**
+     * Re-reads this provider thread inside the write transaction, merges only its
+     * Antigravity compaction cursor monotonically, and drops already-completed
+     * compaction items so reconciliation never overwrites live turn state.
+     */
+    readonly updateAntigravityCompactionCursorOnlyProviderThreadId?: ProviderThreadId;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -411,6 +419,124 @@ const layerBase: Layer.Layer<
         return yield* runOutcomes.prepare(storedEvents);
       });
 
+    const decodeProviderThreadPayload = Schema.decodeUnknownEffect(
+      Schema.fromJsonString(OrchestrationV2ProviderThreadJson),
+    );
+
+    const mergeAntigravityCompactionCursor = (
+      existing: OrchestrationV2AntigravityCompactionCursor | undefined,
+      incoming: OrchestrationV2AntigravityCompactionCursor,
+    ): OrchestrationV2AntigravityCompactionCursor => {
+      if (existing === undefined) {
+        return incoming;
+      }
+      if (existing.lastTerminalStepIndex > incoming.lastTerminalStepIndex) {
+        return existing;
+      }
+      if (incoming.coverageState === "verified") {
+        return {
+          lastTerminalStepIndex: Math.max(
+            existing.lastTerminalStepIndex,
+            incoming.lastTerminalStepIndex,
+          ),
+          coverageState: "verified",
+          lastCheckedAt: incoming.lastCheckedAt,
+        };
+      }
+      if (
+        existing.coverageState === "verified" &&
+        existing.lastTerminalStepIndex === incoming.lastTerminalStepIndex &&
+        existing.lastCheckedAt > incoming.lastCheckedAt
+      ) {
+        return existing;
+      }
+      return {
+        lastTerminalStepIndex: Math.max(
+          existing.lastTerminalStepIndex,
+          incoming.lastTerminalStepIndex,
+        ),
+        coverageState: "unknown",
+        lastCheckedAt: incoming.lastCheckedAt,
+        ...(incoming.reason === undefined ? {} : { reason: incoming.reason }),
+      };
+    };
+
+    const antigravityCompactionCursorChanged = (
+      existing: OrchestrationV2AntigravityCompactionCursor | undefined,
+      merged: OrchestrationV2AntigravityCompactionCursor,
+    ): boolean =>
+      existing === undefined ||
+      existing.lastTerminalStepIndex !== merged.lastTerminalStepIndex ||
+      existing.coverageState !== merged.coverageState ||
+      existing.reason !== merged.reason;
+
+    // The enclosing write or commit span already traces this per-event projection merge.
+    const updateAntigravityCompactionCursorOnly = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      providerThreadId: ProviderThreadId,
+    ) {
+      const mergedEvents: Array<OrchestrationV2DomainEvent> = [];
+      for (const event of events) {
+        if (
+          event.type === "turn-item.updated" &&
+          event.payload.type === "compaction" &&
+          event.payload.status === "completed"
+        ) {
+          const existingItem = yield* projectionStore.getTurnItem({
+            threadId: event.threadId,
+            itemId: event.payload.id,
+          });
+          if (existingItem !== null && existingItem.status === "completed") {
+            continue;
+          }
+          mergedEvents.push(event);
+          continue;
+        }
+        if (event.type === "provider-thread.updated" && event.payload.id === providerThreadId) {
+          const rows = yield* sql<{ readonly payload_json: string }>`
+            SELECT payload_json
+            FROM orchestration_v2_projection_provider_threads
+            WHERE provider_thread_id = ${providerThreadId}
+            LIMIT 1
+          `;
+          const payloadJson = rows[0]?.payload_json;
+          if (payloadJson === undefined) {
+            continue;
+          }
+          const current = yield* decodeProviderThreadPayload(payloadJson);
+          const incomingCursor = event.payload.nativeMetadata?.antigravityCompactionCursor;
+          if (incomingCursor === undefined) {
+            mergedEvents.push(event);
+            continue;
+          }
+          const existingCursor = current.nativeMetadata?.antigravityCompactionCursor;
+          const mergedCursor = mergeAntigravityCompactionCursor(existingCursor, incomingCursor);
+          if (!antigravityCompactionCursorChanged(existingCursor, mergedCursor)) {
+            continue;
+          }
+          const mergedUpdatedAt =
+            DateTime.toEpochMillis(event.payload.updatedAt) >
+            DateTime.toEpochMillis(current.updatedAt)
+              ? event.payload.updatedAt
+              : current.updatedAt;
+          mergedEvents.push({
+            ...event,
+            payload: {
+              ...current,
+              nativeMetadata: {
+                ...current.nativeMetadata,
+                antigravityCompactionCursor: mergedCursor,
+              },
+              updatedAt: mergedUpdatedAt,
+            },
+          });
+          continue;
+        }
+        mergedEvents.push(event);
+      }
+      return mergedEvents;
+    });
+
     // The enclosing write or commit span already traces this per-event projection merge.
     const updateDelegatedCompletionOnly = Effect.fnUntraced(function* (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
@@ -667,6 +793,35 @@ const layerBase: Layer.Layer<
     ) {
       const result = yield* commitThenPublish(
         Effect.gen(function* () {
+          const cursorProviderThreadId =
+            input.updateAntigravityCompactionCursorOnlyProviderThreadId;
+          const preparedEvents =
+            cursorProviderThreadId === undefined
+              ? input.events
+              : yield* updateAntigravityCompactionCursorOnly(input.events, cursorProviderThreadId);
+          if (
+            cursorProviderThreadId !== undefined &&
+            preparedEvents.length === 0 &&
+            input.effects.length === 0
+          ) {
+            const receipt: CommandReceiptStore.CommandReceiptV2 = {
+              commandId: input.commandId,
+              threadId: input.threadId,
+              commandType: input.commandType,
+              acceptedAt: input.acceptedAt,
+              resultSequence: 0,
+              status: "accepted",
+              error: null,
+            };
+            return {
+              receipt,
+              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              outcomes: [],
+              committed: false as const,
+              cancelledEffectIds: [],
+            };
+          }
+
           const reserved = yield* commandReceipts.insertIfAbsent({
             commandId: input.commandId,
             threadId: input.threadId,
@@ -684,8 +839,8 @@ const layerBase: Layer.Layer<
           const runId = input.updateDelegatedCompletionOnlyRunId;
           const normalized = yield* normalizeEvents(
             runId === undefined
-              ? input.events
-              : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+              ? preparedEvents
+              : yield* updateDelegatedCompletionOnly(preparedEvents, (id) => id === runId),
             input.commandType === "thread.create" &&
               input.events.length === 1 &&
               input.effects.length === 0

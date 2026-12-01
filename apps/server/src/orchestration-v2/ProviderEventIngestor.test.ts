@@ -2282,6 +2282,289 @@ layer("ProviderEventIngestorV2", (it) => {
       ),
     ),
   );
+
+  it.effect(
+    "merges partial completed compaction enrichment non-destructively while preserving runId, ordinal, and token counts",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const t1 = DateTime.makeUnsafe(DateTime.toEpochMillis(now));
+        const t2 = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 5_000);
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+
+        const threadEvent = yield* threadCreatedEvent(now);
+        yield* eventSink.write({ events: [threadEvent] });
+
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+        });
+        const itemId = TurnItemId.make("turn-item:compaction-partial-enrichment");
+        const initialRunId = RunId.make("run:compaction-partial-enrichment");
+        const initialNodeId = NodeId.make("node:compaction-partial-enrichment");
+        const initialProviderThreadId = ProviderThreadId.make("provider-thread:compaction-enrich");
+        const initialProviderTurnId = ProviderTurnId.make("provider-turn:compaction-enrich");
+
+        const initialItem: OrchestrationV2TurnItem = {
+          id: itemId,
+          threadId: threadEvent.threadId,
+          runId: initialRunId,
+          nodeId: initialNodeId,
+          providerThreadId: initialProviderThreadId,
+          providerTurnId: initialProviderTurnId,
+          nativeItemRef: {
+            driver: CODEX_DRIVER,
+            nativeId: "compaction-strong-1",
+            strength: "strong",
+          },
+          parentItemId: null,
+          ordinal: 1,
+          type: "compaction",
+          driver: CODEX_DRIVER,
+          status: "completed",
+          title: "Context compacted",
+          beforeTokenCount: 185_000,
+          afterTokenCount: 24_000,
+          startedAt: t1,
+          completedAt: t1,
+          updatedAt: t1,
+        };
+
+        const firstStored = yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: initialItem,
+          },
+        });
+        assert.equal(firstStored.length, 1);
+
+        const storedAfterFirst = yield* projectionStore.getTurnItem({
+          threadId: threadEvent.threadId,
+          itemId,
+        });
+        assert.isNotNull(storedAfterFirst);
+        assert.equal(storedAfterFirst?.type, "compaction");
+        const storedOrdinal = storedAfterFirst!.ordinal;
+
+        // Later partial update adds summary while omitting token counts and supplying runId: null.
+        const partialSummaryItem: OrchestrationV2TurnItem = {
+          id: itemId,
+          threadId: threadEvent.threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: {
+            driver: CODEX_DRIVER,
+            nativeId: "compaction-strong-1",
+            strength: "strong",
+          },
+          parentItemId: null,
+          ordinal: 999,
+          type: "compaction",
+          driver: CODEX_DRIVER,
+          status: "completed",
+          title: null,
+          summary: "Condensed earlier conversation context.",
+          startedAt: null,
+          completedAt: null,
+          updatedAt: t2,
+        };
+
+        const enrichedStored = yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: partialSummaryItem,
+          },
+        });
+        assert.equal(enrichedStored.length, 1);
+
+        const storedAfterEnrich = yield* projectionStore.getTurnItem({
+          threadId: threadEvent.threadId,
+          itemId,
+        });
+        assert.isNotNull(storedAfterEnrich);
+        if (storedAfterEnrich !== null && storedAfterEnrich.type === "compaction") {
+          assert.equal(storedAfterEnrich.summary, "Condensed earlier conversation context.");
+          assert.equal(storedAfterEnrich.runId, initialRunId);
+          assert.equal(storedAfterEnrich.nodeId, initialNodeId);
+          assert.equal(storedAfterEnrich.providerThreadId, initialProviderThreadId);
+          assert.equal(storedAfterEnrich.providerTurnId, initialProviderTurnId);
+          assert.equal(storedAfterEnrich.ordinal, storedOrdinal);
+          assert.equal(storedAfterEnrich.beforeTokenCount, 185_000);
+          assert.equal(storedAfterEnrich.afterTokenCount, 24_000);
+          assert.equal(storedAfterEnrich.title, "Context compacted");
+          assert.equal(
+            storedAfterEnrich.completedAt !== null
+              ? DateTime.toEpochMillis(storedAfterEnrich.completedAt)
+              : null,
+            DateTime.toEpochMillis(t1),
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "accepts timestamp-only completedAt correction on an already-completed strong compaction item while dropping exact duplicates",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const t1 = DateTime.makeUnsafe(DateTime.toEpochMillis(now));
+        const tCorrected = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 12_000);
+        const tDuplicateCheck = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 20_000);
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+
+        const threadEvent = yield* threadCreatedEvent(now);
+        yield* eventSink.write({ events: [threadEvent] });
+
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+        });
+        const itemId = TurnItemId.make("turn-item:compaction-timestamp-correction");
+        const initialRunId = RunId.make("run:compaction-timestamp-correction");
+        const initialNodeId = NodeId.make("node:compaction-timestamp-correction");
+
+        yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: itemId,
+              threadId: threadEvent.threadId,
+              runId: initialRunId,
+              nodeId: initialNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: {
+                driver: CODEX_DRIVER,
+                nativeId: "compaction-ts-1",
+                strength: "strong",
+              },
+              parentItemId: null,
+              ordinal: 1,
+              type: "compaction",
+              driver: CODEX_DRIVER,
+              status: "completed",
+              title: "Context compacted",
+              beforeTokenCount: 160_000,
+              afterTokenCount: 20_000,
+              summary: "Initial summary",
+              startedAt: t1,
+              completedAt: t1,
+              updatedAt: t1,
+            },
+          },
+        });
+
+        // Timestamp-only completedAt correction when existing.completedAt is already non-null.
+        const correctedEvents = yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: itemId,
+              threadId: threadEvent.threadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: {
+                driver: CODEX_DRIVER,
+                nativeId: "compaction-ts-1",
+                strength: "strong",
+              },
+              parentItemId: null,
+              ordinal: 0,
+              type: "compaction",
+              driver: CODEX_DRIVER,
+              status: "completed",
+              title: null,
+              startedAt: null,
+              completedAt: tCorrected,
+              updatedAt: tCorrected,
+            },
+          },
+        });
+        assert.equal(correctedEvents.length, 1);
+
+        const storedAfterCorrection = yield* projectionStore.getTurnItem({
+          threadId: threadEvent.threadId,
+          itemId,
+        });
+        assert.isNotNull(storedAfterCorrection);
+        if (storedAfterCorrection !== null && storedAfterCorrection.type === "compaction") {
+          assert.equal(
+            storedAfterCorrection.completedAt !== null
+              ? DateTime.toEpochMillis(storedAfterCorrection.completedAt)
+              : null,
+            DateTime.toEpochMillis(tCorrected),
+          );
+          assert.equal(storedAfterCorrection.runId, initialRunId);
+          assert.equal(storedAfterCorrection.beforeTokenCount, 160_000);
+          assert.equal(storedAfterCorrection.afterTokenCount, 20_000);
+          assert.equal(storedAfterCorrection.summary, "Initial summary");
+          assert.equal(storedAfterCorrection.title, "Context compacted");
+        }
+
+        // Exact no-op duplicate (same completedAt epoch ms, no new values) MUST still be dropped.
+        const duplicateEvents = yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: itemId,
+              threadId: threadEvent.threadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: {
+                driver: CODEX_DRIVER,
+                nativeId: "compaction-ts-1",
+                strength: "strong",
+              },
+              parentItemId: null,
+              ordinal: 0,
+              type: "compaction",
+              driver: CODEX_DRIVER,
+              status: "completed",
+              title: "Context compacted",
+              beforeTokenCount: 160_000,
+              afterTokenCount: 20_000,
+              summary: "Initial summary",
+              startedAt: null,
+              completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(tCorrected)),
+              updatedAt: tDuplicateCheck,
+            },
+          },
+        });
+        assert.deepEqual(duplicateEvents, []);
+      }),
+  );
 });
 
 const ingestCompletedProviderTurn = (

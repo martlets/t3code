@@ -45,17 +45,63 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
+type CompactionTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>;
+
+const sameDateTime = (a: DateTime.Utc | null, b: DateTime.Utc | null): boolean =>
+  a === b || (a !== null && b !== null && DateTime.toEpochMillis(a) === DateTime.toEpochMillis(b));
+
+const mergeCompletedCompactionItem = (
+  existing: CompactionTurnItem,
+  incoming: CompactionTurnItem,
+): CompactionTurnItem => {
+  const summary = incoming.summary ?? existing.summary;
+  const beforeTokenCount = incoming.beforeTokenCount ?? existing.beforeTokenCount;
+  const afterTokenCount = incoming.afterTokenCount ?? existing.afterTokenCount;
+  const {
+    summary: _existingSummary,
+    beforeTokenCount: _existingBeforeTokenCount,
+    afterTokenCount: _existingAfterTokenCount,
+    ...existingBase
+  } = existing;
+  const {
+    summary: _incomingSummary,
+    beforeTokenCount: _incomingBeforeTokenCount,
+    afterTokenCount: _incomingAfterTokenCount,
+    ...incomingBase
+  } = incoming;
+  return {
+    ...existingBase,
+    ...incomingBase,
+    driver: incoming.driver ?? existing.driver,
+    runId: incoming.runId ?? existing.runId,
+    nodeId: incoming.nodeId ?? existing.nodeId,
+    providerThreadId: incoming.providerThreadId ?? existing.providerThreadId,
+    providerTurnId: incoming.providerTurnId ?? existing.providerTurnId,
+    nativeItemRef: incoming.nativeItemRef ?? existing.nativeItemRef,
+    parentItemId: incoming.parentItemId ?? existing.parentItemId,
+    ordinal: existing.ordinal,
+    title: incoming.title ?? existing.title,
+    startedAt: incoming.startedAt ?? existing.startedAt,
+    completedAt: incoming.completedAt ?? existing.completedAt,
+    ...(summary === undefined ? {} : { summary }),
+    ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
+    ...(afterTokenCount === undefined ? {} : { afterTokenCount }),
+  };
+};
+
 const hasCompactionEnrichment = (
-  existing: Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>,
-  incoming: Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>,
+  existing: CompactionTurnItem,
+  merged: CompactionTurnItem,
 ): boolean =>
-  (incoming.beforeTokenCount !== undefined &&
-    incoming.beforeTokenCount !== existing.beforeTokenCount) ||
-  (incoming.afterTokenCount !== undefined &&
-    incoming.afterTokenCount !== existing.afterTokenCount) ||
-  (incoming.summary !== undefined && incoming.summary !== existing.summary) ||
-  (incoming.title !== null && incoming.title !== existing.title) ||
-  (incoming.completedAt !== null && existing.completedAt === null);
+  merged.beforeTokenCount !== existing.beforeTokenCount ||
+  merged.afterTokenCount !== existing.afterTokenCount ||
+  merged.summary !== existing.summary ||
+  merged.title !== existing.title ||
+  !sameDateTime(existing.completedAt, merged.completedAt) ||
+  merged.runId !== existing.runId ||
+  merged.nodeId !== existing.nodeId ||
+  merged.providerThreadId !== existing.providerThreadId ||
+  merged.providerTurnId !== existing.providerTurnId;
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
   "ProviderEventNormalizeError",
@@ -667,33 +713,35 @@ export const layer: Layer.Layer<
                 }),
               ];
             case "turn_item.updated": {
+              let turnItem = input.event.turnItem;
               if (
-                input.event.turnItem.type === "compaction" &&
-                input.event.turnItem.status === "completed" &&
-                input.event.turnItem.nativeItemRef?.strength === "strong"
+                turnItem.type === "compaction" &&
+                turnItem.status === "completed" &&
+                turnItem.nativeItemRef?.strength === "strong"
               ) {
                 const existing = yield* projections.getTurnItem({
-                  threadId: input.event.turnItem.threadId,
-                  itemId: input.event.turnItem.id,
+                  threadId: turnItem.threadId,
+                  itemId: turnItem.id,
                 });
                 if (
                   existing !== null &&
                   existing.type === "compaction" &&
-                  existing.status === "completed" &&
-                  !hasCompactionEnrichment(existing, input.event.turnItem)
+                  existing.status === "completed"
                 ) {
-                  return [];
+                  const merged = mergeCompletedCompactionItem(existing, turnItem);
+                  if (!hasCompactionEnrichment(existing, merged)) {
+                    return [];
+                  }
+                  turnItem = merged;
                 }
               }
               return [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
-                  threadId: input.event.turnItem.threadId,
-                  payload: boundFileChangeForStorage(
-                    stripUnservedToolOutputImageBytes(input.event.turnItem),
-                  ),
-                  runId: input.event.turnItem.runId,
-                  nodeId: input.event.turnItem.nodeId,
+                  threadId: turnItem.threadId,
+                  payload: boundFileChangeForStorage(stripUnservedToolOutputImageBytes(turnItem)),
+                  runId: turnItem.runId,
+                  nodeId: turnItem.nodeId,
                 }),
               ];
             }

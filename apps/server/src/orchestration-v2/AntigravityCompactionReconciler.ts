@@ -20,7 +20,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import type * as SqlError from "effect/sql/SqlError";
+import * as SqlError from "effect/sql/SqlError";
 
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import {
@@ -37,7 +37,71 @@ const decodeProviderThread = Schema.decodeUnknownEffect(
 
 export const DEFAULT_STARTUP_RECONCILE_BUDGET_MS = 2_000;
 const DEFAULT_STARTUP_BUDGET_HEADROOM_MS = 100;
+const FOREGROUND_COMMIT_BUSY_TIMEOUT_MAX_MS = 100;
+const DEFAULT_APP_DB_BUSY_TIMEOUT_MS = 5_000;
 const PER_THREAD_READ_TIMEOUT_MS = 250;
+
+const isSqliteBusyError = (error: unknown, depth = 0, seen = new Set<unknown>()): boolean => {
+  if (error === null || error === undefined || depth > 8 || seen.has(error)) {
+    return false;
+  }
+  if (typeof error === "string") {
+    const lower = error.toLowerCase();
+    return (
+      lower.includes("sqlite_busy") ||
+      lower.includes("database is locked") ||
+      lower.includes("database table is locked")
+    );
+  }
+  if (typeof error !== "object") {
+    return false;
+  }
+  seen.add(error);
+  if (SqlError.isSqlError(error) && error.reason._tag === "LockTimeoutError") {
+    return true;
+  }
+  const record = error as Record<string, unknown>;
+  if (
+    (typeof record.errcode === "number" && (record.errcode & 0xff) === 5) ||
+    (typeof record.errno === "number" && (record.errno & 0xff) === 5) ||
+    record.code === "SQLITE_BUSY" ||
+    record._tag === "LockTimeoutError"
+  ) {
+    return true;
+  }
+  for (const key of ["message", "errstr", "reason", "cause", "error"]) {
+    if (key in record && isSqliteBusyError(record[key], depth + 1, seen)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const withBoundedBusyTimeout = <A, E, R>(
+  sql: SqlClient.SqlClient,
+  boundedMs: number,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | SqlError.SqlError, R> =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const currentRows = yield* sql.unsafe<{
+        readonly timeout?: number;
+        readonly busy_timeout?: number;
+      }>("PRAGMA busy_timeout;");
+      const rawTimeout = currentRows[0]?.timeout ?? currentRows[0]?.busy_timeout;
+      const originalTimeoutMs =
+        typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 0
+          ? Math.floor(rawTimeout)
+          : DEFAULT_APP_DB_BUSY_TIMEOUT_MS;
+      const clampedMs = Math.max(0, Math.floor(boundedMs));
+      yield* sql.unsafe(`PRAGMA busy_timeout = ${clampedMs};`);
+      return yield* restore(effect).pipe(
+        Effect.ensuring(
+          sql.unsafe(`PRAGMA busy_timeout = ${originalTimeoutMs};`).pipe(Effect.ignore),
+        ),
+      );
+    }),
+  );
 
 const yieldToEventLoop: Effect.Effect<void> = Effect.callback<void>((resume) => {
   const handle = setImmediate(() => {
@@ -72,6 +136,11 @@ interface ReconcilePersistedAntigravityCompactionsInput {
   readonly readCompactions?: typeof readAntigravityCompactions;
 }
 
+interface RootAntigravityThreadRef {
+  readonly thread_id: string;
+  readonly provider_thread_id: string;
+}
+
 interface RootAntigravityThreadRow {
   readonly thread_id: string;
   readonly payload_json: string;
@@ -94,17 +163,10 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
   const startupBudgetMs = input.startupBudgetMs ?? DEFAULT_STARTUP_RECONCILE_BUDGET_MS;
   const foregroundStartMs = nowMs();
 
-  const rows = yield* sql.unsafe<RootAntigravityThreadRow>(
+  const threadRefs = yield* sql.unsafe<RootAntigravityThreadRef>(
     `SELECT
        pt.thread_id,
-       pt.payload_json,
-       (
-         SELECT json_extract(r.payload_json, '$.rootNodeId')
-         FROM orchestration_v2_projection_runs r
-         WHERE r.thread_id = pt.thread_id
-         ORDER BY r.ordinal DESC
-         LIMIT 1
-       ) AS latest_root_node_id
+       pt.provider_thread_id
      FROM orchestration_v2_projection_provider_threads pt
      INNER JOIN orchestration_v2_projection_threads t
        ON t.thread_id = pt.thread_id
@@ -115,10 +177,34 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
      ORDER BY t.updated_at DESC, pt.thread_id ASC`,
   );
 
+  const loadFreshRootThreadRow = (threadRef: RootAntigravityThreadRef) =>
+    sql<RootAntigravityThreadRow>`
+      SELECT
+        pt.thread_id,
+        pt.payload_json,
+        (
+          SELECT json_extract(r.payload_json, '$.rootNodeId')
+          FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id = pt.thread_id
+          ORDER BY r.ordinal DESC
+          LIMIT 1
+        ) AS latest_root_node_id
+      FROM orchestration_v2_projection_provider_threads pt
+      INNER JOIN orchestration_v2_projection_threads t
+        ON t.thread_id = pt.thread_id
+      WHERE pt.provider_thread_id = ${threadRef.provider_thread_id}
+        AND pt.thread_id = ${threadRef.thread_id}
+        AND COALESCE(pt.driver, pt.provider) = 'antigravity'
+        AND pt.owner_node_id IS NULL
+        AND t.deleted_at IS NULL
+        AND t.archived_at IS NULL
+      LIMIT 1
+    `;
+
   const profileDirectoryCache = new Map<string, string>();
 
   const reconcileBatch = Effect.fn("AntigravityCompactionReconciler.reconcileBatch")(function* (
-    batchRows: ReadonlyArray<RootAntigravityThreadRow>,
+    batchRefs: ReadonlyArray<RootAntigravityThreadRef>,
     budgetMs: number,
     batchStartMs: number,
   ): Effect.fn.Return<{
@@ -142,15 +228,18 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
     let budgetExhausted = false;
     let nextIndex = 0;
 
-    for (let index = 0; index < batchRows.length; index += 1) {
+    for (let index = 0; index < batchRefs.length; index += 1) {
       if (hasBudget && remainingEffectiveBudgetMs() <= 0) {
         budgetExhausted = true;
         nextIndex = index;
         break;
       }
 
-      const row = batchRows[index]!;
+      const threadRef = batchRefs[index]!;
       const outcome = yield* Effect.gen(function* () {
+        const freshRows = yield* loadFreshRootThreadRow(threadRef);
+        const row = freshRows[0];
+        if (row === undefined) return "scanned" as const;
         const providerThread = yield* decodeProviderThread(row.payload_json);
         if (providerThread.ownerNodeId !== null) return "scanned" as const;
         const sessionId = providerThread.nativeThreadRef?.nativeId;
@@ -316,7 +405,8 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
           return "scanned" as const;
         }
 
-        if (hasBudget && remainingEffectiveBudgetMs() <= 0) {
+        const remainingBeforeCommit = remainingEffectiveBudgetMs();
+        if (hasBudget && remainingBeforeCommit <= 0) {
           return "deferred" as const;
         }
 
@@ -337,28 +427,61 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
           payload: updatedProviderThread,
         });
 
-        yield* eventSink.commitCommand({
+        const commitEffect = eventSink.commitCommand({
           commandId,
           threadId,
           commandType: "provider-runtime.reconcile",
           acceptedAt: now,
           events,
           effects: [],
+          updateAntigravityCompactionCursorOnlyProviderThreadId: providerThread.id,
         });
-        projectedCompactions += threadProjectedCompactions;
-        if (threadUnknown) unknownThreads += 1;
-        updatedThreads += 1;
+
+        const commitOutcome = hasBudget
+          ? yield* withBoundedBusyTimeout(
+              sql,
+              Math.max(
+                0,
+                Math.min(FOREGROUND_COMMIT_BUSY_TIMEOUT_MAX_MS, Math.floor(remainingBeforeCommit)),
+              ),
+              commitEffect,
+            ).pipe(
+              Effect.map((result) => ({ _tag: "committed" as const, result })),
+              Effect.catchIf(isSqliteBusyError, () =>
+                Effect.succeed({ _tag: "busy-deferred" as const }),
+              ),
+            )
+          : yield* commitEffect.pipe(
+              Effect.map((result) => ({ _tag: "committed" as const, result })),
+            );
+
+        if (commitOutcome._tag === "busy-deferred") {
+          return "deferred" as const;
+        }
+
+        if (commitOutcome.result.committed) {
+          const committedCompactions = commitOutcome.result.storedEvents.filter(
+            (stored) =>
+              stored.event.type === "turn-item.updated" &&
+              stored.event.payload.type === "compaction",
+          ).length;
+          projectedCompactions += Math.min(threadProjectedCompactions, committedCompactions);
+          if (threadUnknown) unknownThreads += 1;
+          updatedThreads += 1;
+        } else if (threadUnknown) {
+          unknownThreads += 1;
+        }
         return "scanned" as const;
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Failed to reconcile persisted Antigravity compactions for thread", {
-            threadId: row.thread_id,
+            threadId: threadRef.thread_id,
             error,
           }).pipe(Effect.as("scanned" as const)),
         ),
         Effect.catchDefect((defect) =>
           Effect.logWarning("Defect reconciling persisted Antigravity compactions for thread", {
-            threadId: row.thread_id,
+            threadId: threadRef.thread_id,
             defect,
           }).pipe(Effect.as("scanned" as const)),
         ),
@@ -373,7 +496,7 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
       scannedThreads += 1;
       nextIndex = index + 1;
 
-      if (index + 1 < batchRows.length) {
+      if (index + 1 < batchRefs.length) {
         if (hasBudget && remainingEffectiveBudgetMs() <= 0) {
           budgetExhausted = true;
           break;
@@ -382,11 +505,11 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
       }
     }
 
-    const deferredThreads = batchRows.length - nextIndex;
+    const deferredThreads = batchRefs.length - nextIndex;
     return {
       nextIndex,
       summary: {
-        totalEligibleThreads: batchRows.length,
+        totalEligibleThreads: batchRefs.length,
         scannedThreads,
         deferredThreads,
         updatedThreads,
@@ -398,14 +521,15 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
     };
   });
 
-  const foreground = yield* reconcileBatch(rows, startupBudgetMs, foregroundStartMs);
-  const remainingRows = foreground.nextIndex < rows.length ? rows.slice(foreground.nextIndex) : [];
+  const foreground = yield* reconcileBatch(threadRefs, startupBudgetMs, foregroundStartMs);
+  const remainingRefs =
+    foreground.nextIndex < threadRefs.length ? threadRefs.slice(foreground.nextIndex) : [];
 
   const continueDeferred: Effect.Effect<AntigravityCompactionReconciliationSummary> | null =
-    remainingRows.length === 0
+    remainingRefs.length === 0
       ? null
       : Effect.suspend(() =>
-          reconcileBatch(remainingRows, Number.POSITIVE_INFINITY, nowMs()).pipe(
+          reconcileBatch(remainingRefs, Number.POSITIVE_INFINITY, nowMs()).pipe(
             Effect.map((result) => result.summary),
           ),
         );

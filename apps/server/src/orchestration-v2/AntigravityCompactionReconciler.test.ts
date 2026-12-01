@@ -1,4 +1,5 @@
 import * as NodeSqlite from "node:sqlite";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -15,6 +16,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderThreadJson,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -25,6 +27,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
@@ -133,11 +136,6 @@ function populateSyntheticConversationDb(
   }
 }
 
-const layerTestDatabase = SqlitePersistence.layerMemory;
-const layerTestStores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
-  Layer.provideMerge(layerTestDatabase),
-);
-const layerTestEventSink = EventSink.layer.pipe(Layer.provideMerge(layerTestStores));
 const layerEmptyInstances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
   // @effect-diagnostics-next-line effectSucceedWithVoid:off
   getInstance: () => Effect.succeed(undefined),
@@ -146,18 +144,24 @@ const layerGit = GitVcsDriver.layer.pipe(
   Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "reconciler-git-" })),
   Layer.provideMerge(NodeServices.layer),
 );
-const layerIngestor = ProviderEventIngestor.layer.pipe(
-  Layer.provideMerge(
-    Layer.mergeAll(
-      layerTestEventSink,
-      IdAllocator.layer,
-      ThreadCommandExecutor.layer,
-      layerGit,
-      layerEmptyInstances,
+const makeLayerTestWithDb = <E, R>(dbLayer: Layer.Layer<SqlClient.SqlClient, E, R>) => {
+  const stores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
+    Layer.provideMerge(dbLayer),
+  );
+  const sink = EventSink.layer.pipe(Layer.provideMerge(stores));
+  return ProviderEventIngestor.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        sink,
+        IdAllocator.layer,
+        ThreadCommandExecutor.layer,
+        layerGit,
+        layerEmptyInstances,
+      ),
     ),
-  ),
-);
-const layerTest = layerIngestor;
+  );
+};
+const layerTest = makeLayerTestWithDb(SqlitePersistence.layerMemory);
 
 const ANTIGRAVITY_DRIVER = ProviderDriverKind.make("antigravity");
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
@@ -1135,6 +1139,468 @@ describe("AntigravityCompactionReconciler", () => {
             threadId: ThreadId.make("thread-ag-healthy-3"),
             itemId: healthyItemId,
           }),
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live(
+    "bounds foreground startup commit strictly under 2000ms during a 2160ms external app-DB write lock and completes cleanly on deferred continuation",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-reconcile-lock-probe-",
+        });
+        const stateDir = path.join(tempRoot, "state");
+        const appDbPath = path.join(tempRoot, "app-state.sqlite");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+
+        const fileDbLayer = makeLayerTestWithDb(
+          SqlitePersistence.layerFromPath(appDbPath).pipe(Layer.provide(NodeServices.layer)),
+        );
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const ids = yield* IdAllocator.IdAllocatorV2;
+          const crypto = yield* Crypto.Crypto;
+
+          const agInstanceId = ProviderInstanceId.make("antigravity-lock-probe");
+          const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+            Effect.provideService(Crypto.Crypto, crypto),
+            Effect.provideService(Path.Path, path),
+          );
+          const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+          yield* fs.makeDirectory(convDir, { recursive: true });
+
+          const now = yield* DateTime.now;
+          const threadEntries = Array.from({ length: 5 }, (_, i) => ({
+            threadId: ThreadId.make(`thread-lock-probe-${i + 1}`),
+            providerThreadId: ProviderThreadId.make(`pt-lock-probe-${i + 1}`),
+            uuid: `30000000-0000-4000-8000-00000000000${i + 1}`,
+            stepIndex: 10 + i,
+            updatedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + (5 - i) * 1_000),
+          }));
+
+          for (const entry of threadEntries) {
+            populateSyntheticConversationDb(path.join(convDir, `${entry.uuid}.db`), [
+              {
+                idx: entry.stepIndex,
+                status: 3,
+                startedMs: 1_770_100_000_000,
+                completedMs: 1_770_100_005_000,
+                uncachedInput: 1_000,
+                cachedInput: 150_000,
+              },
+            ]);
+            const cmdId = CommandId.make(`cmd-seed-lock-${entry.threadId}`);
+            yield* eventSink.commitCommand({
+              commandId: cmdId,
+              threadId: entry.threadId,
+              commandType: "thread.create",
+              acceptedAt: entry.updatedAt,
+              events: [
+                {
+                  id: yield* ids.allocate.event({ threadId: entry.threadId, commandId: cmdId }),
+                  type: "thread.created",
+                  threadId: entry.threadId,
+                  occurredAt: entry.updatedAt,
+                  payload: makeAppThread({
+                    id: entry.threadId,
+                    providerInstanceId: agInstanceId,
+                    activeProviderThreadId: entry.providerThreadId,
+                    now: entry.updatedAt,
+                  }),
+                },
+                {
+                  id: yield* ids.allocate.event({ threadId: entry.threadId, commandId: cmdId }),
+                  type: "provider-thread.updated",
+                  threadId: entry.threadId,
+                  providerInstanceId: agInstanceId,
+                  occurredAt: entry.updatedAt,
+                  payload: makeProviderThread({
+                    id: entry.providerThreadId,
+                    appThreadId: entry.threadId,
+                    providerInstanceId: agInstanceId,
+                    driver: ANTIGRAVITY_DRIVER,
+                    nativeId: entry.uuid,
+                    now: entry.updatedAt,
+                  }),
+                },
+              ],
+              effects: [],
+            });
+          }
+
+          // Warm the off-thread compaction reader worker before holding the external app-DB lock.
+          const warmRes = yield* readAntigravityCompactions({
+            profileDirectory: dirs.profile,
+            sessionId: threadEntries[0]!.uuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(warmRes.state, "ok");
+
+          // Hold a real 2,160 ms SQLite write lock in an external worker on the disposable app DB.
+          const lockWorker = new NodeWorkerThreads.Worker(
+            `
+            const { parentPort, workerData } = require("node:worker_threads");
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync(workerData.dbPath);
+            db.exec("BEGIN IMMEDIATE;");
+            parentPort.postMessage("locked");
+            const sab = new SharedArrayBuffer(4);
+            Atomics.wait(new Int32Array(sab), 0, 0, workerData.holdMs);
+            db.exec("ROLLBACK;");
+            db.close();
+            parentPort.postMessage("released");
+            `,
+            { eval: true, workerData: { dbPath: appDbPath, holdMs: 2_160 } },
+          );
+
+          const lockReleased = new Promise<void>((resolve, reject) => {
+            lockWorker.on("message", (msg) => {
+              if (msg === "released") resolve();
+            });
+            lockWorker.on("error", reject);
+          });
+
+          try {
+            yield* Effect.tryPromise(
+              () =>
+                new Promise<void>((resolve, reject) => {
+                  const onMessage = (msg: unknown) => {
+                    if (msg === "locked") {
+                      lockWorker.off("message", onMessage);
+                      resolve();
+                    }
+                  };
+                  lockWorker.on("message", onMessage);
+                  lockWorker.once("error", reject);
+                }),
+            );
+
+            const wallStart = yield* Clock.currentTimeMillis;
+            const foreground = yield* reconcilePersistedAntigravityCompactions({
+              stateDir,
+              startupBudgetMs: 2_000,
+            });
+            const wallElapsedMs = (yield* Clock.currentTimeMillis) - wallStart;
+
+            // Foreground startup MUST finish strictly under 2,000 ms despite the 2,160 ms app-DB write lock.
+            assert.isAtMost(wallElapsedMs, 1_950);
+            assert.isAtMost(foreground.summary.elapsedMs, 1_950);
+            assert.isTrue(foreground.summary.budgetExhausted);
+            assert.equal(foreground.summary.deferredThreads, 5);
+            assert.isNotNull(foreground.continueDeferred);
+
+            // Original PRAGMA busy_timeout (5000ms) MUST be unconditionally restored.
+            const pragmaRows = yield* sql.unsafe<{ readonly timeout: number }>(
+              "PRAGMA busy_timeout;",
+            );
+            assert.equal(pragmaRows[0]?.timeout, 5_000);
+
+            // Wait for the external 2,160 ms write lock to release, then run deferred continuation.
+            yield* Effect.tryPromise(() => lockReleased);
+
+            const deferred = yield* foreground.continueDeferred!;
+            assert.equal(deferred.scannedThreads, 5);
+            assert.equal(deferred.updatedThreads, 5);
+            assert.equal(deferred.projectedCompactions, 5);
+            assert.equal(deferred.deferredThreads, 0);
+
+            for (const entry of threadEntries) {
+              const itemId = ids.derive.turnItemFromProviderItem({
+                driver: ANTIGRAVITY_DRIVER,
+                nativeItemId: `${entry.uuid}:checkpoint:${entry.stepIndex}`,
+              });
+              assert.isNotNull(
+                yield* projections.getTurnItem({
+                  threadId: entry.threadId,
+                  itemId,
+                }),
+              );
+            }
+          } finally {
+            yield* Effect.tryPromise(() => lockWorker.terminate()).pipe(Effect.ignore);
+          }
+        }).pipe(Effect.provide(fileDbLayer), Effect.scoped);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "preserves live active turn fields (status, lastRunOrdinal) and monotonic cursor advancement when deferred pass runs after a turn starts",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sql = yield* SqlClient.SqlClient;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const crypto = yield* Crypto.Crypto;
+
+        const stateDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-reconcile-deferred-race-",
+        });
+        const agInstanceId = ProviderInstanceId.make("antigravity-deferred-race");
+        const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+          Effect.provideService(Crypto.Crypto, crypto),
+          Effect.provideService(Path.Path, path),
+        );
+        const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(convDir, { recursive: true });
+
+        const uuidFg = "40000000-0000-4000-8000-000000000001";
+        const uuidActiveDeferred = "40000000-0000-4000-8000-000000000002";
+        const uuidCursorAdvanced = "40000000-0000-4000-8000-000000000003";
+
+        populateSyntheticConversationDb(path.join(convDir, `${uuidFg}.db`), [
+          {
+            idx: 4,
+            status: 3,
+            startedMs: 1_770_200_000_000,
+            completedMs: 1_770_200_005_000,
+            uncachedInput: 1_000,
+            cachedInput: 120_000,
+          },
+        ]);
+        populateSyntheticConversationDb(path.join(convDir, `${uuidActiveDeferred}.db`), [
+          {
+            idx: 9,
+            status: 3,
+            startedMs: 1_770_200_010_000,
+            completedMs: 1_770_200_015_000,
+            uncachedInput: 2_000,
+            cachedInput: 160_000,
+          },
+        ]);
+        populateSyntheticConversationDb(path.join(convDir, `${uuidCursorAdvanced}.db`), [
+          {
+            idx: 5,
+            status: 3,
+            startedMs: 1_770_200_020_000,
+            completedMs: 1_770_200_025_000,
+            uncachedInput: 1_500,
+            cachedInput: 140_000,
+          },
+        ]);
+
+        const now = yield* DateTime.now;
+        const seedThread = (
+          threadIdStr: string,
+          ptIdStr: string,
+          uuid: string,
+          updatedAt: DateTime.Utc,
+        ) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(threadIdStr);
+            const ptId = ProviderThreadId.make(ptIdStr);
+            const cmdId = CommandId.make(`cmd-seed-race-${threadIdStr}`);
+            const providerThread = makeProviderThread({
+              id: ptId,
+              appThreadId: threadId,
+              providerInstanceId: agInstanceId,
+              driver: ANTIGRAVITY_DRIVER,
+              nativeId: uuid,
+              now: updatedAt,
+            });
+            yield* eventSink.commitCommand({
+              commandId: cmdId,
+              threadId,
+              commandType: "thread.create",
+              acceptedAt: updatedAt,
+              events: [
+                {
+                  id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+                  type: "thread.created",
+                  threadId,
+                  occurredAt: updatedAt,
+                  payload: makeAppThread({
+                    id: threadId,
+                    providerInstanceId: agInstanceId,
+                    activeProviderThreadId: ptId,
+                    now: updatedAt,
+                  }),
+                },
+                {
+                  id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+                  type: "provider-thread.updated",
+                  threadId,
+                  providerInstanceId: agInstanceId,
+                  occurredAt: updatedAt,
+                  payload: providerThread,
+                },
+              ],
+              effects: [],
+            });
+            return providerThread;
+          });
+
+        const t3 = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 3_000);
+        const t2 = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 2_000);
+        const t1 = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 1_000);
+        const deferredThreadId = ThreadId.make("thread-race-deferred");
+        const advancedThreadId = ThreadId.make("thread-race-advanced");
+        yield* seedThread("thread-race-fg", "pt-race-fg", uuidFg, t3);
+        const deferredPt = yield* seedThread(
+          deferredThreadId,
+          "pt-race-deferred",
+          uuidActiveDeferred,
+          t2,
+        );
+        const advancedPt = yield* seedThread(
+          advancedThreadId,
+          "pt-race-advanced",
+          uuidCursorAdvanced,
+          t1,
+        );
+
+        // Controlled clock: let thread-race-fg complete in foreground, then exhaust budget so
+        // thread-race-deferred and thread-race-advanced are deferred into continueDeferred.
+        let fakeNowMs = 0;
+        let readCount = 0;
+        const foreground = yield* reconcilePersistedAntigravityCompactions({
+          stateDir,
+          startupBudgetMs: 100,
+          nowMs: () => fakeNowMs,
+          yieldBetweenThreads: Effect.sync(() => {
+            fakeNowMs += 200;
+          }),
+          readCompactions: (readInput) => {
+            readCount += 1;
+            return readAntigravityCompactions(readInput);
+          },
+        });
+
+        assert.equal(readCount, 1);
+        assert.equal(foreground.summary.scannedThreads, 1);
+        assert.equal(foreground.summary.deferredThreads, 2);
+        assert.isNotNull(foreground.continueDeferred);
+
+        // BEFORE running the deferred pass, simulate a live turn starting on thread-race-deferred:
+        // sets status = "active", firstRunOrdinal = 1, lastRunOrdinal = 1, and nativeMetadata.title.
+        const turnStartNow = DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 10_000);
+        const turnStartCmdId = CommandId.make("cmd-live-turn-start-deferred");
+        yield* eventSink.commitCommand({
+          commandId: turnStartCmdId,
+          threadId: deferredThreadId,
+          commandType: "provider-runtime.turn-start",
+          acceptedAt: turnStartNow,
+          events: [
+            {
+              id: yield* ids.allocate.event({
+                threadId: deferredThreadId,
+                commandId: turnStartCmdId,
+              }),
+              type: "provider-thread.updated",
+              threadId: deferredThreadId,
+              providerInstanceId: agInstanceId,
+              occurredAt: turnStartNow,
+              payload: {
+                ...deferredPt,
+                status: "active",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                nativeMetadata: {
+                  title: "Live active turn",
+                },
+                updatedAt: turnStartNow,
+              },
+            },
+          ],
+          effects: [],
+        });
+
+        // Also simulate a live turn advancing thread-race-advanced's cursor to step 50 and marking it active.
+        const advancedCmdId = CommandId.make("cmd-live-cursor-advance");
+        yield* eventSink.commitCommand({
+          commandId: advancedCmdId,
+          threadId: advancedThreadId,
+          commandType: "provider-runtime.turn-reconcile",
+          acceptedAt: turnStartNow,
+          events: [
+            {
+              id: yield* ids.allocate.event({
+                threadId: advancedThreadId,
+                commandId: advancedCmdId,
+              }),
+              type: "provider-thread.updated",
+              threadId: advancedThreadId,
+              providerInstanceId: agInstanceId,
+              occurredAt: turnStartNow,
+              payload: {
+                ...advancedPt,
+                status: "active",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 2,
+                nativeMetadata: {
+                  antigravityCompactionCursor: {
+                    lastTerminalStepIndex: 50,
+                    coverageState: "verified",
+                    lastCheckedAt: DateTime.formatIso(turnStartNow),
+                  },
+                },
+                updatedAt: turnStartNow,
+              },
+            },
+          ],
+          effects: [],
+        });
+
+        // Now run the deferred pass.
+        const deferredSummary = yield* foreground.continueDeferred!;
+        assert.equal(deferredSummary.scannedThreads, 2);
+        assert.equal(deferredSummary.deferredThreads, 0);
+
+        const decodePt = Schema.decodeUnknownEffect(
+          Schema.fromJsonString(OrchestrationV2ProviderThreadJson),
+        );
+
+        // Verify thread-race-deferred kept status === "active", lastRunOrdinal === 1, and title,
+        // while cleanly recording the compaction cursor and projecting the compaction item.
+        const deferredRows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = ${deferredPt.id}
+        `;
+        const updatedDeferredPt = yield* decodePt(deferredRows[0]!.payload_json);
+        assert.equal(updatedDeferredPt.status, "active");
+        assert.equal(updatedDeferredPt.firstRunOrdinal, 1);
+        assert.equal(updatedDeferredPt.lastRunOrdinal, 1);
+        assert.equal(updatedDeferredPt.nativeMetadata?.title, "Live active turn");
+        assert.equal(
+          updatedDeferredPt.nativeMetadata?.antigravityCompactionCursor?.coverageState,
+          "verified",
+        );
+        assert.equal(
+          updatedDeferredPt.nativeMetadata?.antigravityCompactionCursor?.lastTerminalStepIndex,
+          9,
+        );
+        const deferredItemId = ids.derive.turnItemFromProviderItem({
+          driver: ANTIGRAVITY_DRIVER,
+          nativeItemId: `${uuidActiveDeferred}:checkpoint:9`,
+        });
+        assert.isNotNull(
+          yield* projections.getTurnItem({
+            threadId: deferredThreadId,
+            itemId: deferredItemId,
+          }),
+        );
+
+        // Verify thread-race-advanced kept status === "active", lastRunOrdinal === 2, and did NOT regress cursor 50.
+        const advancedRows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = ${advancedPt.id}
+        `;
+        const updatedAdvancedPt = yield* decodePt(advancedRows[0]!.payload_json);
+        assert.equal(updatedAdvancedPt.status, "active");
+        assert.equal(updatedAdvancedPt.lastRunOrdinal, 2);
+        assert.equal(
+          updatedAdvancedPt.nativeMetadata?.antigravityCompactionCursor?.lastTerminalStepIndex,
+          50,
         );
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );

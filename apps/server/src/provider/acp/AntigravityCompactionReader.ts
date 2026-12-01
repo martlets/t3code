@@ -285,9 +285,60 @@ parentPort.on("message", ({ id, dbPath, afterStepIndex, cancelFlag }) => {
 });
 `;
 
-const workerPoolSemaphore = Semaphore.makeUnsafe(MAX_CONCURRENT_WORKERS);
 const idleWorkers: Array<NodeWorkerThreads.Worker> = [];
+const activeWorkers = new Set<NodeWorkerThreads.Worker>();
+const terminatingWorkers = new Set<NodeWorkerThreads.Worker>();
+const terminationDrainWaiters = new Set<() => void>();
 let nextWorkerRequestId = 1;
+
+function notifyTerminationDrainIfEmpty(): void {
+  if (terminatingWorkers.size > 0 || terminationDrainWaiters.size === 0) {
+    return;
+  }
+  const waiters = Array.from(terminationDrainWaiters);
+  terminationDrainWaiters.clear();
+  for (const resolve of waiters) {
+    resolve();
+  }
+}
+
+export function waitForAntigravityCompactionWorkersDrained(): Effect.Effect<void> {
+  return Effect.callback<void>((resume) => {
+    if (terminatingWorkers.size === 0) {
+      resume(Effect.void);
+      return;
+    }
+    const onDrained = () => {
+      resume(Effect.void);
+    };
+    terminationDrainWaiters.add(onDrained);
+    return Effect.sync(() => {
+      terminationDrainWaiters.delete(onDrained);
+    });
+  });
+}
+
+export interface AntigravityCompactionWorkerPoolStats {
+  readonly maxWorkers: number;
+  readonly activeWorkers: number;
+  readonly idleWorkers: number;
+  readonly terminatingWorkers: number;
+  readonly totalWorkers: number;
+}
+
+export function getAntigravityCompactionWorkerPoolStats(): AntigravityCompactionWorkerPoolStats {
+  return {
+    maxWorkers: MAX_CONCURRENT_WORKERS,
+    activeWorkers: activeWorkers.size,
+    idleWorkers: idleWorkers.length,
+    terminatingWorkers: terminatingWorkers.size,
+    totalWorkers: idleWorkers.length + activeWorkers.size + terminatingWorkers.size,
+  };
+}
+
+function totalWorkerCount(): number {
+  return idleWorkers.length + activeWorkers.size + terminatingWorkers.size;
+}
 
 function removeIdleWorker(worker: NodeWorkerThreads.Worker): void {
   const index = idleWorkers.indexOf(worker);
@@ -301,6 +352,9 @@ function spawnWorker(): NodeWorkerThreads.Worker {
   worker.unref();
   worker.on("exit", () => {
     removeIdleWorker(worker);
+    activeWorkers.delete(worker);
+    terminatingWorkers.delete(worker);
+    notifyTerminationDrainIfEmpty();
   });
   worker.on("error", () => {
     removeIdleWorker(worker);
@@ -308,168 +362,211 @@ function spawnWorker(): NodeWorkerThreads.Worker {
   return worker;
 }
 
-function releaseIdleWorker(worker: NodeWorkerThreads.Worker): void {
+function terminateTrackedWorker(worker: NodeWorkerThreads.Worker): void {
+  removeIdleWorker(worker);
+  activeWorkers.delete(worker);
+  if (terminatingWorkers.has(worker)) {
+    worker.unref();
+    return;
+  }
+  terminatingWorkers.add(worker);
+  const releaseTerminatingSlot = () => {
+    terminatingWorkers.delete(worker);
+    notifyTerminationDrainIfEmpty();
+  };
+  worker.once("exit", releaseTerminatingSlot);
+  const termination = worker.terminate();
+  // Node 26's worker.terminate() calls ref() internally; immediately unref() after
+  // initiating termination so stalled workers never keep the Node event loop alive on exit.
   worker.unref();
-  if (idleWorkers.length < MAX_IDLE_WORKERS) {
+  void termination.then(releaseTerminatingSlot, releaseTerminatingSlot);
+}
+
+function releaseIdleWorker(worker: NodeWorkerThreads.Worker): void {
+  activeWorkers.delete(worker);
+  worker.unref();
+  if (idleWorkers.length < MAX_IDLE_WORKERS && totalWorkerCount() < MAX_CONCURRENT_WORKERS) {
     idleWorkers.push(worker);
     return;
   }
-  void worker.terminate().catch(() => {});
+  terminateTrackedWorker(worker);
 }
 
-function terminateDetachedWorker(worker: NodeWorkerThreads.Worker): void {
-  removeIdleWorker(worker);
-  worker.unref();
-  void worker.terminate().catch(() => {});
+function acquireWorker(): NodeWorkerThreads.Worker | null {
+  if (activeWorkers.size + terminatingWorkers.size >= MAX_CONCURRENT_WORKERS) {
+    return null;
+  }
+  const recycled = idleWorkers.pop();
+  if (recycled !== undefined) {
+    activeWorkers.add(recycled);
+    return recycled;
+  }
+  if (totalWorkerCount() >= MAX_CONCURRENT_WORKERS) {
+    return null;
+  }
+  const worker = spawnWorker();
+  activeWorkers.add(worker);
+  return worker;
 }
 
 const queryCheckpointRowsOffThread = (
   dbPath: string,
   afterStepIndex: number,
 ): Effect.Effect<ReadonlyArray<RawCheckpointRow>, AntigravityCompactionReaderFailure> =>
-  workerPoolSemaphore.withPermit(
-    Effect.callback<ReadonlyArray<RawCheckpointRow>, AntigravityCompactionReaderFailure>(
-      (resume) => {
-        let worker: NodeWorkerThreads.Worker;
-        try {
-          worker = idleWorkers.pop() ?? spawnWorker();
-        } catch (cause) {
-          resume(
-            Effect.fail(
-              new AntigravityCompactionReaderFailure({
-                reason: classifySqliteFailure(cause),
-                cause,
-              }),
-            ),
-          );
-          return;
-        }
+  Effect.callback<ReadonlyArray<RawCheckpointRow>, AntigravityCompactionReaderFailure>((resume) => {
+    let worker: NodeWorkerThreads.Worker | null;
+    try {
+      worker = acquireWorker();
+    } catch (cause) {
+      resume(
+        Effect.fail(
+          new AntigravityCompactionReaderFailure({
+            reason: classifySqliteFailure(cause),
+            cause,
+          }),
+        ),
+      );
+      return;
+    }
 
-        const requestId = nextWorkerRequestId++;
-        const cancelBuffer = new SharedArrayBuffer(4);
-        const cancelFlag = new Int32Array(cancelBuffer);
-        let settled = false;
+    if (worker === null) {
+      resume(
+        Effect.fail(
+          new AntigravityCompactionReaderFailure({
+            reason: "pool-saturated",
+          }),
+        ),
+      );
+      return;
+    }
 
-        const detachListeners = () => {
-          worker.off("message", onMessage);
-          worker.off("error", onError);
-          worker.off("exit", onExit);
-        };
+    const leasedWorker = worker;
+    const requestId = nextWorkerRequestId++;
+    const cancelBuffer = new SharedArrayBuffer(4);
+    const cancelFlag = new Int32Array(cancelBuffer);
+    let settled = false;
 
-        const onMessage = (reply: CompactionWorkerReply) => {
-          if (reply.id !== requestId || settled) {
-            return;
-          }
-          settled = true;
-          detachListeners();
-          releaseIdleWorker(worker);
-          if ("rows" in reply) {
-            resume(Effect.succeed(reply.rows));
-            return;
-          }
-          if ("corruptRow" in reply && reply.corruptRow) {
-            resume(
-              Effect.fail(
-                new AntigravityCompactionReaderFailure({
-                  reason: "corrupt-step-row",
-                }),
-              ),
-            );
-            return;
-          }
-          if ("cancelled" in reply && reply.cancelled) {
-            resume(
-              Effect.fail(
-                new AntigravityCompactionReaderFailure({
-                  reason: "read-cancelled",
-                }),
-              ),
-            );
-            return;
-          }
-          const errCause = "error" in reply ? reply.error : undefined;
-          resume(
-            Effect.fail(
-              new AntigravityCompactionReaderFailure({
-                reason: classifySqliteFailure(errCause),
-                cause: errCause,
-              }),
-            ),
-          );
-        };
+    const detachListeners = () => {
+      leasedWorker.off("message", onMessage);
+      leasedWorker.off("error", onError);
+      leasedWorker.off("exit", onExit);
+    };
 
-        const onError = (cause: Error) => {
-          if (settled) return;
-          settled = true;
-          detachListeners();
-          terminateDetachedWorker(worker);
-          resume(
-            Effect.fail(
-              new AntigravityCompactionReaderFailure({
-                reason: classifySqliteFailure(cause),
-                cause,
-              }),
-            ),
-          );
-        };
+    const onMessage = (reply: CompactionWorkerReply) => {
+      if (reply.id !== requestId || settled) {
+        return;
+      }
+      settled = true;
+      detachListeners();
+      releaseIdleWorker(leasedWorker);
+      if ("rows" in reply) {
+        resume(Effect.succeed(reply.rows));
+        return;
+      }
+      if ("corruptRow" in reply && reply.corruptRow) {
+        resume(
+          Effect.fail(
+            new AntigravityCompactionReaderFailure({
+              reason: "corrupt-step-row",
+            }),
+          ),
+        );
+        return;
+      }
+      if ("cancelled" in reply && reply.cancelled) {
+        resume(
+          Effect.fail(
+            new AntigravityCompactionReaderFailure({
+              reason: "read-cancelled",
+            }),
+          ),
+        );
+        return;
+      }
+      const errCause = "error" in reply ? reply.error : undefined;
+      resume(
+        Effect.fail(
+          new AntigravityCompactionReaderFailure({
+            reason: classifySqliteFailure(errCause),
+            cause: errCause,
+          }),
+        ),
+      );
+    };
 
-        const onExit = (code: number) => {
-          if (settled) return;
-          settled = true;
-          detachListeners();
-          removeIdleWorker(worker);
-          resume(
-            Effect.fail(
-              new AntigravityCompactionReaderFailure({
-                reason: "sqlite-read-failed",
-                cause: new Error(`Antigravity compaction reader worker exited with code ${code}`),
-              }),
-            ),
-          );
-        };
+    const onError = (cause: Error) => {
+      if (settled) return;
+      settled = true;
+      detachListeners();
+      terminateTrackedWorker(leasedWorker);
+      resume(
+        Effect.fail(
+          new AntigravityCompactionReaderFailure({
+            reason: classifySqliteFailure(cause),
+            cause,
+          }),
+        ),
+      );
+    };
 
-        worker.on("message", onMessage);
-        worker.on("error", onError);
-        worker.on("exit", onExit);
-        worker.ref();
+    const onExit = (code: number) => {
+      if (settled) return;
+      settled = true;
+      detachListeners();
+      removeIdleWorker(leasedWorker);
+      activeWorkers.delete(leasedWorker);
+      terminatingWorkers.delete(leasedWorker);
+      notifyTerminationDrainIfEmpty();
+      resume(
+        Effect.fail(
+          new AntigravityCompactionReaderFailure({
+            reason: "sqlite-read-failed",
+            cause: new Error(`Antigravity compaction reader worker exited with code ${code}`),
+          }),
+        ),
+      );
+    };
 
-        try {
-          const message = {
-            id: requestId,
-            dbPath,
-            afterStepIndex,
-            cancelFlag: cancelBuffer,
-          };
-          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
-          worker.postMessage(message);
-        } catch (cause) {
-          if (!settled) {
-            settled = true;
-            detachListeners();
-            terminateDetachedWorker(worker);
-            resume(
-              Effect.fail(
-                new AntigravityCompactionReaderFailure({
-                  reason: classifySqliteFailure(cause),
-                  cause,
-                }),
-              ),
-            );
-          }
-        }
+    leasedWorker.on("message", onMessage);
+    leasedWorker.on("error", onError);
+    leasedWorker.on("exit", onExit);
+    leasedWorker.ref();
 
-        // On fiber interruption/timeout, detach and terminate the stalled worker immediately
-        // without blocking cancellation on an in-flight synchronous SQLite call.
-        return Effect.sync(() => {
-          if (settled) return;
-          settled = true;
-          Atomics.store(cancelFlag, 0, 1);
-          detachListeners();
-          terminateDetachedWorker(worker);
-        });
-      },
-    ),
-  );
+    try {
+      const message = {
+        id: requestId,
+        dbPath,
+        afterStepIndex,
+        cancelFlag: cancelBuffer,
+      };
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+      leasedWorker.postMessage(message);
+    } catch (cause) {
+      if (!settled) {
+        settled = true;
+        detachListeners();
+        terminateTrackedWorker(leasedWorker);
+        resume(
+          Effect.fail(
+            new AntigravityCompactionReaderFailure({
+              reason: classifySqliteFailure(cause),
+              cause,
+            }),
+          ),
+        );
+      }
+    }
+
+    // On fiber interruption/timeout, detach and initiate termination without releasing
+    // the pool slot until the worker exits or terminate() settles.
+    return Effect.sync(() => {
+      if (settled) return;
+      settled = true;
+      Atomics.store(cancelFlag, 0, 1);
+      detachListeners();
+      terminateTrackedWorker(leasedWorker);
+    });
+  });
 
 const readCheckpointRowsFromFile = Effect.fn("AntigravityCompactionReader.readCheckpointRows")(
   function* (dbPath: string, sessionId: string, afterStepIndex: number) {

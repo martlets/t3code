@@ -14,7 +14,11 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 
 import { fields } from "../Drivers/antigravityProtobuf.ts";
-import { readAntigravityCompactions } from "./AntigravityCompactionReader.ts";
+import {
+  getAntigravityCompactionWorkerPoolStats,
+  readAntigravityCompactions,
+  waitForAntigravityCompactionWorkersDrained,
+} from "./AntigravityCompactionReader.ts";
 
 const VALID_UUID_1 = "11111111-2222-4333-8444-555555555555";
 const VALID_UUID_2 = "aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee";
@@ -666,6 +670,138 @@ describe("AntigravityCompactionReader", () => {
         assert.isAtLeast(eventLoopTicks, 5);
 
         // Replace with a normal multi-page DB (256 checkpoint rows) for the SAME sessionId and verify immediate recovery.
+        yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
+        const recoveryDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(recoveryDb);
+          recoveryDb.exec(`
+            WITH RECURSIVE cnt(x) AS (
+              SELECT 1
+              UNION ALL
+              SELECT x + 1 FROM cnt WHERE x < 256
+            )
+            INSERT INTO steps (idx, step_type, status, metadata, error_details)
+            SELECT x, 23, 3, NULL, NULL FROM cnt;
+          `);
+        } finally {
+          recoveryDb.close();
+        }
+
+        const recovered = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(recovered.state, "ok");
+        if (recovered.state === "ok") {
+          assert.equal(recovered.compactions.length, 256);
+          assert.equal(recovered.nextTerminalStepIndex, 256);
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "enforces hard 4-worker cap across 7 sequential 250ms timeouts on a stalled DB, fails fast on saturation, and recovers cleanly to read 256 rows",
+    () =>
+      Effect.gen(function* () {
+        // Wait for any terminating worker from prior tests to finish exiting so stats start clean.
+        yield* waitForAntigravityCompactionWorkersDrained().pipe(Effect.timeoutOption(10_000));
+
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+
+        // Calibrate a stalled SQLite recursive CTE view to run >= 1,400 ms so all 4 workers
+        // remain terminating simultaneously across 7 sequential 250 ms timeouts.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations = 2_000_000;
+        try {
+          const probeIterations = 250_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 1_600),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        const slowDb = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          slowDb.exec(`
+            CREATE VIEW steps AS
+            WITH RECURSIVE slow(n) AS (
+              SELECT 1
+              UNION ALL
+              SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+            )
+            SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+            FROM (SELECT COUNT(*) FROM slow);
+          `);
+        } finally {
+          slowDb.close();
+        }
+
+        let peakTotalWorkers = 0;
+        let peakTerminatingWorkers = 0;
+        let timedOutCalls = 0;
+        let poolSaturatedCalls = 0;
+
+        for (let attempt = 0; attempt < 7; attempt += 1) {
+          const callStart = yield* Clock.currentTimeMillis;
+          const outcome = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          }).pipe(Effect.timeoutOption(250));
+          const callElapsedMs = (yield* Clock.currentTimeMillis) - callStart;
+
+          const stats = getAntigravityCompactionWorkerPoolStats();
+          peakTotalWorkers = Math.max(peakTotalWorkers, stats.totalWorkers);
+          peakTerminatingWorkers = Math.max(peakTerminatingWorkers, stats.terminatingWorkers);
+
+          assert.isBelow(callElapsedMs, 500);
+          assert.isAtMost(stats.totalWorkers, stats.maxWorkers);
+          assert.isAtMost(stats.terminatingWorkers, stats.maxWorkers);
+
+          if (Option.isNone(outcome)) {
+            timedOutCalls += 1;
+          } else if (
+            outcome.value.state === "unknown" &&
+            outcome.value.reason === "pool-saturated"
+          ) {
+            poolSaturatedCalls += 1;
+          } else {
+            assert.fail(
+              `Expected 250ms timeout or pool-saturated on stalled DB, got ${JSON.stringify(outcome.value)}`,
+            );
+          }
+        }
+
+        // Peak live + terminating workers MUST NEVER exceed MAX_WORKERS (4).
+        assert.isAtMost(peakTotalWorkers, 4);
+        assert.isAtMost(peakTerminatingWorkers, 4);
+        assert.isAtLeast(timedOutCalls, 4);
+        assert.isAtLeast(poolSaturatedCalls, 1);
+
+        // Wait for terminating workers to finish exiting so all pool slots recover cleanly.
+        const drained = yield* waitForAntigravityCompactionWorkersDrained().pipe(
+          Effect.timeoutOption(15_000),
+        );
+        assert.isTrue(Option.isSome(drained));
+        assert.equal(getAntigravityCompactionWorkerPoolStats().terminatingWorkers, 0);
+
+        // Replace with a normal 256-row multi-page DB and verify full recovery.
         yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
         const recoveryDb = new NodeSqlite.DatabaseSync(dbPath);
         try {
