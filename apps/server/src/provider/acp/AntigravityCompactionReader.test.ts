@@ -3176,7 +3176,66 @@ describe("AntigravityCompactionReader", () => {
   );
 
   it.live(
-    "enforces strict maxDirs, maxEntries, and budgetMs sweep caps cleanly without throwing",
+    "aborts the entire sweep with zero deletions when any nested or pool /proc/self/fd identity check fails",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-nested-abort-",
+        });
+        const deadPid = 999_996;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        // Pool A: regular sibling file + nested subdir whose canUseProcSelfFd returns false.
+        const poolA = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-poolA`);
+        const poolASibling = NodePath.join(poolA, "sibling.txt");
+        const poolANestedDir = NodePath.join(poolA, "req-1");
+        const poolANestedFile = NodePath.join(poolANestedDir, "session.db");
+        NodeFS.mkdirSync(poolANestedDir, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(poolASibling, "keep-sibling");
+        NodeFS.writeFileSync(poolANestedFile, "keep-nested");
+
+        // Pool B: completely separate clean stale pool.
+        const poolB = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-poolB`);
+        const poolBNestedDir = NodePath.join(poolB, "req-1");
+        const poolBNestedFile = NodePath.join(poolBNestedDir, "session.db");
+        NodeFS.mkdirSync(poolBNestedDir, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(poolBNestedFile, "keep-poolB");
+
+        const nestedStat = NodeFS.statSync(poolANestedDir);
+        const removedOnNestedFailure = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            canUseProcSelfFd: (_fd, fdStat) =>
+              !(fdStat.dev === nestedStat.dev && fdStat.ino === nestedStat.ino),
+          }),
+        );
+
+        assert.deepEqual(removedOnNestedFailure, []);
+        assert.isTrue(NodeFS.existsSync(poolA));
+        assert.equal(NodeFS.readFileSync(poolASibling, "utf8"), "keep-sibling");
+        assert.isTrue(NodeFS.existsSync(poolANestedDir));
+        assert.equal(NodeFS.readFileSync(poolANestedFile, "utf8"), "keep-nested");
+        assert.isTrue(NodeFS.existsSync(poolB));
+        assert.equal(NodeFS.readFileSync(poolBNestedFile, "utf8"), "keep-poolB");
+
+        // Also verify pool-level /proc/self/fd failure aborts the entire sweep (Pool B stays intact).
+        const poolAStat = NodeFS.statSync(poolA);
+        const removedOnPoolFailure = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            canUseProcSelfFd: (_fd, fdStat) =>
+              !(fdStat.dev === poolAStat.dev && fdStat.ino === poolAStat.ino),
+          }),
+        );
+
+        assert.deepEqual(removedOnPoolFailure, []);
+        assert.equal(NodeFS.readFileSync(poolASibling, "utf8"), "keep-sibling");
+        assert.equal(NodeFS.readFileSync(poolANestedFile, "utf8"), "keep-nested");
+        assert.equal(NodeFS.readFileSync(poolBNestedFile, "utf8"), "keep-poolB");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "enforces cooperative maxDirs, maxRootEntries, maxEntries, and budgetMs sweep caps cleanly without throwing",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -3201,8 +3260,8 @@ describe("AntigravityCompactionReader", () => {
         const remainingMaxDirs = maxDirsPools.filter((dir) => NodeFS.existsSync(dir));
         assert.equal(remainingMaxDirs.length, 3);
 
-        // 2. maxEntries cap: 1 stale pool dir containing 6 files with maxEntries=3 stops early
-        //    after visiting at most 3 entries (1 pool dir + 2 files), leaving >= 4 files and the dir intact.
+        // 2. maxEntries cap on nested files: 1 stale pool dir containing 6 files with maxEntries=3
+        //    aborts pre-verification cleanly with zero deletions (all 6 files and pool remain intact).
         const maxEntriesBase = yield* fs.makeTempDirectoryScoped({
           prefix: "t3-ag-stale-sweep-maxentries-",
         });
@@ -3221,16 +3280,93 @@ describe("AntigravityCompactionReader", () => {
         assert.deepEqual(removedMaxEntries, []);
         assert.isTrue(NodeFS.existsSync(heavyPool));
         const remainingHeavyFiles = heavyFiles.filter((filePath) => NodeFS.existsSync(filePath));
-        assert.equal(remainingHeavyFiles.length, 4);
+        assert.equal(remainingHeavyFiles.length, 6);
 
-        // 3. budgetMs cap:
+        // 3. maxEntries cap on live-PID matching pool dirs:
+        //    a) Default maxEntries (512) with 513 live-PID matching pool dirs performs at most 512 PID checks.
+        const live513Base = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-live513-",
+        });
+        for (let idx = 0; idx < 513; idx += 1) {
+          NodeFS.mkdirSync(NodePath.join(live513Base, `t3-ag-wal-pool-${500_000 + idx}-live`), {
+            mode: 0o700,
+          });
+        }
+        let defaultLivePidChecks = 0;
+        const removedLive513 = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(
+            live513Base,
+            () => {
+              defaultLivePidChecks += 1;
+              return false;
+            },
+            { budgetMs: 5_000 },
+          ),
+        );
+        assert.deepEqual(removedLive513, []);
+        assert.equal(defaultLivePidChecks, 512);
+
+        //    b) Configured maxEntries=5 with 10 live-PID matching pool dirs performs at most 5 PID checks.
+        const live10Base = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-live10-",
+        });
+        for (let idx = 0; idx < 10; idx += 1) {
+          NodeFS.mkdirSync(NodePath.join(live10Base, `t3-ag-wal-pool-${600_000 + idx}-live`), {
+            mode: 0o700,
+          });
+        }
+        let smallLivePidChecks = 0;
+        const removedLive10 = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(
+            live10Base,
+            () => {
+              smallLivePidChecks += 1;
+              return false;
+            },
+            { maxEntries: 5, budgetMs: 5_000 },
+          ),
+        );
+        assert.deepEqual(removedLive10, []);
+        assert.equal(smallLivePidChecks, 5);
+
+        // 4. maxRootEntries cap: stops top-level streaming opendir scan cleanly after at most maxRootEntries.
+        const maxRootBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-maxroot-",
+        });
+        for (let idx = 0; idx < 12; idx += 1) {
+          NodeFS.writeFileSync(NodePath.join(maxRootBase, `unrelated-${idx}.tmp`), "x");
+        }
+        const rootCapPools = Array.from({ length: 12 }, (_, idx) => {
+          const dir = NodePath.join(maxRootBase, `t3-ag-wal-pool-${deadPid}-root${idx}`);
+          NodeFS.mkdirSync(dir, { mode: 0o700 });
+          return dir;
+        });
+        let rootCapPidChecks = 0;
+        const removedRootCap = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(
+            maxRootBase,
+            (pid) => {
+              rootCapPidChecks += 1;
+              return pid === deadPid;
+            },
+            { maxRootEntries: 4, budgetMs: 5_000 },
+          ),
+        );
+        assert.isAtMost(rootCapPidChecks, 4);
+        assert.isAtMost(removedRootCap.length, 4);
+        const remainingRootCapPools = rootCapPools.filter((dir) => NodeFS.existsSync(dir));
+        assert.isAtLeast(remainingRootCapPools.length, 8);
+
+        // 5. budgetMs cap:
         //    a) budgetMs=0 exits immediately with zero removals.
         const budgetBase = yield* fs.makeTempDirectoryScoped({
           prefix: "t3-ag-stale-sweep-budget-",
         });
-        const budgetPools = Array.from({ length: 4 }, (_, idx) => {
+        const budgetPools = Array.from({ length: 3 }, (_, idx) => {
           const dir = NodePath.join(budgetBase, `t3-ag-wal-pool-${deadPid}-budget${idx}`);
-          NodeFS.mkdirSync(dir, { mode: 0o700 });
+          NodeFS.mkdirSync(NodePath.join(dir, "req-1"), { recursive: true, mode: 0o700 });
+          NodeFS.writeFileSync(NodePath.join(dir, "sibling.txt"), `keep-sib-${idx}`);
+          NodeFS.writeFileSync(NodePath.join(dir, "req-1", "session.db"), `keep-db-${idx}`);
           return dir;
         });
         const removedZeroBudget = yield* Effect.promise(() =>
@@ -3239,22 +3375,59 @@ describe("AntigravityCompactionReader", () => {
           }),
         );
         assert.deepEqual(removedZeroBudget, []);
-        assert.equal(budgetPools.filter((dir) => NodeFS.existsSync(dir)).length, 4);
+        assert.equal(budgetPools.filter((dir) => NodeFS.existsSync(dir)).length, 3);
 
-        //    b) Deterministic clock advancing past budgetMs after the 1st pool dir stops cleanly
-        //       with exactly 1 removal and 3 remaining dirs intact.
-        let fakeNowMs = 0;
-        const removedTimedBudget = yield* Effect.promise(() =>
+        //    b) Deterministic clock crossing budgetMs during /proc/self/fd identity verification
+        //       issues ZERO unlinks and ZERO rmdirs (all files and dirs stay intact).
+        let verifyClockMs = 0;
+        let verifyCalls = 0;
+        const removedDuringVerifyBudget = yield* Effect.promise(() =>
           sweepStaleAntigravityCompactionSnapshotDirs(budgetBase, alwaysDead, {
-            budgetMs: 10,
-            nowMs: () => fakeNowMs,
-            beforeFinalRmdir: () => {
-              fakeNowMs = 25;
+            budgetMs: 100,
+            nowMs: () => verifyClockMs,
+            canUseProcSelfFd: () => {
+              verifyCalls += 1;
+              if (verifyCalls >= 2) {
+                verifyClockMs = 150;
+              }
+              return true;
             },
           }),
         );
-        assert.equal(removedTimedBudget.length, 1);
-        assert.equal(budgetPools.filter((dir) => NodeFS.existsSync(dir)).length, 3);
+        assert.deepEqual(removedDuringVerifyBudget, []);
+        for (const [idx, dir] of budgetPools.entries()) {
+          assert.isTrue(NodeFS.existsSync(dir));
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(dir, "sibling.txt"), "utf8"),
+            `keep-sib-${idx}`,
+          );
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(dir, "req-1", "session.db"), "utf8"),
+            `keep-db-${idx}`,
+          );
+        }
+
+        //    c) Deterministic clock crossing budgetMs right before final rmdir issues ZERO rmdirs.
+        const rmdirBudgetBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-budget-rmdir-",
+        });
+        const emptyBudgetPools = Array.from({ length: 3 }, (_, idx) => {
+          const dir = NodePath.join(rmdirBudgetBase, `t3-ag-wal-pool-${deadPid}-empty${idx}`);
+          NodeFS.mkdirSync(dir, { mode: 0o700 });
+          return dir;
+        });
+        let rmdirClockMs = 0;
+        const removedAtFinalRmdirBudget = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(rmdirBudgetBase, alwaysDead, {
+            budgetMs: 10,
+            nowMs: () => rmdirClockMs,
+            beforeFinalRmdir: () => {
+              rmdirClockMs = 25;
+            },
+          }),
+        );
+        assert.deepEqual(removedAtFinalRmdirBudget, []);
+        assert.equal(emptyBudgetPools.filter((dir) => NodeFS.existsSync(dir)).length, 3);
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });
