@@ -226,6 +226,8 @@ const STEP_TYPE_CHECKPOINT = ${STEP_TYPE_CHECKPOINT};
 const COMPACTION_PAGE_ROWS = ${COMPACTION_PAGE_ROWS};
 const MAX_READ_ATTEMPTS = 4;
 const MAX_SNAPSHOT_COPY_RETRIES = 2;
+const SQLITE_LOCK_RANGE_START = 0x40000000n;
+const SQLITE_LOCK_RANGE_END = 0x400001ffn;
 
 function writeReply(reply) {
   try {
@@ -243,9 +245,9 @@ function encodeSqliteUriPath(filePath) {
   return normalized.replace(/%/g, "%25").replace(/\\?/g, "%3F").replace(/#/g, "%23");
 }
 
-function safeStat(filePath) {
+function safeStatBigInt(filePath) {
   try {
-    return fs.statSync(filePath);
+    return fs.statSync(filePath, { bigint: true });
   } catch {
     return null;
   }
@@ -255,28 +257,100 @@ function isEnoentError(error) {
   return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 
-function isWalModeDatabase(dbPath) {
-  let fd;
+function createSqliteBusyError() {
+  return Object.assign(new Error("database is locked"), {
+    code: "ERR_SQLITE_ERROR",
+    errcode: 5,
+    errstr: "database is locked",
+  });
+}
+
+function formatLinuxProcLocksDevIno(stat) {
+  const dev = stat.dev;
+  const major = ((dev & 0x00000000000fff00n) >> 8n) | ((dev & 0xfffff00000000000n) >> 32n);
+  const minor = (dev & 0x00000000000000ffn) | ((dev & 0x00000ffffff00000n) >> 12n);
+  return (
+    major.toString(16).padStart(2, "0") +
+    ":" +
+    minor.toString(16).padStart(2, "0") +
+    ":" +
+    stat.ino.toString(10)
+  );
+}
+
+let procLocksUnavailable = false;
+
+function hasLinuxSqliteWriteLock(dbStat) {
+  if (procLocksUnavailable) {
+    return false;
+  }
+  let locksText;
   try {
-    fd = fs.openSync(dbPath, "r");
-    const header = Buffer.alloc(20);
-    const bytesRead = fs.readSync(fd, header, 0, 20, 0);
-    if (bytesRead < 20) {
-      return false;
+    locksText = fs.readFileSync("/proc/locks", "utf8");
+  } catch (error) {
+    const code = error && error.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      procLocksUnavailable = true;
     }
-    if (header.subarray(0, 16).toString("ascii") !== "SQLite format 3\\0") {
-      return false;
+    return false;
+  }
+  const devIno = formatLinuxProcLocksDevIno(dbStat);
+  if (!locksText.includes(devIno)) {
+    return false;
+  }
+  for (const rawLine of locksText.split("\\n")) {
+    if (!rawLine.includes(devIno)) {
+      continue;
     }
-    return header[18] === 2 || header[19] === 2;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore close error
-      }
+    const fields = rawLine.trim().split(/\\s+/);
+    if (fields.length < 8 || fields[1] === "->") {
+      continue;
+    }
+    const lockType = fields[1];
+    const lockAccess = fields[3];
+    const lockDevIno = fields[5];
+    if (
+      (lockType !== "POSIX" && lockType !== "OFDLCK") ||
+      lockAccess !== "WRITE" ||
+      lockDevIno !== devIno
+    ) {
+      continue;
+    }
+    const startStr = fields[6];
+    const endStr = fields[7];
+    if (!/^\\d+$/.test(startStr)) {
+      continue;
+    }
+    const start = BigInt(startStr);
+    if (start > SQLITE_LOCK_RANGE_END) {
+      continue;
+    }
+    if (endStr === "EOF") {
+      return true;
+    }
+    if (/^\\d+$/.test(endStr) && BigInt(endStr) >= SQLITE_LOCK_RANGE_START) {
+      return true;
     }
   }
+  return false;
+}
+
+function hasActiveRollbackWriteLock(dbPath, dbStat) {
+  const journalStat = safeStatBigInt(dbPath + "-journal");
+  if (journalStat !== null && journalStat.size > 0n) {
+    return true;
+  }
+  return hasLinuxSqliteWriteLock(dbStat);
+}
+
+function statsChanged(before, after) {
+  return (
+    after === null ||
+    after.mtimeNs !== before.mtimeNs ||
+    after.size !== before.size ||
+    after.ino !== before.ino ||
+    after.dev !== before.dev
+  );
 }
 
 function queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout) {
@@ -333,11 +407,11 @@ function queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout) {
   return { kind: "rows", rows: allRows };
 }
 
-function readRowsFromUri(uri, afterStepIndex, setBusyTimeout) {
+function readRowsFromImmutableUri(uri, afterStepIndex) {
   let db;
   try {
     db = new DatabaseSync(uri, { readOnly: true, timeout: 100 });
-    return queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout);
+    return queryRowsFromDatabase(db, afterStepIndex, false);
   } finally {
     if (db !== undefined) {
       try {
@@ -421,9 +495,9 @@ function readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, assignedSnapsh
         cleanSnapshotFiles(tmpDb);
       }
 
-      const dbBefore = fs.statSync(dbPath);
-      const walBefore = safeStat(walPath);
-      if (walBefore === null || walBefore.size === 0) {
+      const dbBefore = fs.statSync(dbPath, { bigint: true });
+      const walBefore = safeStatBigInt(walPath);
+      if (walBefore === null || walBefore.size === 0n) {
         return { kind: "walVanished" };
       }
 
@@ -440,20 +514,17 @@ function readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, assignedSnapsh
       fs.chmodSync(tmpDb, 0o600);
       fs.chmodSync(tmpWal, 0o600);
 
-      const dbAfter = safeStat(dbPath);
-      const walAfter = safeStat(walPath);
-      if (walAfter === null || walAfter.size === 0) {
+      const dbAfter = safeStatBigInt(dbPath);
+      const walAfter = safeStatBigInt(walPath);
+      if (walAfter === null || walAfter.size === 0n) {
         return { kind: "walVanished" };
       }
       if (dbAfter === null) {
         fs.statSync(dbPath);
       }
 
-      const dbChanged =
-        dbAfter !== null &&
-        (dbAfter.mtimeMs !== dbBefore.mtimeMs || dbAfter.size !== dbBefore.size);
-      const walChanged =
-        walAfter.mtimeMs !== walBefore.mtimeMs || walAfter.size !== walBefore.size;
+      const dbChanged = statsChanged(dbBefore, dbAfter);
+      const walChanged = statsChanged(walBefore, walAfter);
       if (!dbChanged && !walChanged) {
         break;
       }
@@ -486,42 +557,51 @@ function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir) {
   const walPath = dbPath + "-wal";
 
   for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt += 1) {
-    const dbStatBefore = fs.statSync(dbPath);
-    const walMode = isWalModeDatabase(dbPath);
+    const dbStatBefore = fs.statSync(dbPath, { bigint: true });
+    const walStat = safeStatBigInt(walPath);
 
-    if (!walMode) {
-      return readRowsFromUri("file://" + encodedPath + "?mode=ro", afterStepIndex, true);
-    }
-
-    const walStat = safeStat(walPath);
-    if (walStat !== null && walStat.size > 0) {
+    if (walStat !== null && walStat.size > 0n) {
       const snapshotOutcome = readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, snapshotDir);
       if (snapshotOutcome.kind === "walVanished") {
         if (attempt + 1 < MAX_READ_ATTEMPTS) {
           continue;
         }
-        return readRowsFromUri("file://" + encodedPath + "?immutable=1", afterStepIndex, false);
+        throw createSqliteBusyError();
       }
       return snapshotOutcome;
+    }
+
+    if (hasActiveRollbackWriteLock(dbPath, dbStatBefore)) {
+      throw createSqliteBusyError();
     }
 
     let outcome;
     let readError = null;
     let hasError = false;
     try {
-      outcome = readRowsFromUri("file://" + encodedPath + "?immutable=1", afterStepIndex, false);
+      outcome = readRowsFromImmutableUri("file://" + encodedPath + "?immutable=1", afterStepIndex);
     } catch (error) {
       readError = error;
       hasError = true;
     }
-    const walAfter = safeStat(walPath);
-    const dbStatAfter = safeStat(dbPath);
-    const concurrentWrite =
-      (walAfter !== null && walAfter.size > 0) ||
-      (dbStatAfter !== null &&
-        (dbStatAfter.mtimeMs !== dbStatBefore.mtimeMs || dbStatAfter.size !== dbStatBefore.size));
-    if (concurrentWrite && attempt + 1 < MAX_READ_ATTEMPTS) {
-      continue;
+
+    const walAfter = safeStatBigInt(walPath);
+    const dbStatAfter = safeStatBigInt(dbPath);
+    const walAppeared = walAfter !== null && walAfter.size > 0n;
+    const dbChanged = statsChanged(dbStatBefore, dbStatAfter);
+    const lockAppeared = dbStatAfter !== null && hasActiveRollbackWriteLock(dbPath, dbStatAfter);
+
+    if (walAppeared || dbChanged || lockAppeared) {
+      if (attempt + 1 < MAX_READ_ATTEMPTS) {
+        continue;
+      }
+      if (lockAppeared) {
+        throw createSqliteBusyError();
+      }
+      if (hasError) {
+        throw readError;
+      }
+      throw createSqliteBusyError();
     }
     if (hasError) {
       throw readError;
@@ -529,7 +609,7 @@ function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir) {
     return outcome;
   }
 
-  return readRowsFromUri("file://" + encodedPath + "?immutable=1", afterStepIndex, false);
+  throw createSqliteBusyError();
 }
 
 function handleRequest(request) {

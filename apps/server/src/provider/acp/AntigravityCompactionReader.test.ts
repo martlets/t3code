@@ -2046,4 +2046,296 @@ describe("AntigravityCompactionReader", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
+
+  it.effect(
+    "eliminates rollback-to-WAL mid-read companion creation and detects BEGIN EXCLUSIVE via /proc/locks without live mode=ro opens",
+    () =>
+      Effect.gen(function* () {
+        const meta10 = makeStepMetadata({
+          createdSec: 1_700_700_010,
+          uncachedInput: 1000,
+        });
+        const meta20 = makeStepMetadata({
+          createdSec: 1_700_700_020,
+          uncachedInput: 2000,
+        });
+        const meta30 = makeStepMetadata({
+          createdSec: 1_700_700_030,
+          uncachedInput: 3000,
+        });
+        const meta40 = makeStepMetadata({
+          createdSec: 1_700_700_040,
+          uncachedInput: 4000,
+        });
+
+        const sha256File = (filePath: string): string =>
+          NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(filePath)).digest("hex");
+
+        const seedRollbackDb = (dbPath: string): void => {
+          const db = new NodeSqlite.DatabaseSync(dbPath);
+          try {
+            createStepsSchema(db);
+            db.exec("PRAGMA journal_mode = DELETE;");
+            const insert = db.prepare(
+              "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, 3, ?)",
+            );
+            insert.run(10, meta10);
+            insert.run(20, meta20);
+            insert.run(30, meta30);
+          } finally {
+            db.close();
+          }
+          const header = NodeFS.readFileSync(dbPath).subarray(0, 20);
+          assert.equal(header[18], 1);
+          assert.equal(header[19], 1);
+        };
+
+        // 1. Direct worker paused right before SQLite opens rollback-journal DB:
+        //    Switch DB to WAL, commit row 40, close writer (only .db on disk).
+        //    Worker returns [10, 20, 30, 40] and creates ZERO -wal/-shm companion files.
+        const closedSwitchFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const closedSwitchDir = NodePath.dirname(closedSwitchFixture.dbPath);
+        seedRollbackDb(closedSwitchFixture.dbPath);
+        assert.deepEqual(NodeFS.readdirSync(closedSwitchDir).sort(), [`${VALID_UUID_1}.db`]);
+
+        const snapDir1 = NodePath.join(
+          NodeOS.tmpdir(),
+          `t3-ag-test-r2w-closed-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+        );
+        let switchedClosed = false;
+        const closedSwitchReply = executeCompactionWorkerRequest(
+          {
+            id: 201,
+            dbPath: closedSwitchFixture.dbPath,
+            afterStepIndex: -1,
+            snapshotDir: snapDir1,
+          },
+          {
+            onBeforeImmutableOpen: () => {
+              if (!switchedClosed) {
+                switchedClosed = true;
+                const writer = new NodeSqlite.DatabaseSync(closedSwitchFixture.dbPath);
+                try {
+                  writer.exec("PRAGMA journal_mode = WAL;");
+                  writer
+                    .prepare(
+                      "INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)",
+                    )
+                    .run(meta40);
+                } finally {
+                  writer.close();
+                }
+                const header = NodeFS.readFileSync(closedSwitchFixture.dbPath).subarray(0, 20);
+                assert.equal(header[18], 2);
+                assert.equal(header[19], 2);
+                assert.deepEqual(NodeFS.readdirSync(closedSwitchDir).sort(), [
+                  `${VALID_UUID_1}.db`,
+                ]);
+              }
+            },
+          },
+        );
+        assert.isTrue(switchedClosed, "expected onBeforeImmutableOpen hook to fire");
+        assert.isTrue("rows" in closedSwitchReply);
+        if ("rows" in closedSwitchReply) {
+          assert.deepEqual(
+            closedSwitchReply.rows.map((r) => r.idx),
+            [10, 20, 30, 40],
+          );
+        }
+        assert.deepEqual(NodeFS.readdirSync(closedSwitchDir).sort(), [`${VALID_UUID_1}.db`]);
+        assert.isFalse(NodeFS.existsSync(snapDir1));
+
+        // 2. Direct worker paused right before SQLite opens rollback-journal DB:
+        //    Switch DB to WAL, commit row 40, keep writer OPEN (-wal non-empty, -shm present).
+        //    Post-read validation detects -wal appeared, retries via snapshotDir, returns [10,20,30,40],
+        //    leaves .db/-wal/-shm bytes 100% immutable, and cleans up snapshotDir.
+        const liveSwitchFixture = yield* makeProfileFixture(VALID_UUID_2);
+        const liveSwitchDir = NodePath.dirname(liveSwitchFixture.dbPath);
+        seedRollbackDb(liveSwitchFixture.dbPath);
+
+        const snapDir2 = NodePath.join(
+          NodeOS.tmpdir(),
+          `t3-ag-test-r2w-live-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+        );
+        const liveWriterRef: { current: NodeSqlite.DatabaseSync | null } = { current: null };
+        let preReadDbHash = "";
+        let preReadWalHash = "";
+        let preReadShmHash = "";
+        try {
+          let switchedLive = false;
+          const liveSwitchReply = executeCompactionWorkerRequest(
+            {
+              id: 202,
+              dbPath: liveSwitchFixture.dbPath,
+              afterStepIndex: -1,
+              snapshotDir: snapDir2,
+            },
+            {
+              onBeforeImmutableOpen: () => {
+                if (!switchedLive) {
+                  switchedLive = true;
+                  const writer = new NodeSqlite.DatabaseSync(liveSwitchFixture.dbPath);
+                  liveWriterRef.current = writer;
+                  writer.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+                  writer
+                    .prepare(
+                      "INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)",
+                    )
+                    .run(meta40);
+                  assert.isAbove(NodeFS.statSync(`${liveSwitchFixture.dbPath}-wal`).size, 0);
+                  preReadDbHash = sha256File(liveSwitchFixture.dbPath);
+                  preReadWalHash = sha256File(`${liveSwitchFixture.dbPath}-wal`);
+                  preReadShmHash = sha256File(`${liveSwitchFixture.dbPath}-shm`);
+                }
+              },
+            },
+          );
+          assert.isTrue(switchedLive);
+          assert.isTrue("rows" in liveSwitchReply);
+          if ("rows" in liveSwitchReply) {
+            assert.deepEqual(
+              liveSwitchReply.rows.map((r) => r.idx),
+              [10, 20, 30, 40],
+            );
+          }
+          assert.equal(sha256File(liveSwitchFixture.dbPath), preReadDbHash);
+          assert.equal(sha256File(`${liveSwitchFixture.dbPath}-wal`), preReadWalHash);
+          assert.equal(sha256File(`${liveSwitchFixture.dbPath}-shm`), preReadShmHash);
+          assert.deepEqual(NodeFS.readdirSync(liveSwitchDir).sort(), [
+            `${VALID_UUID_2}.db`,
+            `${VALID_UUID_2}.db-shm`,
+            `${VALID_UUID_2}.db-wal`,
+          ]);
+          assert.isFalse(NodeFS.existsSync(snapDir2));
+        } finally {
+          liveWriterRef.current?.close();
+        }
+
+        // 3. Source child-process pool paused via SIGSTOP during rollback-to-WAL transition:
+        //    Resuming returns [10, 20, 30, 40] and leaves ONLY <uuid>.db in the directory.
+        const poolSwitchUuid = "eeeeeeee-ffff-4aaa-8bbb-333333333333";
+        const poolSwitchFixture = yield* makeProfileFixture(poolSwitchUuid);
+        const poolSwitchDir = NodePath.dirname(poolSwitchFixture.dbPath);
+        seedRollbackDb(poolSwitchFixture.dbPath);
+
+        // Warm one worker so we have a live PID to pause deterministically.
+        const warmUuid = "ffffffff-aaaa-4bbb-8ccc-444444444444";
+        const warmFixture = yield* makeProfileFixture(warmUuid);
+        seedRollbackDb(warmFixture.dbPath);
+        yield* readAntigravityCompactions({
+          profileDirectory: warmFixture.profileDir,
+          sessionId: warmUuid,
+          afterStepIndex: -1,
+        });
+
+        const trySignalPid = (pid: number, signal: NodeJS.Signals): boolean => {
+          try {
+            process.kill(pid, signal);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        const tryRollbackAndClose = (db: NodeSqlite.DatabaseSync): void => {
+          try {
+            db.exec("ROLLBACK;");
+          } catch {
+            // already rolled back
+          }
+          db.close();
+        };
+
+        const pausedPids: Array<number> = [];
+        try {
+          const fiber = yield* Effect.forkChild(
+            readAntigravityCompactions({
+              profileDirectory: poolSwitchFixture.profileDir,
+              sessionId: poolSwitchUuid,
+              afterStepIndex: -1,
+            }),
+          );
+          for (const pid of getAntigravityCompactionWorkerPoolStats().workerPids) {
+            if (trySignalPid(pid, "SIGSTOP")) {
+              pausedPids.push(pid);
+            }
+          }
+          const switcher = new NodeSqlite.DatabaseSync(poolSwitchFixture.dbPath);
+          try {
+            switcher.exec("PRAGMA journal_mode = WAL;");
+            switcher
+              .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)")
+              .run(meta40);
+          } finally {
+            switcher.close();
+          }
+          assert.deepEqual(NodeFS.readdirSync(poolSwitchDir).sort(), [`${poolSwitchUuid}.db`]);
+          for (const pid of pausedPids.splice(0)) {
+            trySignalPid(pid, "SIGCONT");
+          }
+          const poolRes = yield* Fiber.join(fiber);
+          assert.equal(poolRes.state, "ok");
+          if (poolRes.state === "ok") {
+            assert.deepEqual(
+              poolRes.compactions.map((c) => c.stepIndex),
+              [10, 20, 30, 40],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(poolSwitchDir).sort(), [`${poolSwitchUuid}.db`]);
+        } finally {
+          for (const pid of pausedPids) {
+            trySignalPid(pid, "SIGCONT");
+          }
+        }
+
+        // 4. BEGIN EXCLUSIVE on rollback-journal DB WITHOUT any write (so NO -journal file exists!)
+        //    proves Linux /proc/locks detection returns sqlite-busy with ZERO companion files.
+        const lockUuid = "12121212-3434-4565-8787-909090909090";
+        const lockFixture = yield* makeProfileFixture(lockUuid);
+        const lockDir = NodePath.dirname(lockFixture.dbPath);
+        seedRollbackDb(lockFixture.dbPath);
+
+        const locker = new NodeSqlite.DatabaseSync(lockFixture.dbPath);
+        try {
+          locker.exec("BEGIN EXCLUSIVE;");
+          // No INSERT yet -> NO -journal file on disk; only POSIX WRITE lock in /proc/locks.
+          assert.deepEqual(NodeFS.readdirSync(lockDir).sort(), [`${lockUuid}.db`]);
+
+          const poolLocked = yield* readAntigravityCompactions({
+            profileDirectory: lockFixture.profileDir,
+            sessionId: lockUuid,
+            afterStepIndex: -1,
+          });
+          assert.deepEqual(poolLocked, { state: "unknown", reason: "sqlite-busy" });
+
+          const workerLocked = executeCompactionWorkerRequest({
+            id: 203,
+            dbPath: lockFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("error" in workerLocked);
+          if ("error" in workerLocked) {
+            assert.equal(workerLocked.error.errcode, 5);
+          }
+          assert.deepEqual(NodeFS.readdirSync(lockDir).sort(), [`${lockUuid}.db`]);
+
+          locker.exec("ROLLBACK;");
+          const unlocked = yield* readAntigravityCompactions({
+            profileDirectory: lockFixture.profileDir,
+            sessionId: lockUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(unlocked.state, "ok");
+          if (unlocked.state === "ok") {
+            assert.deepEqual(
+              unlocked.compactions.map((c) => c.stepIndex),
+              [10, 20, 30],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(lockDir).sort(), [`${lockUuid}.db`]);
+        } finally {
+          tryRollbackAndClose(locker);
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
 });

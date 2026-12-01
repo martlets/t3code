@@ -10,6 +10,8 @@ const STEP_TYPE_CHECKPOINT = 23;
 const COMPACTION_PAGE_ROWS = 128;
 const MAX_READ_ATTEMPTS = 4;
 const MAX_SNAPSHOT_COPY_RETRIES = 2;
+const SQLITE_LOCK_RANGE_START = 0x40000000n;
+const SQLITE_LOCK_RANGE_END = 0x400001ffn;
 
 export interface CompactionWorkerRequest {
   readonly id: number;
@@ -49,6 +51,7 @@ type SnapshotReadOutcome = QueryRowsOutcome | { readonly kind: "walVanished" };
 interface CompactionWorkerReadHooks {
   readonly onBeforeWalSnapshot?: () => void;
   readonly onBetweenDbAndWalCopy?: () => void;
+  readonly onBeforeImmutableOpen?: () => void;
 }
 
 function encodeSqliteUriPath(filePath: string): string {
@@ -59,9 +62,9 @@ function encodeSqliteUriPath(filePath: string): string {
   return normalized.replace(/%/g, "%25").replace(/\?/g, "%3F").replace(/#/g, "%23");
 }
 
-function safeStat(filePath: string): NodeFS.Stats | null {
+function safeStatBigInt(filePath: string): NodeFS.BigIntStats | null {
   try {
-    return NodeFS.statSync(filePath);
+    return NodeFS.statSync(filePath, { bigint: true });
   } catch {
     return null;
   }
@@ -75,28 +78,103 @@ function isEnoentError(error: unknown): boolean {
   );
 }
 
-function isWalModeDatabase(dbPath: string): boolean {
-  let fd: number | undefined;
+function createSqliteBusyError(): Error & {
+  readonly code: string;
+  readonly errcode: number;
+  readonly errstr: string;
+} {
+  return Object.assign(new Error("database is locked"), {
+    code: "ERR_SQLITE_ERROR",
+    errcode: 5,
+    errstr: "database is locked",
+  });
+}
+
+function formatLinuxProcLocksDevIno(stat: NodeFS.BigIntStats): string {
+  const dev = stat.dev;
+  const major = ((dev & 0x00000000000fff00n) >> 8n) | ((dev & 0xfffff00000000000n) >> 32n);
+  const minor = (dev & 0x00000000000000ffn) | ((dev & 0x00000ffffff00000n) >> 12n);
+  return `${major.toString(16).padStart(2, "0")}:${minor.toString(16).padStart(2, "0")}:${stat.ino.toString(10)}`;
+}
+
+let procLocksUnavailable = false;
+
+function hasLinuxSqliteWriteLock(dbStat: NodeFS.BigIntStats): boolean {
+  if (procLocksUnavailable) {
+    return false;
+  }
+  let locksText: string;
   try {
-    fd = NodeFS.openSync(dbPath, "r");
-    const header = Buffer.alloc(20);
-    const bytesRead = NodeFS.readSync(fd, header, 0, 20, 0);
-    if (bytesRead < 20) {
-      return false;
+    locksText = NodeFS.readFileSync("/proc/locks", "utf8");
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null
+        ? (error as { readonly code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      procLocksUnavailable = true;
     }
-    if (header.subarray(0, 16).toString("ascii") !== "SQLite format 3\0") {
-      return false;
+    return false;
+  }
+  const devIno = formatLinuxProcLocksDevIno(dbStat);
+  if (!locksText.includes(devIno)) {
+    return false;
+  }
+  for (const rawLine of locksText.split("\n")) {
+    if (!rawLine.includes(devIno)) {
+      continue;
     }
-    return header[18] === 2 || header[19] === 2;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        NodeFS.closeSync(fd);
-      } catch {
-        // ignore close error
-      }
+    const fields = rawLine.trim().split(/\s+/);
+    // Format: "<n>: <type> <mode> <access> <pid> <major:minor:ino> <start> <end>"
+    // Blocked waiters have "->" at fields[1]; skip non-held locks.
+    if (fields.length < 8 || fields[1] === "->") {
+      continue;
+    }
+    const lockType = fields[1];
+    const lockAccess = fields[3];
+    const lockDevIno = fields[5];
+    if (
+      (lockType !== "POSIX" && lockType !== "OFDLCK") ||
+      lockAccess !== "WRITE" ||
+      lockDevIno !== devIno
+    ) {
+      continue;
+    }
+    const startStr = fields[6]!;
+    const endStr = fields[7]!;
+    if (!/^\d+$/.test(startStr)) {
+      continue;
+    }
+    const start = BigInt(startStr);
+    if (start > SQLITE_LOCK_RANGE_END) {
+      continue;
+    }
+    if (endStr === "EOF") {
+      return true;
+    }
+    if (/^\d+$/.test(endStr) && BigInt(endStr) >= SQLITE_LOCK_RANGE_START) {
+      return true;
     }
   }
+  return false;
+}
+
+function hasActiveRollbackWriteLock(dbPath: string, dbStat: NodeFS.BigIntStats): boolean {
+  const journalStat = safeStatBigInt(`${dbPath}-journal`);
+  if (journalStat !== null && journalStat.size > 0n) {
+    return true;
+  }
+  return hasLinuxSqliteWriteLock(dbStat);
+}
+
+function statsChanged(before: NodeFS.BigIntStats, after: NodeFS.BigIntStats | null): boolean {
+  return (
+    after === null ||
+    after.mtimeNs !== before.mtimeNs ||
+    after.size !== before.size ||
+    after.ino !== before.ino ||
+    after.dev !== before.dev
+  );
 }
 
 function queryRowsFromDatabase(
@@ -162,15 +240,11 @@ function queryRowsFromDatabase(
   return { kind: "rows", rows: allRows };
 }
 
-function readRowsFromUri(
-  uri: string,
-  afterStepIndex: number,
-  setBusyTimeout: boolean,
-): QueryRowsOutcome {
+function readRowsFromImmutableUri(uri: string, afterStepIndex: number): QueryRowsOutcome {
   let db: NodeSqlite.DatabaseSync | undefined;
   try {
     db = new NodeSqlite.DatabaseSync(uri, { readOnly: true, timeout: 100 });
-    return queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout);
+    return queryRowsFromDatabase(db, afterStepIndex, false);
   } finally {
     if (db !== undefined) {
       try {
@@ -269,9 +343,9 @@ function readRowsFromWalSnapshot(
       }
 
       // Let ENOENT on dbPath propagate directly as db-not-found.
-      const dbBefore = NodeFS.statSync(dbPath);
-      const walBefore = safeStat(walPath);
-      if (walBefore === null || walBefore.size === 0) {
+      const dbBefore = NodeFS.statSync(dbPath, { bigint: true });
+      const walBefore = safeStatBigInt(walPath);
+      if (walBefore === null || walBefore.size === 0n) {
         return { kind: "walVanished" };
       }
 
@@ -289,19 +363,17 @@ function readRowsFromWalSnapshot(
       NodeFS.chmodSync(tmpDb, 0o600);
       NodeFS.chmodSync(tmpWal, 0o600);
 
-      const dbAfter = safeStat(dbPath);
-      const walAfter = safeStat(walPath);
-      if (walAfter === null || walAfter.size === 0) {
+      const dbAfter = safeStatBigInt(dbPath);
+      const walAfter = safeStatBigInt(walPath);
+      if (walAfter === null || walAfter.size === 0n) {
         return { kind: "walVanished" };
       }
       if (dbAfter === null) {
         NodeFS.statSync(dbPath);
       }
 
-      const dbChanged =
-        dbAfter !== null &&
-        (dbAfter.mtimeMs !== dbBefore.mtimeMs || dbAfter.size !== dbBefore.size);
-      const walChanged = walAfter.mtimeMs !== walBefore.mtimeMs || walAfter.size !== walBefore.size;
+      const dbChanged = statsChanged(dbBefore, dbAfter);
+      const walChanged = statsChanged(walBefore, walAfter);
       if (!dbChanged && !walChanged) {
         break;
       }
@@ -340,19 +412,14 @@ function readCheckpointRowsNoDirMutation(
 
   for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt += 1) {
     // Let ENOENT propagate as db-not-found without invoking SQLite.
-    const dbStatBefore = NodeFS.statSync(dbPath);
-    const walMode = isWalModeDatabase(dbPath);
+    const dbStatBefore = NodeFS.statSync(dbPath, { bigint: true });
+    const walStat = safeStatBigInt(walPath);
 
-    if (!walMode) {
-      // Rollback-journal or non-SQLite file: mode=ro never creates -wal/-shm and respects SQLite locks.
-      return readRowsFromUri(`file://${encodedPath}?mode=ro`, afterStepIndex, true);
-    }
-
-    const walStat = safeStat(walPath);
-    if (walStat !== null && walStat.size > 0) {
-      // WAL DB with non-empty -wal (whether -shm exists or not):
-      // NEVER open the live DB directly with ?mode=ro so we eliminate both mid-read writer-close
-      // companion recreation and live -shm byte mutations while keeping 100% WAL visibility.
+    if (walStat !== null && walStat.size > 0n) {
+      // Non-empty -wal present (whether -shm exists or not):
+      // NEVER open the live DB directly via SQLite without ?immutable=1 so we eliminate both
+      // mid-read writer-close companion recreation and live -shm byte mutations while keeping
+      // 100% WAL visibility via the private 0700 snapshot copy.
       hooks?.onBeforeWalSnapshot?.();
       const snapshotOutcome = readRowsFromWalSnapshot(
         dbPath,
@@ -365,31 +432,50 @@ function readCheckpointRowsNoDirMutation(
         if (attempt + 1 < MAX_READ_ATTEMPTS) {
           continue;
         }
-        return readRowsFromUri(`file://${encodedPath}?immutable=1`, afterStepIndex, false);
+        throw createSqliteBusyError();
       }
       return snapshotOutcome;
     }
 
-    // WAL DB with no non-empty -wal (-wal missing or size === 0):
-    // ?immutable=1 guarantees SQLite never creates -wal/-shm, never touches -shm bytes,
-    // works even in 0500 read-only directories, and runs in < 1 ms.
+    // No non-empty -wal (-wal missing or size === 0):
+    // Check for an active rollback-journal write/exclusive lock read-only via -journal and Linux
+    // /proc/locks instead of ever opening live dbPath with ?mode=ro (which would issue
+    // O_RDWR|O_CREAT for -wal/-shm if the DB switched from rollback-journal to WAL mode).
+    if (hasActiveRollbackWriteLock(dbPath, dbStatBefore)) {
+      throw createSqliteBusyError();
+    }
+
+    // Open strictly with ?immutable=1 so SQLite NEVER creates -wal/-shm, NEVER touches -shm bytes,
+    // works even in 0500 read-only directories, and remains safe even if the DB switches from
+    // rollback-journal mode to WAL mode at the exact nanosecond before DatabaseSync().
+    hooks?.onBeforeImmutableOpen?.();
     let outcome: QueryRowsOutcome | undefined;
     let readError: unknown = null;
     let hasError = false;
     try {
-      outcome = readRowsFromUri(`file://${encodedPath}?immutable=1`, afterStepIndex, false);
+      outcome = readRowsFromImmutableUri(`file://${encodedPath}?immutable=1`, afterStepIndex);
     } catch (error) {
       readError = error;
       hasError = true;
     }
-    const walAfter = safeStat(walPath);
-    const dbStatAfter = safeStat(dbPath);
-    const concurrentWrite =
-      (walAfter !== null && walAfter.size > 0) ||
-      (dbStatAfter !== null &&
-        (dbStatAfter.mtimeMs !== dbStatBefore.mtimeMs || dbStatAfter.size !== dbStatBefore.size));
-    if (concurrentWrite && attempt + 1 < MAX_READ_ATTEMPTS) {
-      continue;
+
+    const walAfter = safeStatBigInt(walPath);
+    const dbStatAfter = safeStatBigInt(dbPath);
+    const walAppeared = walAfter !== null && walAfter.size > 0n;
+    const dbChanged = statsChanged(dbStatBefore, dbStatAfter);
+    const lockAppeared = dbStatAfter !== null && hasActiveRollbackWriteLock(dbPath, dbStatAfter);
+
+    if (walAppeared || dbChanged || lockAppeared) {
+      if (attempt + 1 < MAX_READ_ATTEMPTS) {
+        continue;
+      }
+      if (lockAppeared) {
+        throw createSqliteBusyError();
+      }
+      if (hasError) {
+        throw readError;
+      }
+      throw createSqliteBusyError();
     }
     if (hasError) {
       throw readError;
@@ -397,7 +483,7 @@ function readCheckpointRowsNoDirMutation(
     return outcome!;
   }
 
-  return readRowsFromUri(`file://${encodedPath}?immutable=1`, afterStepIndex, false);
+  throw createSqliteBusyError();
 }
 
 export function executeCompactionWorkerRequest(
