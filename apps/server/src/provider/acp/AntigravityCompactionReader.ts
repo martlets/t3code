@@ -1,7 +1,12 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Isolated child-process reader enables instant SIGKILL cancellation on stalled SQLite queries.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Private parent-owned snapshot directory nonce prevents /tmp collisions.
+import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Synchronous snapshot cleanup on child exit and process exit guarantees zero leaked temp DB copies.
+import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Direct read-only lstat avoids Effect FileSystem overhead and keeps symlink checks exact.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Path join for profile-local conversation DB path without requiring Path service.
 import * as NodePath from "node:path";
 import * as NodeSea from "node:sea";
@@ -219,7 +224,8 @@ const { DatabaseSync } = require("node:sqlite");
 
 const STEP_TYPE_CHECKPOINT = ${STEP_TYPE_CHECKPOINT};
 const COMPACTION_PAGE_ROWS = ${COMPACTION_PAGE_ROWS};
-const MAX_READ_ATTEMPTS = 3;
+const MAX_READ_ATTEMPTS = 4;
+const MAX_SNAPSHOT_COPY_RETRIES = 2;
 
 function writeReply(reply) {
   try {
@@ -243,6 +249,10 @@ function safeStat(filePath) {
   } catch {
     return null;
   }
+}
+
+function isEnoentError(error) {
+  return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 
 function isWalModeDatabase(dbPath) {
@@ -269,20 +279,6 @@ function isWalModeDatabase(dbPath) {
   }
 }
 
-function isReadOnlyOpenError(error) {
-  if (typeof error !== "object" || error === null) {
-    return false;
-  }
-  if (typeof error.errcode === "number") {
-    const base = error.errcode & 0xff;
-    if (base === 8 || base === 14) {
-      return true;
-    }
-  }
-  const text = (String(error.errstr || "") + " " + String(error.message || "")).toLowerCase();
-  return text.includes("readonly") || text.includes("unable to open");
-}
-
 function queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout) {
   db.exec(
     setBusyTimeout
@@ -299,8 +295,7 @@ function queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout) {
     if (rows.length === 0) {
       break;
     }
-    for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i];
+    for (const row of rows) {
       const idx = typeof row.idx === "bigint" ? Number(row.idx) : row.idx;
       const status = typeof row.status === "bigint" ? Number(row.status) : row.status;
       const metadataKind =
@@ -354,13 +349,116 @@ function readRowsFromUri(uri, afterStepIndex, setBusyTimeout) {
   }
 }
 
-function readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-ag-wal-"));
+function ensureSnapshotDirectory(assignedSnapshotDir) {
+  const parentDir = path.dirname(assignedSnapshotDir);
+  const resolvedTmp = path.resolve(os.tmpdir());
+  if (parentDir !== assignedSnapshotDir && path.resolve(parentDir) !== resolvedTmp) {
+    let createdParent = false;
+    try {
+      fs.mkdirSync(parentDir, { mode: 0o700 });
+      createdParent = true;
+    } catch (error) {
+      const code = error && error.code;
+      if (code === "EEXIST") {
+        const parentStat = fs.lstatSync(parentDir);
+        if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+          throw new Error("Refusing non-directory snapshot parent: " + parentDir);
+        }
+      } else if (code === "ENOENT") {
+        fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+        createdParent = true;
+      } else {
+        throw error;
+      }
+    }
+    if (createdParent) {
+      fs.chmodSync(parentDir, 0o700);
+    }
+  }
+
   try {
-    fs.chmodSync(tmpDir, 0o700);
-    const tmpDb = path.join(tmpDir, "session.db");
-    fs.copyFileSync(dbPath, tmpDb);
-    fs.copyFileSync(walPath, tmpDb + "-wal");
+    fs.mkdirSync(assignedSnapshotDir, { mode: 0o700 });
+  } catch (error) {
+    const code = error && error.code;
+    if (code === "EEXIST") {
+      const stat = fs.lstatSync(assignedSnapshotDir);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        throw new Error("Refusing non-directory snapshot path: " + assignedSnapshotDir);
+      }
+    } else {
+      throw error;
+    }
+  }
+  fs.chmodSync(assignedSnapshotDir, 0o700);
+}
+
+function cleanSnapshotFiles(tmpDb) {
+  for (const filePath of [tmpDb, tmpDb + "-wal", tmpDb + "-shm"]) {
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      // ignore cleanup error between retries
+    }
+  }
+}
+
+function readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, assignedSnapshotDir) {
+  let targetDir;
+  if (typeof assignedSnapshotDir === "string" && assignedSnapshotDir.length > 0) {
+    ensureSnapshotDirectory(assignedSnapshotDir);
+    targetDir = assignedSnapshotDir;
+  } else {
+    targetDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-ag-wal-"));
+    fs.chmodSync(targetDir, 0o700);
+  }
+
+  const tmpDb = path.join(targetDir, "session.db");
+  const tmpWal = tmpDb + "-wal";
+
+  try {
+    for (let copyAttempt = 0; copyAttempt <= MAX_SNAPSHOT_COPY_RETRIES; copyAttempt += 1) {
+      if (copyAttempt > 0) {
+        cleanSnapshotFiles(tmpDb);
+      }
+
+      const dbBefore = fs.statSync(dbPath);
+      const walBefore = safeStat(walPath);
+      if (walBefore === null || walBefore.size === 0) {
+        return { kind: "walVanished" };
+      }
+
+      fs.copyFileSync(dbPath, tmpDb);
+      try {
+        fs.copyFileSync(walPath, tmpWal);
+      } catch (error) {
+        if (isEnoentError(error)) {
+          return { kind: "walVanished" };
+        }
+        throw error;
+      }
+
+      fs.chmodSync(tmpDb, 0o600);
+      fs.chmodSync(tmpWal, 0o600);
+
+      const dbAfter = safeStat(dbPath);
+      const walAfter = safeStat(walPath);
+      if (walAfter === null || walAfter.size === 0) {
+        return { kind: "walVanished" };
+      }
+      if (dbAfter === null) {
+        fs.statSync(dbPath);
+      }
+
+      const dbChanged =
+        dbAfter !== null &&
+        (dbAfter.mtimeMs !== dbBefore.mtimeMs || dbAfter.size !== dbBefore.size);
+      const walChanged =
+        walAfter.mtimeMs !== walBefore.mtimeMs || walAfter.size !== walBefore.size;
+      if (!dbChanged && !walChanged) {
+        break;
+      }
+    }
+
     let db;
     try {
       db = new DatabaseSync(tmpDb, { readOnly: true, timeout: 100 });
@@ -376,54 +474,35 @@ function readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex) {
     }
   } finally {
     try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(targetDir, { recursive: true, force: true });
     } catch {
       // ignore temp cleanup error
     }
   }
 }
 
-function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex) {
+function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir) {
   const encodedPath = encodeSqliteUriPath(dbPath);
   const walPath = dbPath + "-wal";
-  const shmPath = dbPath + "-shm";
 
   for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt += 1) {
     const dbStatBefore = fs.statSync(dbPath);
-    const walStat = safeStat(walPath);
-    const shmStat = safeStat(shmPath);
-    const walSize = walStat === null ? -1 : walStat.size;
-    const walExists = walStat !== null;
-    const shmExists = shmStat !== null;
     const walMode = isWalModeDatabase(dbPath);
 
     if (!walMode) {
       return readRowsFromUri("file://" + encodedPath + "?mode=ro", afterStepIndex, true);
     }
 
-    if (walExists && shmExists) {
-      try {
-        return readRowsFromUri("file://" + encodedPath + "?mode=ro", afterStepIndex, true);
-      } catch (error) {
-        if (isReadOnlyOpenError(error)) {
-          if (walSize > 0) {
-            return readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex);
-          }
-          return readRowsFromUri("file://" + encodedPath + "?immutable=1", afterStepIndex, false);
-        }
-        throw error;
-      }
-    }
-
-    if (walSize > 0 && !shmExists) {
-      try {
-        return readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex);
-      } catch (error) {
-        if (error && error.code === "ENOENT" && attempt + 1 < MAX_READ_ATTEMPTS) {
+    const walStat = safeStat(walPath);
+    if (walStat !== null && walStat.size > 0) {
+      const snapshotOutcome = readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, snapshotDir);
+      if (snapshotOutcome.kind === "walVanished") {
+        if (attempt + 1 < MAX_READ_ATTEMPTS) {
           continue;
         }
-        throw error;
+        return readRowsFromUri("file://" + encodedPath + "?immutable=1", afterStepIndex, false);
       }
+      return snapshotOutcome;
     }
 
     let outcome;
@@ -436,11 +515,9 @@ function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex) {
       hasError = true;
     }
     const walAfter = safeStat(walPath);
-    const shmAfter = safeStat(shmPath);
     const dbStatAfter = safeStat(dbPath);
     const concurrentWrite =
       (walAfter !== null && walAfter.size > 0) ||
-      shmAfter !== null ||
       (dbStatAfter !== null &&
         (dbStatAfter.mtimeMs !== dbStatBefore.mtimeMs || dbStatAfter.size !== dbStatBefore.size));
     if (concurrentWrite && attempt + 1 < MAX_READ_ATTEMPTS) {
@@ -456,9 +533,9 @@ function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex) {
 }
 
 function handleRequest(request) {
-  const { id, dbPath, afterStepIndex } = request;
+  const { id, dbPath, afterStepIndex, snapshotDir } = request;
   try {
-    const outcome = readCheckpointRowsNoDirMutation(dbPath, afterStepIndex);
+    const outcome = readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir);
     if (outcome.kind === "corruptRow") {
       writeReply({ id, corruptRow: true });
       return;
@@ -518,8 +595,11 @@ interface RefableStream {
 
 const WORKER_STARTUP_TIMEOUT_NS = 2_500_000_000n;
 
+const WORKER_SIGKILL_REAP_UNREF_MS = 60;
+
 interface ActiveWorkerRequest {
   readonly requestId: number;
+  readonly snapshotDir: string;
   readonly payloadLine: string;
   readonly onReply: (reply: Exclude<CompactionWorkerWireReply, { readonly ready: true }>) => void;
   readonly onFailure: (cause: unknown) => void;
@@ -529,6 +609,8 @@ interface ReaderWorker {
   readonly child: NodeChildProcess.ChildProcess;
   stdoutBuffer: string;
   activeRequest: ActiveWorkerRequest | null;
+  readonly pendingSnapshotDirs: Set<string>;
+  terminationUnrefTimer: ReturnType<typeof setTimeout> | null;
   ready: boolean;
   queryDispatched: boolean;
   readonly spawnedAtNs: bigint;
@@ -540,8 +622,60 @@ const bootingWorkers = new Set<ReaderWorker>();
 const activeWorkers = new Set<ReaderWorker>();
 const terminatingWorkers = new Set<ReaderWorker>();
 const terminationDrainWaiters = new Set<() => void>();
+const trackedSnapshotDirs = new Set<string>();
+let poolSnapshotRoot: string | null = null;
 let nextWorkerRequestId = 1;
 let processExitCleanupInstalled = false;
+
+function getPoolSnapshotRoot(): string {
+  if (poolSnapshotRoot === null) {
+    const nonce = NodeCrypto.randomBytes(8).toString("hex");
+    poolSnapshotRoot = NodePath.join(NodeOS.tmpdir(), `t3-ag-wal-pool-${process.pid}-${nonce}`);
+  }
+  return poolSnapshotRoot;
+}
+
+function cleanupSnapshotDir(snapshotDir: string): void {
+  trackedSnapshotDirs.delete(snapshotDir);
+  try {
+    NodeFS.rmSync(snapshotDir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup failure
+  }
+}
+
+function cleanupPoolSnapshotRootIfIdle(): void {
+  if (
+    poolSnapshotRoot === null ||
+    trackedSnapshotDirs.size > 0 ||
+    activeWorkers.size > 0 ||
+    terminatingWorkers.size > 0
+  ) {
+    return;
+  }
+  try {
+    NodeFS.rmdirSync(poolSnapshotRoot);
+  } catch {
+    // ENOENT (never created) or ENOTEMPTY (concurrent request) - ignore
+  }
+}
+
+function cleanupWorkerSnapshotDirs(worker: ReaderWorker): void {
+  if (worker.pendingSnapshotDirs.size > 0) {
+    for (const dir of worker.pendingSnapshotDirs) {
+      cleanupSnapshotDir(dir);
+    }
+    worker.pendingSnapshotDirs.clear();
+  }
+  cleanupPoolSnapshotRootIfIdle();
+}
+
+function clearTerminationUnrefTimer(worker: ReaderWorker): void {
+  if (worker.terminationUnrefTimer !== null) {
+    clearTimeout(worker.terminationUnrefTimer);
+    worker.terminationUnrefTimer = null;
+  }
+}
 
 function isRunningInsideSea(): boolean {
   try {
@@ -574,31 +708,68 @@ function notifyTerminationDrainIfEmpty(): void {
   }
 }
 
+export function shutdownAntigravityCompactionReaderPool(): void {
+  const allWorkers = new Set<ReaderWorker>([
+    ...idleWorkers,
+    ...bootingWorkers,
+    ...activeWorkers,
+    ...terminatingWorkers,
+  ]);
+  idleWorkers.length = 0;
+  bootingWorkers.clear();
+  activeWorkers.clear();
+  terminatingWorkers.clear();
+  for (const worker of allWorkers) {
+    clearTerminationUnrefTimer(worker);
+    worker.activeRequest = null;
+    worker.queryDispatched = false;
+    unrefChild(worker);
+    try {
+      worker.child.stdin?.destroy();
+    } catch {
+      // ignore stream teardown failure
+    }
+    try {
+      worker.child.stdout?.destroy();
+    } catch {
+      // ignore stream teardown failure
+    }
+    if (!worker.exited) {
+      try {
+        worker.child.kill("SIGKILL");
+      } catch {
+        // ignore cleanup failure on shutdown
+      }
+    }
+    worker.pendingSnapshotDirs.clear();
+  }
+  for (const dir of Array.from(trackedSnapshotDirs)) {
+    trackedSnapshotDirs.delete(dir);
+    try {
+      NodeFS.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 5 });
+    } catch {
+      // ignore cleanup failure on shutdown
+    }
+  }
+  if (poolSnapshotRoot !== null) {
+    const rootToRemove = poolSnapshotRoot;
+    poolSnapshotRoot = null;
+    try {
+      NodeFS.rmSync(rootToRemove, { recursive: true, force: true, maxRetries: 5, retryDelay: 5 });
+    } catch {
+      // ignore cleanup failure on shutdown
+    }
+  }
+  notifyTerminationDrainIfEmpty();
+}
+
 function ensureProcessExitCleanup(): void {
   if (processExitCleanupInstalled) {
     return;
   }
   processExitCleanupInstalled = true;
   process.once("exit", () => {
-    const allWorkers = new Set<ReaderWorker>([
-      ...idleWorkers,
-      ...bootingWorkers,
-      ...activeWorkers,
-      ...terminatingWorkers,
-    ]);
-    idleWorkers.length = 0;
-    bootingWorkers.clear();
-    activeWorkers.clear();
-    terminatingWorkers.clear();
-    for (const worker of allWorkers) {
-      if (!worker.exited) {
-        try {
-          worker.child.kill("SIGKILL");
-        } catch {
-          // ignore cleanup failure on process exit
-        }
-      }
-    }
+    shutdownAntigravityCompactionReaderPool();
   });
 }
 
@@ -625,6 +796,8 @@ export interface AntigravityCompactionWorkerPoolStats {
   readonly terminatingWorkers: number;
   readonly totalWorkers: number;
   readonly workerPids: ReadonlyArray<number>;
+  readonly snapshotRoot: string | null;
+  readonly activeSnapshotDirs: number;
 }
 
 export function getAntigravityCompactionWorkerPoolStats(): AntigravityCompactionWorkerPoolStats {
@@ -652,6 +825,8 @@ export function getAntigravityCompactionWorkerPoolStats(): AntigravityCompaction
     totalWorkers:
       idleWorkers.length + bootingWorkers.size + activeWorkers.size + terminatingWorkers.size,
     workerPids: pids,
+    snapshotRoot: poolSnapshotRoot,
+    activeSnapshotDirs: trackedSnapshotDirs.size,
   };
 }
 
@@ -672,8 +847,10 @@ function terminateTrackedWorker(worker: ReaderWorker): void {
   removeIdleWorker(worker);
   bootingWorkers.delete(worker);
   activeWorkers.delete(worker);
-  unrefChild(worker);
   if (worker.exited) {
+    clearTerminationUnrefTimer(worker);
+    unrefChild(worker);
+    cleanupWorkerSnapshotDirs(worker);
     terminatingWorkers.delete(worker);
     notifyTerminationDrainIfEmpty();
     return;
@@ -692,6 +869,9 @@ function terminateTrackedWorker(worker: ReaderWorker): void {
   } catch {
     // ignore stream teardown failure
   }
+  (worker.child.stdin as RefableStream | null)?.unref?.();
+  (worker.child.stdout as RefableStream | null)?.unref?.();
+
   let signaled = false;
   try {
     signaled = worker.child.kill("SIGKILL");
@@ -705,8 +885,27 @@ function terminateTrackedWorker(worker: ReaderWorker): void {
       worker.child.pid === undefined)
   ) {
     worker.exited = true;
+    clearTerminationUnrefTimer(worker);
+    unrefChild(worker);
+    cleanupWorkerSnapshotDirs(worker);
     terminatingWorkers.delete(worker);
     notifyTerminationDrainIfEmpty();
+    return;
+  }
+
+  if (worker.pendingSnapshotDirs.size > 0) {
+    // Briefly keep the child handle ref'd so the SIGKILL'd worker finishes exiting (< 20 ms)
+    // and onChildClosed removes its snapshotDir race-free before parent exit.
+    // The 60 ms unref safety timer keeps parent exit well under 100 ms even if reaping stalls.
+    worker.child.ref();
+    // @effect-diagnostics-next-line globalTimers:off - Unref'd OS child-reap safety guard outside Effect runtime.
+    worker.terminationUnrefTimer = setTimeout(() => {
+      worker.terminationUnrefTimer = null;
+      unrefChild(worker);
+    }, WORKER_SIGKILL_REAP_UNREF_MS);
+    worker.terminationUnrefTimer.unref();
+  } else {
+    unrefChild(worker);
   }
 }
 
@@ -736,6 +935,8 @@ function spawnWorker(): ReaderWorker {
     child,
     stdoutBuffer: "",
     activeRequest: null,
+    pendingSnapshotDirs: new Set<string>(),
+    terminationUnrefTimer: null,
     ready: false,
     queryDispatched: false,
     spawnedAtNs: process.hrtime.bigint(),
@@ -793,10 +994,12 @@ function spawnWorker(): ReaderWorker {
   const onChildClosed = (cause: unknown) => {
     worker.exited = true;
     worker.queryDispatched = false;
+    clearTerminationUnrefTimer(worker);
     removeIdleWorker(worker);
     bootingWorkers.delete(worker);
     activeWorkers.delete(worker);
     terminatingWorkers.delete(worker);
+    cleanupWorkerSnapshotDirs(worker);
     notifyTerminationDrainIfEmpty();
     const pending = worker.activeRequest;
     worker.activeRequest = null;
@@ -932,6 +1135,7 @@ const CompactionWorkerRequestJson = Schema.fromJsonString(
     id: Schema.Number,
     dbPath: Schema.String,
     afterStepIndex: Schema.Number,
+    snapshotDir: Schema.optional(Schema.String),
   }),
 );
 const encodeCompactionWorkerRequest = Schema.encodeSync(CompactionWorkerRequestJson);
@@ -985,6 +1189,9 @@ const queryCheckpointRowsOffThread = (
 
     const leasedWorker = worker;
     const requestId = nextWorkerRequestId++;
+    const snapshotDir = NodePath.join(getPoolSnapshotRoot(), `req-${requestId}`);
+    trackedSnapshotDirs.add(snapshotDir);
+    leasedWorker.pendingSnapshotDirs.add(snapshotDir);
     let settled = false;
 
     const failRequest = (cause: unknown) => {
@@ -1004,15 +1211,24 @@ const queryCheckpointRowsOffThread = (
       );
     };
 
-    const payloadLine = `${encodeCompactionWorkerRequest({ id: requestId, dbPath, afterStepIndex })}\n`;
+    const payloadLine = `${encodeCompactionWorkerRequest({
+      id: requestId,
+      dbPath,
+      afterStepIndex,
+      snapshotDir,
+    })}\n`;
     const activeRequest: ActiveWorkerRequest = {
       requestId,
+      snapshotDir,
       payloadLine,
       onReply: (reply) => {
         if (settled) return;
         settled = true;
         leasedWorker.activeRequest = null;
+        leasedWorker.pendingSnapshotDirs.delete(snapshotDir);
+        cleanupSnapshotDir(snapshotDir);
         releaseIdleWorker(leasedWorker);
+        cleanupPoolSnapshotRootIfIdle();
         if ("rows" in reply) {
           resume(Effect.succeed(deserializeWireRows(reply.rows)));
           return;
@@ -1048,8 +1264,9 @@ const queryCheckpointRowsOffThread = (
     }
 
     // SIGKILL immediately once a SQLite query was dispatched so stalled sqlite3_step() exits
-    // in < 15 ms; if the child is still completing its one-time ready handshake with no query
-    // dispatched yet, detach it unref'd into bootingWorkers so cold SEA boot warms cleanly.
+    // in < 15 ms (and parent cleans up snapshotDir right after child exit); if the child is still
+    // completing its one-time ready handshake with no query dispatched yet, release snapshotDir
+    // immediately and detach it unref'd into bootingWorkers so cold SEA boot warms cleanly.
     return Effect.sync(() => {
       if (settled) return;
       settled = true;
@@ -1059,7 +1276,10 @@ const queryCheckpointRowsOffThread = (
       if (leasedWorker.queryDispatched) {
         terminateTrackedWorker(leasedWorker);
       } else {
+        leasedWorker.pendingSnapshotDirs.delete(snapshotDir);
+        cleanupSnapshotDir(snapshotDir);
         parkBootingWorker(leasedWorker);
+        cleanupPoolSnapshotRootIfIdle();
       }
     });
   });

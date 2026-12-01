@@ -1,10 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests exercise real node:sqlite WAL/locking/immutable controls and temp fixture files.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
-import * as NodeURL from "node:url";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -21,6 +23,7 @@ import { executeCompactionWorkerRequest } from "./antigravityCompactionReaderWor
 import {
   getAntigravityCompactionWorkerPoolStats,
   readAntigravityCompactions,
+  shutdownAntigravityCompactionReaderPool,
   waitForAntigravityCompactionWorkersDrained,
 } from "./AntigravityCompactionReader.ts";
 
@@ -1341,6 +1344,705 @@ describe("AntigravityCompactionReader", () => {
           assert.equal(NodeFS.statSync(`${noShmFixture.dbPath}-wal`).size, beforeNoShmWalStat.size);
         } finally {
           liveWriter.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "handles mid-read writer-close TOCTOU without recreating -wal or -shm in worker hooks and source pool",
+    () =>
+      Effect.gen(function* () {
+        const metaA = makeStepMetadata({
+          createdSec: 1_700_200_100,
+          uncachedInput: 100_000,
+          cachedInput: 5_000,
+        });
+        const metaB = makeStepMetadata({
+          createdSec: 1_700_200_200,
+          uncachedInput: 120_000,
+          cachedInput: 6_000,
+        });
+
+        // 1. Direct worker paused right after header/WAL detection (before snapshot copy):
+        //    Closing the last writer removes -wal/-shm; resuming must return all rows and recreate ZERO companions.
+        const hookBeforeFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const hookBeforeDir = NodePath.dirname(hookBeforeFixture.dbPath);
+        const writer1 = new NodeSqlite.DatabaseSync(hookBeforeFixture.dbPath);
+        let writer1Closed = false;
+        const closeWriter1 = () => {
+          if (!writer1Closed) {
+            writer1Closed = true;
+            writer1.close();
+          }
+        };
+        try {
+          writer1.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(writer1);
+          writer1
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (21, 23, 3, ?)")
+            .run(metaA);
+          writer1.exec("PRAGMA wal_checkpoint(FULL);");
+          writer1
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (22, 23, 3, ?)")
+            .run(metaB);
+          assert.deepEqual(NodeFS.readdirSync(hookBeforeDir).sort(), [
+            `${VALID_UUID_1}.db`,
+            `${VALID_UUID_1}.db-shm`,
+            `${VALID_UUID_1}.db-wal`,
+          ]);
+
+          const assignedSnap1 = NodePath.join(
+            NodeOS.tmpdir(),
+            `t3-ag-test-toctou-1-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+          );
+          let hooked = false;
+          const res1 = executeCompactionWorkerRequest(
+            {
+              id: 101,
+              dbPath: hookBeforeFixture.dbPath,
+              afterStepIndex: -1,
+              snapshotDir: assignedSnap1,
+            },
+            {
+              onBeforeWalSnapshot: () => {
+                if (!hooked) {
+                  hooked = true;
+                  closeWriter1();
+                  assert.deepEqual(NodeFS.readdirSync(hookBeforeDir).sort(), [
+                    `${VALID_UUID_1}.db`,
+                  ]);
+                }
+              },
+            },
+          );
+          assert.isTrue(hooked, "expected onBeforeWalSnapshot hook to fire");
+          assert.isTrue("rows" in res1);
+          if ("rows" in res1) {
+            assert.deepEqual(
+              res1.rows.map((r) => r.idx),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(hookBeforeDir).sort(), [`${VALID_UUID_1}.db`]);
+          assert.isFalse(NodeFS.existsSync(assignedSnap1));
+        } finally {
+          closeWriter1();
+        }
+
+        // 2. Direct worker paused right between copying .db and copying -wal:
+        //    Closing the last writer causes ENOENT on -wal copy; worker cleans snapshotDir,
+        //    retries via ?immutable=1, returns all rows, and recreates ZERO companions.
+        const hookMidFixture = yield* makeProfileFixture(VALID_UUID_2);
+        const hookMidDir = NodePath.dirname(hookMidFixture.dbPath);
+        const writer2 = new NodeSqlite.DatabaseSync(hookMidFixture.dbPath);
+        let writer2Closed = false;
+        const closeWriter2 = () => {
+          if (!writer2Closed) {
+            writer2Closed = true;
+            writer2.close();
+          }
+        };
+        try {
+          writer2.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(writer2);
+          writer2
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (31, 23, 3, ?)")
+            .run(metaA);
+          writer2.exec("PRAGMA wal_checkpoint(FULL);");
+          writer2
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (32, 23, 3, ?)")
+            .run(metaB);
+
+          const assignedSnap2 = NodePath.join(
+            NodeOS.tmpdir(),
+            `t3-ag-test-toctou-2-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+          );
+          let midHooked = false;
+          const res2 = executeCompactionWorkerRequest(
+            {
+              id: 102,
+              dbPath: hookMidFixture.dbPath,
+              afterStepIndex: -1,
+              snapshotDir: assignedSnap2,
+            },
+            {
+              onBetweenDbAndWalCopy: () => {
+                if (!midHooked) {
+                  midHooked = true;
+                  closeWriter2();
+                  assert.deepEqual(NodeFS.readdirSync(hookMidDir).sort(), [`${VALID_UUID_2}.db`]);
+                }
+              },
+            },
+          );
+          assert.isTrue(midHooked, "expected onBetweenDbAndWalCopy hook to fire");
+          assert.isTrue("rows" in res2);
+          if ("rows" in res2) {
+            assert.deepEqual(
+              res2.rows.map((r) => r.idx),
+              [31, 32],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(hookMidDir).sort(), [`${VALID_UUID_2}.db`]);
+          assert.isFalse(NodeFS.existsSync(assignedSnap2));
+        } finally {
+          closeWriter2();
+        }
+
+        // 3. Source child-process pool with live WAL writer closed while worker is paused via SIGSTOP:
+        //    Resuming via SIGCONT returns accurate rows and leaves ONLY .db in the directory.
+        const poolUuid = "cccccccc-dddd-4eee-8fff-111111111111";
+        const poolFixture = yield* makeProfileFixture(poolUuid);
+        const poolDir = NodePath.dirname(poolFixture.dbPath);
+        const warmFixture = yield* makeProfileFixture("dddddddd-eeee-4fff-8aaa-222222222222");
+        const warmDb = new NodeSqlite.DatabaseSync(warmFixture.dbPath);
+        try {
+          createStepsSchema(warmDb);
+        } finally {
+          warmDb.close();
+        }
+        yield* readAntigravityCompactions({
+          profileDirectory: warmFixture.profileDir,
+          sessionId: "dddddddd-eeee-4fff-8aaa-222222222222",
+          afterStepIndex: -1,
+        });
+
+        const writer3 = new NodeSqlite.DatabaseSync(poolFixture.dbPath);
+        let writer3Closed = false;
+        const closeWriter3 = () => {
+          if (!writer3Closed) {
+            writer3Closed = true;
+            writer3.close();
+          }
+        };
+        const trySignalPid = (pid: number, signal: NodeJS.Signals): boolean => {
+          try {
+            process.kill(pid, signal);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        const pausedPids: Array<number> = [];
+        try {
+          writer3.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(writer3);
+          writer3.exec("CREATE TABLE pad (id INTEGER PRIMARY KEY, blob BLOB);");
+          const padBlob = Buffer.alloc(64 * 1024, 0x41);
+          const padStmt = writer3.prepare("INSERT INTO pad (id, blob) VALUES (?, ?)");
+          for (let i = 0; i < 64; i += 1) {
+            padStmt.run(i, padBlob);
+          }
+          writer3
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (41, 23, 3, ?)")
+            .run(metaA);
+          writer3.exec("PRAGMA wal_checkpoint(FULL);");
+          writer3
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (42, 23, 3, ?)")
+            .run(metaB);
+          assert.deepEqual(NodeFS.readdirSync(poolDir).sort(), [
+            `${poolUuid}.db`,
+            `${poolUuid}.db-shm`,
+            `${poolUuid}.db-wal`,
+          ]);
+
+          const fiber = yield* Effect.forkChild(
+            readAntigravityCompactions({
+              profileDirectory: poolFixture.profileDir,
+              sessionId: poolUuid,
+              afterStepIndex: -1,
+            }),
+          );
+          for (const pid of getAntigravityCompactionWorkerPoolStats().workerPids) {
+            if (trySignalPid(pid, "SIGSTOP")) {
+              pausedPids.push(pid);
+            }
+          }
+          closeWriter3();
+          assert.deepEqual(NodeFS.readdirSync(poolDir).sort(), [`${poolUuid}.db`]);
+          for (const pid of pausedPids.splice(0)) {
+            trySignalPid(pid, "SIGCONT");
+          }
+          const poolRes = yield* Fiber.join(fiber);
+          assert.equal(poolRes.state, "ok");
+          if (poolRes.state === "ok") {
+            assert.deepEqual(
+              poolRes.compactions.map((c) => c.stepIndex),
+              [41, 42],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(poolDir).sort(), [`${poolUuid}.db`]);
+        } finally {
+          for (const pid of pausedPids) {
+            trySignalPid(pid, "SIGCONT");
+          }
+          closeWriter3();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "keeps live WAL -shm, -wal, and .db bytes 100% immutable across source pool and worker reads",
+    () =>
+      Effect.gen(function* () {
+        const sha256File = (filePath: string): string =>
+          NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(filePath)).digest("hex");
+
+        const metaA = makeStepMetadata({
+          createdSec: 1_700_300_100,
+          uncachedInput: 91_000,
+          cachedInput: 3_000,
+        });
+        const metaB = makeStepMetadata({
+          createdSec: 1_700_300_200,
+          uncachedInput: 92_000,
+          cachedInput: 4_000,
+        });
+
+        const liveFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const liveDir = NodePath.dirname(liveFixture.dbPath);
+        const walPath = `${liveFixture.dbPath}-wal`;
+        const shmPath = `${liveFixture.dbPath}-shm`;
+        const liveWriter = new NodeSqlite.DatabaseSync(liveFixture.dbPath);
+        try {
+          liveWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(liveWriter);
+          liveWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (51, 23, 3, ?)")
+            .run(metaA);
+          liveWriter.exec("PRAGMA wal_checkpoint(FULL);");
+          liveWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (52, 23, 3, ?)")
+            .run(metaB);
+
+          // 1. Live WAL with non-empty -wal + -shm present
+          const beforeEntries = NodeFS.readdirSync(liveDir).sort();
+          assert.deepEqual(beforeEntries, [
+            `${VALID_UUID_1}.db`,
+            `${VALID_UUID_1}.db-shm`,
+            `${VALID_UUID_1}.db-wal`,
+          ]);
+          const beforeDbHash = sha256File(liveFixture.dbPath);
+          const beforeWalHash = sha256File(walPath);
+          const beforeShmHash = sha256File(shmPath);
+          assert.isAbove(NodeFS.statSync(walPath).size, 0);
+
+          const sourceRes = yield* readAntigravityCompactions({
+            profileDirectory: liveFixture.profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(sourceRes.state, "ok");
+          if (sourceRes.state === "ok") {
+            assert.deepEqual(
+              sourceRes.compactions.map((c) => c.stepIndex),
+              [51, 52],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeEntries);
+          assert.equal(sha256File(liveFixture.dbPath), beforeDbHash);
+          assert.equal(sha256File(walPath), beforeWalHash);
+          assert.equal(sha256File(shmPath), beforeShmHash);
+
+          const assignedSnap = NodePath.join(
+            NodeOS.tmpdir(),
+            `t3-ag-test-shm-immut-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}`,
+          );
+          const workerResWithSnap = executeCompactionWorkerRequest({
+            id: 201,
+            dbPath: liveFixture.dbPath,
+            afterStepIndex: -1,
+            snapshotDir: assignedSnap,
+          });
+          assert.isTrue("rows" in workerResWithSnap);
+          if ("rows" in workerResWithSnap) {
+            assert.deepEqual(
+              workerResWithSnap.rows.map((r) => r.idx),
+              [51, 52],
+            );
+          }
+          assert.isFalse(NodeFS.existsSync(assignedSnap));
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeEntries);
+          assert.equal(sha256File(liveFixture.dbPath), beforeDbHash);
+          assert.equal(sha256File(walPath), beforeWalHash);
+          assert.equal(sha256File(shmPath), beforeShmHash);
+
+          // Standalone worker invocation (snapshotDir omitted -> fallback mkdtemp cleaned up)
+          const workerResFallback = executeCompactionWorkerRequest({
+            id: 202,
+            dbPath: liveFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in workerResFallback);
+          if ("rows" in workerResFallback) {
+            assert.deepEqual(
+              workerResFallback.rows.map((r) => r.idx),
+              [51, 52],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeEntries);
+          assert.equal(sha256File(liveFixture.dbPath), beforeDbHash);
+          assert.equal(sha256File(walPath), beforeWalHash);
+          assert.equal(sha256File(shmPath), beforeShmHash);
+
+          // 2. Live WAL with 0-byte -wal (after TRUNCATE checkpoint) + -shm still present
+          liveWriter.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          assert.equal(NodeFS.statSync(walPath).size, 0);
+          const truncDbHash = sha256File(liveFixture.dbPath);
+          const truncWalHash = sha256File(walPath);
+          const truncShmHash = sha256File(shmPath);
+
+          const truncSourceRes = yield* readAntigravityCompactions({
+            profileDirectory: liveFixture.profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(truncSourceRes.state, "ok");
+          if (truncSourceRes.state === "ok") {
+            assert.deepEqual(
+              truncSourceRes.compactions.map((c) => c.stepIndex),
+              [51, 52],
+            );
+          }
+          assert.equal(sha256File(liveFixture.dbPath), truncDbHash);
+          assert.equal(sha256File(walPath), truncWalHash);
+          assert.equal(sha256File(shmPath), truncShmHash);
+
+          const truncWorkerRes = executeCompactionWorkerRequest({
+            id: 203,
+            dbPath: liveFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in truncWorkerRes);
+          if ("rows" in truncWorkerRes) {
+            assert.deepEqual(
+              truncWorkerRes.rows.map((r) => r.idx),
+              [51, 52],
+            );
+          }
+          assert.equal(sha256File(liveFixture.dbPath), truncDbHash);
+          assert.equal(sha256File(walPath), truncWalHash);
+          assert.equal(sha256File(shmPath), truncShmHash);
+        } finally {
+          liveWriter.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "cleans up parent-owned WAL snapshot directories after SIGKILL timeout with < 100ms parent exit and zero leftover temp files",
+    () =>
+      Effect.gen(function* () {
+        const sha256File = (filePath: string): string =>
+          NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(filePath)).digest("hex");
+
+        // Calibrate a stalled SQLite recursive CTE view to run >= 2,600 ms.
+        const probeDb = new NodeSqlite.DatabaseSync(":memory:");
+        let targetIterations = 4_000_000;
+        try {
+          const probeIterations = 250_000;
+          const probeStart = yield* Clock.currentTimeMillis;
+          probeDb
+            .prepare(
+              `WITH RECURSIVE slow(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM slow WHERE n < ?
+               )
+               SELECT COUNT(*) AS cnt FROM slow`,
+            )
+            .get(probeIterations);
+          const probeEnd = yield* Clock.currentTimeMillis;
+          const probeMs = Math.max(1, probeEnd - probeStart);
+          targetIterations = Math.max(
+            probeIterations,
+            Math.ceil((probeIterations / probeMs) * 2_800),
+          );
+        } finally {
+          probeDb.close();
+        }
+
+        // Create a live WAL DB with a stalled steps view and uncheckpointed rows in -wal (+ -shm).
+        const liveWalFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const liveWalDir = NodePath.dirname(liveWalFixture.dbPath);
+        const warmDbPath = NodePath.join(liveWalDir, `${VALID_UUID_2}.db`);
+        const warmDb = new NodeSqlite.DatabaseSync(warmDbPath);
+        try {
+          createStepsSchema(warmDb);
+          warmDb.exec("INSERT INTO steps (idx, step_type, status) VALUES (1, 23, 3);");
+        } finally {
+          warmDb.close();
+        }
+
+        const liveWalWriter = new NodeSqlite.DatabaseSync(liveWalFixture.dbPath);
+        try {
+          liveWalWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          liveWalWriter.exec("CREATE TABLE marker (id INTEGER PRIMARY KEY, val TEXT);");
+          liveWalWriter.exec(`
+            CREATE VIEW steps AS
+            WITH RECURSIVE slow(n) AS (
+              SELECT 1
+              UNION ALL
+              SELECT n + 1 FROM slow WHERE n < ${targetIterations}
+            )
+            SELECT 1 AS idx, 23 AS step_type, 3 AS status, NULL AS metadata, NULL AS error_details
+            FROM (SELECT COUNT(*) FROM slow);
+          `);
+          liveWalWriter.exec("PRAGMA wal_checkpoint(FULL);");
+          // Write committed uncheckpointed WAL frames so -wal size > 0.
+          liveWalWriter.exec("INSERT INTO marker (id, val) VALUES (1, 'uncheckpointed-wal-row');");
+          assert.isAbove(NodeFS.statSync(`${liveWalFixture.dbPath}-wal`).size, 0);
+
+          // Copy .db and -wal into a separate WAL-only fixture directory (NO -shm).
+          const walOnlyUuid = "eeeeeeee-ffff-4000-8111-222222222222";
+          const walOnlyFixture = yield* makeProfileFixture(walOnlyUuid);
+          const walOnlyDir = NodePath.dirname(walOnlyFixture.dbPath);
+          const walOnlyWarmDbPath = NodePath.join(walOnlyDir, `${VALID_UUID_2}.db`);
+          NodeFS.copyFileSync(warmDbPath, walOnlyWarmDbPath);
+          NodeFS.copyFileSync(liveWalFixture.dbPath, walOnlyFixture.dbPath);
+          NodeFS.copyFileSync(`${liveWalFixture.dbPath}-wal`, `${walOnlyFixture.dbPath}-wal`);
+
+          const clock = yield* Clock.Clock;
+          const readerUrl = new URL("./AntigravityCompactionReader.ts", import.meta.url).href;
+          const isPidAlive = (pid: number): boolean => {
+            try {
+              process.kill(pid, 0);
+              return true;
+            } catch (error) {
+              return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+            }
+          };
+          const waitForPidReaped = Effect.fnUntraced(function* (pid: number) {
+            const deadline = (yield* Clock.currentTimeMillis) + 2_000;
+            while (isPidAlive(pid)) {
+              if ((yield* Clock.currentTimeMillis) >= deadline) {
+                return false;
+              }
+              yield* Effect.callback<void>((resume) => {
+                const handle = setImmediate(() => resume(Effect.void));
+                return Effect.sync(() => clearImmediate(handle));
+              });
+            }
+            return true;
+          });
+
+          const runStalledWalSnapshotParentProbe = (profileDir: string, sessionId: string) =>
+            Effect.promise(
+              () =>
+                new Promise<{
+                  readonly exitCode: number | null;
+                  readonly exitSignal: NodeJS.Signals | null;
+                  readonly postDoneExitMs: number;
+                  readonly parentPid: number;
+                  readonly workerPids: ReadonlyArray<number>;
+                  readonly snapshotRoot: string | null;
+                  readonly timedOut: boolean;
+                }>((resolve, reject) => {
+                  const script = `
+                    import * as Effect from "effect/Effect";
+                    import * as Option from "effect/Option";
+                    import {
+                      getAntigravityCompactionWorkerPoolStats,
+                      readAntigravityCompactions,
+                    } from ${JSON.stringify(readerUrl)};
+
+                    // Pre-warm the worker pool on a tiny healthy DB so the 250ms timeout hits mid-snapshot-query.
+                    await Effect.runPromise(
+                      readAntigravityCompactions({
+                        profileDirectory: process.argv[1],
+                        sessionId: ${JSON.stringify(VALID_UUID_2)},
+                        afterStepIndex: -1,
+                      }),
+                    );
+
+                    const observedPids = new Set();
+                    let observedSnapshotRoot = getAntigravityCompactionWorkerPoolStats().snapshotRoot;
+                    const sampleTimer = setInterval(() => {
+                      const stats = getAntigravityCompactionWorkerPoolStats();
+                      if (stats.snapshotRoot) observedSnapshotRoot = stats.snapshotRoot;
+                      for (const pid of stats.workerPids) observedPids.add(pid);
+                    }, 15);
+
+                    const outcome = await Effect.runPromise(
+                      readAntigravityCompactions({
+                        profileDirectory: process.argv[1],
+                        sessionId: process.argv[2],
+                        afterStepIndex: -1,
+                      }).pipe(Effect.timeoutOption(250)),
+                    );
+                    clearInterval(sampleTimer);
+                    const finalStats = getAntigravityCompactionWorkerPoolStats();
+                    if (finalStats.snapshotRoot) observedSnapshotRoot = finalStats.snapshotRoot;
+                    for (const pid of finalStats.workerPids) observedPids.add(pid);
+
+                    process.stdout.write(
+                      "PROBE_DONE " +
+                        JSON.stringify({
+                          parentPid: process.pid,
+                          timedOut: Option.isNone(outcome),
+                          workerPids: Array.from(observedPids),
+                          snapshotRoot: observedSnapshotRoot,
+                        }) +
+                        "\\n",
+                    );
+                    // Intentionally do NOT call process.exit(); let Node exit naturally after SIGKILL reap.
+                  `;
+
+                  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+                  delete childEnv.NODE_OPTIONS;
+                  const child = NodeChildProcess.spawn(
+                    process.execPath,
+                    ["--input-type=module", "-e", script, profileDir, sessionId],
+                    {
+                      cwd: NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+                      stdio: ["ignore", "pipe", "pipe"],
+                      env: childEnv,
+                    },
+                  );
+
+                  let stdout = "";
+                  let stderr = "";
+                  let doneSeenAt: number | null = null;
+                  let payload: {
+                    readonly parentPid: number;
+                    readonly timedOut: boolean;
+                    readonly workerPids: ReadonlyArray<number>;
+                    readonly snapshotRoot: string | null;
+                  } | null = null;
+
+                  child.stdout.setEncoding("utf8");
+                  child.stdout.on("data", (chunk: string) => {
+                    stdout += chunk;
+                    if (doneSeenAt === null) {
+                      const match = stdout.match(/^PROBE_DONE (.+)$/m);
+                      if (match) {
+                        doneSeenAt = clock.currentTimeMillisUnsafe();
+                        payload = JSON.parse(match[1]!) as {
+                          readonly parentPid: number;
+                          readonly timedOut: boolean;
+                          readonly workerPids: ReadonlyArray<number>;
+                          readonly snapshotRoot: string | null;
+                        };
+                      }
+                    }
+                  });
+                  child.stderr.setEncoding("utf8");
+                  child.stderr.on("data", (chunk: string) => {
+                    stderr += chunk;
+                  });
+                  child.once("error", reject);
+                  child.once("exit", (exitCode, exitSignal) => {
+                    if (doneSeenAt === null || payload === null) {
+                      reject(
+                        new Error(
+                          `WAL snapshot probe exited before PROBE_DONE (code=${String(exitCode)}, signal=${String(exitSignal)}): ${stderr}`,
+                        ),
+                      );
+                      return;
+                    }
+                    resolve({
+                      exitCode,
+                      exitSignal,
+                      postDoneExitMs: clock.currentTimeMillisUnsafe() - doneSeenAt,
+                      parentPid: payload.parentPid,
+                      workerPids: payload.workerPids,
+                      snapshotRoot: payload.snapshotRoot,
+                      timedOut: payload.timedOut,
+                    });
+                  });
+                }),
+            );
+
+          // Case 1: Stalled WAL snapshot read WITH -shm present
+          const liveBeforeEntries = NodeFS.readdirSync(liveWalDir).sort();
+          const liveBeforeShmHash = sha256File(`${liveWalFixture.dbPath}-shm`);
+          const liveBeforeWalHash = sha256File(`${liveWalFixture.dbPath}-wal`);
+          const liveBeforeDbHash = sha256File(liveWalFixture.dbPath);
+
+          const liveProbe = yield* runStalledWalSnapshotParentProbe(
+            liveWalFixture.profileDir,
+            VALID_UUID_1,
+          );
+          assert.equal(liveProbe.exitCode, 0);
+          assert.isNull(liveProbe.exitSignal);
+          assert.isTrue(liveProbe.timedOut);
+          assert.isAtLeast(liveProbe.workerPids.length, 1);
+          assert.isBelow(liveProbe.postDoneExitMs, 100);
+          assert.isString(liveProbe.snapshotRoot);
+          assert.isFalse(
+            NodeFS.existsSync(liveProbe.snapshotRoot!),
+            `Expected snapshot root ${liveProbe.snapshotRoot} to be removed before parent exit`,
+          );
+          const leftoverLive = NodeFS.readdirSync(NodeOS.tmpdir()).filter((name) =>
+            name.startsWith(`t3-ag-wal-pool-${liveProbe.parentPid}-`),
+          );
+          assert.deepEqual(leftoverLive, []);
+          for (const pid of liveProbe.workerPids) {
+            assert.isTrue(yield* waitForPidReaped(pid), `Helper PID ${pid} remained alive`);
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveWalDir).sort(), liveBeforeEntries);
+          assert.equal(sha256File(liveWalFixture.dbPath), liveBeforeDbHash);
+          assert.equal(sha256File(`${liveWalFixture.dbPath}-wal`), liveBeforeWalHash);
+          assert.equal(sha256File(`${liveWalFixture.dbPath}-shm`), liveBeforeShmHash);
+
+          // Case 2: Stalled WAL snapshot read WITHOUT -shm present (non-empty -wal only)
+          const walOnlyBeforeEntries = NodeFS.readdirSync(walOnlyDir).sort();
+          const walOnlyBeforeDbStat = NodeFS.statSync(walOnlyFixture.dbPath);
+          const walOnlyBeforeWalStat = NodeFS.statSync(`${walOnlyFixture.dbPath}-wal`);
+
+          const walOnlyProbe = yield* runStalledWalSnapshotParentProbe(
+            walOnlyFixture.profileDir,
+            walOnlyUuid,
+          );
+          assert.equal(walOnlyProbe.exitCode, 0);
+          assert.isNull(walOnlyProbe.exitSignal);
+          assert.isTrue(walOnlyProbe.timedOut);
+          assert.isAtLeast(walOnlyProbe.workerPids.length, 1);
+          assert.isBelow(walOnlyProbe.postDoneExitMs, 100);
+          assert.isString(walOnlyProbe.snapshotRoot);
+          assert.isFalse(
+            NodeFS.existsSync(walOnlyProbe.snapshotRoot!),
+            `Expected snapshot root ${walOnlyProbe.snapshotRoot} to be removed before parent exit`,
+          );
+          const leftoverWalOnly = NodeFS.readdirSync(NodeOS.tmpdir()).filter((name) =>
+            name.startsWith(`t3-ag-wal-pool-${walOnlyProbe.parentPid}-`),
+          );
+          assert.deepEqual(leftoverWalOnly, []);
+          for (const pid of walOnlyProbe.workerPids) {
+            assert.isTrue(yield* waitForPidReaped(pid), `Helper PID ${pid} remained alive`);
+          }
+          assert.deepEqual(NodeFS.readdirSync(walOnlyDir).sort(), walOnlyBeforeEntries);
+          assert.equal(NodeFS.statSync(walOnlyFixture.dbPath).mtimeMs, walOnlyBeforeDbStat.mtimeMs);
+          assert.equal(NodeFS.statSync(walOnlyFixture.dbPath).size, walOnlyBeforeDbStat.size);
+          assert.equal(
+            NodeFS.statSync(`${walOnlyFixture.dbPath}-wal`).mtimeMs,
+            walOnlyBeforeWalStat.mtimeMs,
+          );
+          assert.equal(
+            NodeFS.statSync(`${walOnlyFixture.dbPath}-wal`).size,
+            walOnlyBeforeWalStat.size,
+          );
+
+          // Case 3: In-process stalled WAL-only read + drain + explicit pool shutdown removes all snapshots
+          const inProcOutcome = yield* readAntigravityCompactions({
+            profileDirectory: walOnlyFixture.profileDir,
+            sessionId: walOnlyUuid,
+            afterStepIndex: -1,
+          }).pipe(Effect.timeoutOption(250));
+          assert.isTrue(Option.isNone(inProcOutcome));
+          yield* waitForAntigravityCompactionWorkersDrained().pipe(Effect.timeoutOption(5_000));
+          const statsAfterDrain = getAntigravityCompactionWorkerPoolStats();
+          assert.equal(statsAfterDrain.activeSnapshotDirs, 0);
+          if (statsAfterDrain.snapshotRoot !== null) {
+            assert.isFalse(NodeFS.existsSync(statsAfterDrain.snapshotRoot));
+          }
+          shutdownAntigravityCompactionReaderPool();
+          const statsAfterShutdown = getAntigravityCompactionWorkerPoolStats();
+          assert.equal(statsAfterShutdown.totalWorkers, 0);
+          assert.equal(statsAfterShutdown.activeSnapshotDirs, 0);
+          assert.isNull(statsAfterShutdown.snapshotRoot);
+        } finally {
+          liveWalWriter.close();
         }
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );

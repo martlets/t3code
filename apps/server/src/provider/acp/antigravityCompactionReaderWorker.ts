@@ -8,12 +8,14 @@ export const ANTIGRAVITY_COMPACTION_READER_WORKER_ENV = "T3_ANTIGRAVITY_COMPACTI
 
 const STEP_TYPE_CHECKPOINT = 23;
 const COMPACTION_PAGE_ROWS = 128;
-const MAX_READ_ATTEMPTS = 3;
+const MAX_READ_ATTEMPTS = 4;
+const MAX_SNAPSHOT_COPY_RETRIES = 2;
 
 export interface CompactionWorkerRequest {
   readonly id: number;
   readonly dbPath: string;
   readonly afterStepIndex: number;
+  readonly snapshotDir?: string;
 }
 
 export interface SerializedCheckpointRow {
@@ -42,6 +44,13 @@ type QueryRowsOutcome =
   | { readonly kind: "rows"; readonly rows: ReadonlyArray<SerializedCheckpointRow> }
   | { readonly kind: "corruptRow" };
 
+type SnapshotReadOutcome = QueryRowsOutcome | { readonly kind: "walVanished" };
+
+interface CompactionWorkerReadHooks {
+  readonly onBeforeWalSnapshot?: () => void;
+  readonly onBetweenDbAndWalCopy?: () => void;
+}
+
 function encodeSqliteUriPath(filePath: string): string {
   let normalized = filePath.replace(/\\/g, "/");
   if (!normalized.startsWith("/")) {
@@ -56,6 +65,14 @@ function safeStat(filePath: string): NodeFS.Stats | null {
   } catch {
     return null;
   }
+}
+
+function isEnoentError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { readonly code?: unknown }).code === "ENOENT"
+  );
 }
 
 function isWalModeDatabase(dbPath: string): boolean {
@@ -80,25 +97,6 @@ function isWalModeDatabase(dbPath: string): boolean {
       }
     }
   }
-}
-
-function isReadOnlyOpenError(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) {
-    return false;
-  }
-  const err = error as {
-    readonly errcode?: unknown;
-    readonly errstr?: unknown;
-    readonly message?: unknown;
-  };
-  if (typeof err.errcode === "number") {
-    const base = err.errcode & 0xff;
-    if (base === 8 || base === 14) {
-      return true;
-    }
-  }
-  const text = `${String(err.errstr ?? "")} ${String(err.message ?? "")}`.toLowerCase();
-  return text.includes("readonly") || text.includes("unable to open");
 }
 
 function queryRowsFromDatabase(
@@ -184,17 +182,131 @@ function readRowsFromUri(
   }
 }
 
-function readRowsFromTempWalSnapshot(
+function ensureSnapshotDirectory(assignedSnapshotDir: string): void {
+  const parentDir = NodePath.dirname(assignedSnapshotDir);
+  const resolvedTmp = NodePath.resolve(NodeOS.tmpdir());
+  if (parentDir !== assignedSnapshotDir && NodePath.resolve(parentDir) !== resolvedTmp) {
+    let createdParent = false;
+    try {
+      NodeFS.mkdirSync(parentDir, { mode: 0o700 });
+      createdParent = true;
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null
+          ? (error as { readonly code?: unknown }).code
+          : undefined;
+      if (code === "EEXIST") {
+        const parentStat = NodeFS.lstatSync(parentDir);
+        if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+          throw new Error(`Refusing non-directory snapshot parent: ${parentDir}`, { cause: error });
+        }
+      } else if (code === "ENOENT") {
+        NodeFS.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+        createdParent = true;
+      } else {
+        throw error;
+      }
+    }
+    if (createdParent) {
+      NodeFS.chmodSync(parentDir, 0o700);
+    }
+  }
+
+  try {
+    NodeFS.mkdirSync(assignedSnapshotDir, { mode: 0o700 });
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null
+        ? (error as { readonly code?: unknown }).code
+        : undefined;
+    if (code === "EEXIST") {
+      const stat = NodeFS.lstatSync(assignedSnapshotDir);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        throw new Error(`Refusing non-directory snapshot path: ${assignedSnapshotDir}`, {
+          cause: error,
+        });
+      }
+    } else {
+      throw error;
+    }
+  }
+  NodeFS.chmodSync(assignedSnapshotDir, 0o700);
+}
+
+function cleanSnapshotFiles(tmpDb: string): void {
+  for (const filePath of [tmpDb, `${tmpDb}-wal`, `${tmpDb}-shm`]) {
+    try {
+      NodeFS.rmSync(filePath, { force: true });
+    } catch {
+      // ignore cleanup error between retries
+    }
+  }
+}
+
+function readRowsFromWalSnapshot(
   dbPath: string,
   walPath: string,
   afterStepIndex: number,
-): QueryRowsOutcome {
-  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-ag-wal-"));
+  assignedSnapshotDir?: string,
+  hooks?: CompactionWorkerReadHooks,
+): SnapshotReadOutcome {
+  let targetDir: string;
+  if (typeof assignedSnapshotDir === "string" && assignedSnapshotDir.length > 0) {
+    ensureSnapshotDirectory(assignedSnapshotDir);
+    targetDir = assignedSnapshotDir;
+  } else {
+    targetDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-ag-wal-"));
+    NodeFS.chmodSync(targetDir, 0o700);
+  }
+
+  const tmpDb = NodePath.join(targetDir, "session.db");
+  const tmpWal = `${tmpDb}-wal`;
+
   try {
-    NodeFS.chmodSync(tmpDir, 0o700);
-    const tmpDb = NodePath.join(tmpDir, "session.db");
-    NodeFS.copyFileSync(dbPath, tmpDb);
-    NodeFS.copyFileSync(walPath, `${tmpDb}-wal`);
+    for (let copyAttempt = 0; copyAttempt <= MAX_SNAPSHOT_COPY_RETRIES; copyAttempt += 1) {
+      if (copyAttempt > 0) {
+        cleanSnapshotFiles(tmpDb);
+      }
+
+      // Let ENOENT on dbPath propagate directly as db-not-found.
+      const dbBefore = NodeFS.statSync(dbPath);
+      const walBefore = safeStat(walPath);
+      if (walBefore === null || walBefore.size === 0) {
+        return { kind: "walVanished" };
+      }
+
+      NodeFS.copyFileSync(dbPath, tmpDb);
+      hooks?.onBetweenDbAndWalCopy?.();
+      try {
+        NodeFS.copyFileSync(walPath, tmpWal);
+      } catch (error) {
+        if (isEnoentError(error)) {
+          return { kind: "walVanished" };
+        }
+        throw error;
+      }
+
+      NodeFS.chmodSync(tmpDb, 0o600);
+      NodeFS.chmodSync(tmpWal, 0o600);
+
+      const dbAfter = safeStat(dbPath);
+      const walAfter = safeStat(walPath);
+      if (walAfter === null || walAfter.size === 0) {
+        return { kind: "walVanished" };
+      }
+      if (dbAfter === null) {
+        NodeFS.statSync(dbPath);
+      }
+
+      const dbChanged =
+        dbAfter !== null &&
+        (dbAfter.mtimeMs !== dbBefore.mtimeMs || dbAfter.size !== dbBefore.size);
+      const walChanged = walAfter.mtimeMs !== walBefore.mtimeMs || walAfter.size !== walBefore.size;
+      if (!dbChanged && !walChanged) {
+        break;
+      }
+    }
+
     let db: NodeSqlite.DatabaseSync | undefined;
     try {
       db = new NodeSqlite.DatabaseSync(tmpDb, { readOnly: true, timeout: 100 });
@@ -210,26 +322,25 @@ function readRowsFromTempWalSnapshot(
     }
   } finally {
     try {
-      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      NodeFS.rmSync(targetDir, { recursive: true, force: true });
     } catch {
       // ignore temp cleanup error
     }
   }
 }
 
-function readCheckpointRowsNoDirMutation(dbPath: string, afterStepIndex: number): QueryRowsOutcome {
+function readCheckpointRowsNoDirMutation(
+  dbPath: string,
+  afterStepIndex: number,
+  snapshotDir?: string,
+  hooks?: CompactionWorkerReadHooks,
+): QueryRowsOutcome {
   const encodedPath = encodeSqliteUriPath(dbPath);
   const walPath = `${dbPath}-wal`;
-  const shmPath = `${dbPath}-shm`;
 
   for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt += 1) {
     // Let ENOENT propagate as db-not-found without invoking SQLite.
     const dbStatBefore = NodeFS.statSync(dbPath);
-    const walStat = safeStat(walPath);
-    const shmStat = safeStat(shmPath);
-    const walSize = walStat === null ? -1 : walStat.size;
-    const walExists = walStat !== null;
-    const shmExists = shmStat !== null;
     const walMode = isWalModeDatabase(dbPath);
 
     if (!walMode) {
@@ -237,42 +348,31 @@ function readCheckpointRowsNoDirMutation(dbPath: string, afterStepIndex: number)
       return readRowsFromUri(`file://${encodedPath}?mode=ro`, afterStepIndex, true);
     }
 
-    if (walExists && shmExists) {
-      // Case B: live WAL database with both -wal and -shm already present on disk.
-      // mode=ro sees all uncheckpointed WAL frames immediately and creates zero new files.
-      try {
-        return readRowsFromUri(`file://${encodedPath}?mode=ro`, afterStepIndex, true);
-      } catch (error) {
-        if (isReadOnlyOpenError(error)) {
-          if (walSize > 0) {
-            return readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex);
-          }
-          return readRowsFromUri(`file://${encodedPath}?immutable=1`, afterStepIndex, false);
-        }
-        throw error;
-      }
-    }
-
-    if (walSize > 0 && !shmExists) {
-      // Case C: uncheckpointed WAL without -shm. Read from a private 0700 temp copy so SQLite
-      // can index the WAL frames without creating -shm in the original database directory.
-      try {
-        return readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex);
-      } catch (error) {
-        if (
-          typeof error === "object" &&
-          error !== null &&
-          (error as { readonly code?: unknown }).code === "ENOENT" &&
-          attempt + 1 < MAX_READ_ATTEMPTS
-        ) {
+    const walStat = safeStat(walPath);
+    if (walStat !== null && walStat.size > 0) {
+      // WAL DB with non-empty -wal (whether -shm exists or not):
+      // NEVER open the live DB directly with ?mode=ro so we eliminate both mid-read writer-close
+      // companion recreation and live -shm byte mutations while keeping 100% WAL visibility.
+      hooks?.onBeforeWalSnapshot?.();
+      const snapshotOutcome = readRowsFromWalSnapshot(
+        dbPath,
+        walPath,
+        afterStepIndex,
+        snapshotDir,
+        hooks,
+      );
+      if (snapshotOutcome.kind === "walVanished") {
+        if (attempt + 1 < MAX_READ_ATTEMPTS) {
           continue;
         }
-        throw error;
+        return readRowsFromUri(`file://${encodedPath}?immutable=1`, afterStepIndex, false);
       }
+      return snapshotOutcome;
     }
 
-    // Case A: cleanly closed WAL-mode DB (no non-empty -wal, no -shm).
-    // immutable=1 guarantees SQLite creates zero -wal/-shm files and mutates zero directory state.
+    // WAL DB with no non-empty -wal (-wal missing or size === 0):
+    // ?immutable=1 guarantees SQLite never creates -wal/-shm, never touches -shm bytes,
+    // works even in 0500 read-only directories, and runs in < 1 ms.
     let outcome: QueryRowsOutcome | undefined;
     let readError: unknown = null;
     let hasError = false;
@@ -283,11 +383,9 @@ function readCheckpointRowsNoDirMutation(dbPath: string, afterStepIndex: number)
       hasError = true;
     }
     const walAfter = safeStat(walPath);
-    const shmAfter = safeStat(shmPath);
     const dbStatAfter = safeStat(dbPath);
     const concurrentWrite =
       (walAfter !== null && walAfter.size > 0) ||
-      shmAfter !== null ||
       (dbStatAfter !== null &&
         (dbStatAfter.mtimeMs !== dbStatBefore.mtimeMs || dbStatAfter.size !== dbStatBefore.size));
     if (concurrentWrite && attempt + 1 < MAX_READ_ATTEMPTS) {
@@ -304,10 +402,11 @@ function readCheckpointRowsNoDirMutation(dbPath: string, afterStepIndex: number)
 
 export function executeCompactionWorkerRequest(
   request: CompactionWorkerRequest,
+  hooks?: CompactionWorkerReadHooks,
 ): Exclude<CompactionWorkerWireReply, { readonly ready: true }> {
-  const { id, dbPath, afterStepIndex } = request;
+  const { id, dbPath, afterStepIndex, snapshotDir } = request;
   try {
-    const outcome = readCheckpointRowsNoDirMutation(dbPath, afterStepIndex);
+    const outcome = readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir, hooks);
     if (outcome.kind === "corruptRow") {
       return { id, corruptRow: true };
     }
