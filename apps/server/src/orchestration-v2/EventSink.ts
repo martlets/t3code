@@ -28,6 +28,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import {
   guardSupervisorStarts,
   permitsColdCandidateCreate,
+  reconcileSupervisorCustodyEnrollment,
   SUPERVISOR_CANDIDATE_PREFIX,
 } from "./SupervisorColdCandidate.ts";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
@@ -227,6 +228,13 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    yield* sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logError("Failed to reconcile initial Supervisor custody enrollment", {
+          cause,
+        }),
+      ),
+    );
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventStore = yield* EventStore.EventStoreV2;
@@ -360,7 +368,7 @@ const layerBase: Layer.Layer<
             event.type === "thread.created" &&
             event.threadId.startsWith(SUPERVISOR_CANDIDATE_PREFIX)
           ) {
-            return permitsColdCandidateCreate(event.payload, coldCreateCommandId).pipe(
+            return permitsColdCandidateCreate(sql, event.payload, coldCreateCommandId).pipe(
               Effect.flatMap((allowed) =>
                 allowed
                   ? Effect.succeed(event)
@@ -608,7 +616,7 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(events)
               : events,
           );
-          yield* guardSupervisorStarts(normalized, input.effects);
+          yield* guardSupervisorStarts(sql, normalized, input.effects);
           const committed = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
@@ -668,7 +676,7 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
-            yield* guardSupervisorStarts(normalized, input.effects ?? []);
+            yield* guardSupervisorStarts(sql, normalized, input.effects ?? []);
             const storedEvents = yield* eventStore.append({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
@@ -734,7 +742,7 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
-          yield* guardSupervisorStarts(normalized, []);
+          yield* guardSupervisorStarts(sql, normalized, []);
           const storedEvents = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
@@ -774,7 +782,7 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(input.events);
-          yield* guardSupervisorStarts(normalized, []);
+          yield* guardSupervisorStarts(sql, normalized, []);
           const storedEvents = yield* eventStore.append({ events: normalized });
           const outcomes = yield* applyStoredEvents(storedEvents);
           return { committed: true as const, storedEvents, outcomes };
@@ -866,6 +874,7 @@ const layerBase: Layer.Layer<
               : undefined,
           );
           yield* guardSupervisorStarts(
+            sql,
             normalized,
             input.effects,
             input.commandType === "message.dispatch" ? input.commandId : undefined,

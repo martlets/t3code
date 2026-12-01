@@ -168,6 +168,7 @@ import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import {
+  readSupervisorCustodyStatus,
   supervisorCustodyBinding,
   verifySupervisorStartFence,
 } from "./orchestration-v2/SupervisorColdCandidate.ts";
@@ -1762,6 +1763,7 @@ export const layerWsRpc = (
         );
 
         const supervisorColdCandidate = yield* supervisorCustodyBinding();
+        const supervisorCustodyStatus = yield* readSupervisorCustodyStatus(sql);
         return {
           environment,
           auth,
@@ -1814,6 +1816,7 @@ export const layerWsRpc = (
           ...(supervisorColdCandidate === undefined
             ? {}
             : { supervisorColdCandidate, supervisorStartFence: supervisorColdCandidate }),
+          supervisorCustodyStatus,
           threadFind: true,
           threadFindProgressive: true,
           secretProviderSettings: true,
@@ -2034,7 +2037,7 @@ export const layerWsRpc = (
               const fence = input.supervisorStartFence;
               yield* sql.withTransaction(
                 Effect.gen(function* () {
-                  yield* verifySupervisorStartFence(input.threadId, fence);
+                  yield* verifySupervisorStartFence(sql, input.threadId, fence);
                   const records = yield* threadManagement.getThreadRecords(input.threadId, [
                     "runs",
                     "runtimeRequests",
