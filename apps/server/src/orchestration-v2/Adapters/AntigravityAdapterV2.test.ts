@@ -19,10 +19,12 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -1754,7 +1756,7 @@ describe("AntigravityAdapterV2 native compaction telemetry", () => {
           );
         }
 
-        // Turn 2: reader hangs indefinitely -> bounded timeout allows turn to complete cleanly.
+        // Turn 2: reader hangs indefinitely -> bounded 1,500ms/2,000ms timeout allows turn to complete cleanly.
         readMode = "hang";
         const startedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
         yield* session.startTurn({
@@ -1783,7 +1785,9 @@ describe("AntigravityAdapterV2 native compaction telemetry", () => {
           ),
         );
         const turn2ElapsedMs = DateTime.toEpochMillis(yield* DateTime.now) - startedAtMs;
-        assert.isBelow(turn2ElapsedMs, 3_000);
+        // Two turn-boundary compaction syncs (turn start + turn completion), each bounded at 1,500ms read / 2,000ms sync.
+        assert.isAtLeast(turn2ElapsedMs, 2_500);
+        assert.isBelow(turn2ElapsedMs, 5_000);
         const turn2Terminal = turn2Events.find((e) => e.type === "turn.terminal");
         assert.isDefined(turn2Terminal);
         if (turn2Terminal?.type === "turn.terminal") {
@@ -1798,6 +1802,270 @@ describe("AntigravityAdapterV2 native compaction telemetry", () => {
                 "read-timeout",
           );
         assert.isDefined(timeoutCursor);
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.effect(
+    "emits strong root compactions for >250ms active-WAL reads within the 1,500ms/2,000ms turn-boundary bounds and still fails closed on true timeout",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-ag-compaction-slow-bounds-",
+        });
+        const pathService = yield* Path.Path;
+        const crypto = yield* Crypto.Crypto;
+        const host = yield* ProviderHost.ProviderHost;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* pathService.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const nativeUuid = "33333333-4444-4555-8666-777777777777";
+        const instanceId = ProviderInstanceId.make("antigravity-compaction-slow-bounds");
+
+        const slowReadStarted1 = yield* Deferred.make<void>();
+        const slowReadStarted2 = yield* Deferred.make<void>();
+        const hangReadStarted1 = yield* Deferred.make<void>();
+        const hangReadStarted2 = yield* Deferred.make<void>();
+        let readMode: "slow-ok" | "hang" = "slow-ok";
+        let slowReadCalls = 0;
+        let hangReadCalls = 0;
+
+        const baseFlavor = makeAntigravityAcpAdapterFlavor({
+          instanceId,
+          crypto,
+          fileSystem,
+          path: pathService,
+          host,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: (input) =>
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { T3_ACP_ANTIGRAVITY: "1" },
+              },
+            }).pipe(
+              Effect.provideService(Crypto.Crypto, crypto),
+              Effect.map((runtime) => ({
+                ...runtime,
+                start: () =>
+                  runtime.start().pipe(
+                    Effect.map((started) => ({
+                      ...started,
+                      sessionId: nativeUuid,
+                    })),
+                  ),
+                loadSession: () =>
+                  runtime.start().pipe(
+                    Effect.map((started) => ({
+                      ...started,
+                      sessionId: nativeUuid,
+                    })),
+                  ),
+                prompt: () =>
+                  Effect.succeed({ stopReason: "end_turn" } as EffectAcpSchema.PromptResponse),
+              })),
+            ),
+          withProcess: (_stop, task) => task,
+          // @effect-diagnostics-next-line effectSucceedWithVoid:off
+          defaultModel: Effect.succeed(undefined),
+        });
+
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            ...baseFlavor,
+            readNativeCompactions: ({ sessionId, afterStepIndex }) =>
+              readMode === "slow-ok"
+                ? Effect.gen(function* () {
+                    slowReadCalls += 1;
+                    yield* Deferred.succeed(
+                      slowReadCalls === 1 ? slowReadStarted1 : slowReadStarted2,
+                      undefined,
+                    );
+                    yield* Effect.sleep("600 millis");
+                    if (afterStepIndex >= 17) {
+                      return {
+                        state: "ok" as const,
+                        compactions: [],
+                        nextTerminalStepIndex: afterStepIndex,
+                      };
+                    }
+                    return {
+                      state: "ok" as const,
+                      compactions: [
+                        {
+                          stepIndex: 17,
+                          nativeItemId: `${sessionId}:checkpoint:17`,
+                          startedAt: DateTime.makeUnsafe(1_770_500_000_000),
+                          completedAt: DateTime.makeUnsafe(1_770_500_005_000),
+                          beforeTokenCount: 182_000,
+                        },
+                      ],
+                      nextTerminalStepIndex: 17,
+                    };
+                  })
+                : Effect.gen(function* () {
+                    hangReadCalls += 1;
+                    yield* Deferred.succeed(
+                      hangReadCalls === 1 ? hangReadStarted1 : hangReadStarted2,
+                      undefined,
+                    );
+                    return yield* Effect.never;
+                  }),
+          },
+        });
+
+        const threadId = ThreadId.make("thread-ag-slow-bounds");
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-ag-slow-bounds"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const baseAppThread = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadId,
+          projectId: ProjectId.make("project-ag-slow-bounds"),
+          title: "Antigravity slow bounds",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: workspace,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+
+        // Turn 1: 600ms slow read (>250ms old limit, <1,500ms new limit) succeeds and emits strong :root compaction.
+        const slowTurnFiber = yield* session
+          .startTurn({
+            appThread: baseAppThread,
+            threadId,
+            runId: RunId.make("run-ag-slow-1"),
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-ag-slow-1"),
+            rootNodeId: NodeId.make("node:thread:thread-ag-slow-bounds:root"),
+            providerThread,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("msg-ag-slow-1"),
+              text: "turn slow ok",
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.forkScoped);
+        const slowEventsFiber = yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(slowReadStarted1);
+        yield* TestClock.adjust("600 millis");
+        yield* Fiber.join(slowTurnFiber);
+        yield* Deferred.await(slowReadStarted2);
+        yield* TestClock.adjust("600 millis");
+        const slowOkEvents = Array.from(yield* Fiber.join(slowEventsFiber));
+
+        const slowOkCompaction = slowOkEvents.find(
+          (e) => e.type === "turn_item.updated" && e.turnItem.type === "compaction",
+        );
+        assert.isDefined(slowOkCompaction);
+        if (
+          slowOkCompaction?.type === "turn_item.updated" &&
+          slowOkCompaction.turnItem.type === "compaction"
+        ) {
+          assert.equal(slowOkCompaction.turnItem.nativeItemRef?.strength, "strong");
+          assert.equal(
+            slowOkCompaction.turnItem.nativeItemRef?.nativeId,
+            `${nativeUuid}:checkpoint:17`,
+          );
+          assert.equal(slowOkCompaction.turnItem.beforeTokenCount, 182_000);
+        }
+        const slowOkVerifiedCursor = [...slowOkEvents]
+          .reverse()
+          .find(
+            (e) =>
+              e.type === "provider_thread.updated" &&
+              e.providerThread.nativeMetadata?.antigravityCompactionCursor?.coverageState ===
+                "verified",
+          );
+        assert.isDefined(slowOkVerifiedCursor);
+
+        // Turn 2: truly hung read (>1,500ms) fails closed as unknown/read-timeout cleanly.
+        readMode = "hang";
+        const hangTurnFiber = yield* session
+          .startTurn({
+            appThread: baseAppThread,
+            threadId,
+            runId: RunId.make("run-ag-hang-2"),
+            runOrdinal: 2,
+            providerTurnOrdinal: 2,
+            attemptId: RunAttemptId.make("attempt-ag-hang-2"),
+            rootNodeId: NodeId.make("node:thread:thread-ag-slow-bounds:root"),
+            providerThread,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("msg-ag-hang-2"),
+              text: "turn hang",
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.forkScoped);
+        const hangEventsFiber = yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(hangReadStarted1);
+        yield* TestClock.adjust("1500 millis");
+        yield* Fiber.join(hangTurnFiber);
+        yield* Deferred.await(hangReadStarted2);
+        yield* TestClock.adjust("1500 millis");
+        const hangEvents = Array.from(yield* Fiber.join(hangEventsFiber));
+        const hangTimeoutCursor = [...hangEvents]
+          .reverse()
+          .find(
+            (e) =>
+              e.type === "provider_thread.updated" &&
+              e.providerThread.nativeMetadata?.antigravityCompactionCursor?.reason ===
+                "read-timeout",
+          );
+        assert.isDefined(hangTimeoutCursor);
       }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });

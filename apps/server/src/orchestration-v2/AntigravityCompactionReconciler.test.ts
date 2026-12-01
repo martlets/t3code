@@ -33,6 +33,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -168,6 +169,9 @@ const makeLayerTestWithDb = <E, R>(dbLayer: Layer.Layer<SqlClient.SqlClient, E, 
 const layerTest = makeLayerTestWithDb(SqlitePersistence.layerMemory);
 
 const ANTIGRAVITY_DRIVER = ProviderDriverKind.make("antigravity");
+const decodeProviderThreadJson = Schema.decodeEffect(
+  Schema.fromJsonString(OrchestrationV2ProviderThreadJson),
+);
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
 
 function makeAppThread(input: {
@@ -2457,5 +2461,238 @@ describe("AntigravityCompactionReconciler", () => {
           assert.equal(deferred.projectedCompactions, 5);
         }).pipe(Effect.provide(fileDbLayer), Effect.scoped);
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "defers foreground 250ms read-timeouts without stamping unknown/read-timeout and reconciles slow active-WAL threads in the 2000ms deferred pass",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sql = yield* SqlClient.SqlClient;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+
+        const stateDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-reconcile-fg-timeout-defer-",
+        });
+        const agInstanceId = ProviderInstanceId.make("antigravity");
+        const now = DateTime.makeUnsafe(1_770_400_000_000);
+        const slowUuid = "40000000-0000-4000-8000-000000000001";
+        const fastUuid = "40000000-0000-4000-8000-000000000002";
+        const hungUuid = "40000000-0000-4000-8000-000000000003";
+
+        const seedThread = (
+          threadIdStr: string,
+          ptIdStr: string,
+          uuid: string,
+          updatedAt: DateTime.Utc,
+        ) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(threadIdStr);
+            const ptId = ProviderThreadId.make(ptIdStr);
+            const cmdId = CommandId.make(`cmd-seed-${threadIdStr}`);
+            yield* eventSink.commitCommand({
+              commandId: cmdId,
+              threadId,
+              commandType: "thread.create",
+              acceptedAt: updatedAt,
+              events: [
+                {
+                  id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+                  type: "thread.created",
+                  threadId,
+                  occurredAt: updatedAt,
+                  payload: makeAppThread({
+                    id: threadId,
+                    providerInstanceId: agInstanceId,
+                    activeProviderThreadId: ptId,
+                    now: updatedAt,
+                  }),
+                },
+                {
+                  id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+                  type: "provider-thread.updated",
+                  threadId,
+                  providerInstanceId: agInstanceId,
+                  occurredAt: updatedAt,
+                  payload: makeProviderThread({
+                    id: ptId,
+                    appThreadId: threadId,
+                    providerInstanceId: agInstanceId,
+                    driver: ANTIGRAVITY_DRIVER,
+                    nativeId: uuid,
+                    now: updatedAt,
+                  }),
+                },
+              ],
+              effects: [],
+            });
+          });
+
+        // Order by updated_at DESC: slow (600ms) first, fast second, hung (>2000ms) third.
+        yield* seedThread(
+          "thread-fg-defer-slow",
+          "pt-fg-defer-slow",
+          slowUuid,
+          DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 20_000),
+        );
+        yield* seedThread(
+          "thread-fg-defer-fast",
+          "pt-fg-defer-fast",
+          fastUuid,
+          DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 10_000),
+        );
+        yield* seedThread("thread-fg-defer-hung", "pt-fg-defer-hung", hungUuid, now);
+
+        const slowFgStarted = yield* Deferred.make<void>();
+        const slowDeferredStarted = yield* Deferred.make<void>();
+        const hungDeferredStarted = yield* Deferred.make<void>();
+        const readAttemptsBySession = new Map<string, number>();
+        let fakeNowMs = 0;
+
+        const readCompactions: typeof readAntigravityCompactions = ({ sessionId }) => {
+          const attempt = (readAttemptsBySession.get(sessionId) ?? 0) + 1;
+          readAttemptsBySession.set(sessionId, attempt);
+          if (sessionId === slowUuid) {
+            return Effect.gen(function* () {
+              yield* Deferred.succeed(
+                attempt === 1 ? slowFgStarted : slowDeferredStarted,
+                undefined,
+              );
+              yield* Effect.sleep("600 millis");
+              return {
+                state: "ok" as const,
+                nextTerminalStepIndex: 42,
+                compactions: [
+                  {
+                    stepIndex: 42,
+                    nativeItemId: `${slowUuid}:checkpoint:42`,
+                    startedAt: DateTime.makeUnsafe(1_770_400_001_000),
+                    completedAt: DateTime.makeUnsafe(1_770_400_006_000),
+                    beforeTokenCount: 195_000,
+                  },
+                ],
+              };
+            });
+          }
+          if (sessionId === fastUuid) {
+            return Effect.succeed({
+              state: "ok" as const,
+              nextTerminalStepIndex: 11,
+              compactions: [
+                {
+                  stepIndex: 11,
+                  nativeItemId: `${fastUuid}:checkpoint:11`,
+                  startedAt: DateTime.makeUnsafe(1_770_400_002_000),
+                  completedAt: DateTime.makeUnsafe(1_770_400_007_000),
+                  beforeTokenCount: 120_000,
+                },
+              ],
+            });
+          }
+          return Deferred.succeed(hungDeferredStarted, undefined).pipe(
+            Effect.andThen(Effect.never),
+          );
+        };
+
+        const foregroundFiber = yield* reconcilePersistedAntigravityCompactions({
+          stateDir,
+          startupBudgetMs: 2_000,
+          nowMs: () => fakeNowMs,
+          yieldBetweenThreads: Effect.void,
+          readCompactions,
+        }).pipe(Effect.forkScoped);
+
+        yield* Deferred.await(slowFgStarted);
+        fakeNowMs += 250;
+        yield* TestClock.adjust("250 millis");
+        const foreground = yield* Fiber.join(foregroundFiber);
+
+        // Foreground must stay strictly within 2,000ms and defer the slow thread cleanly
+        // (instead of stamping unknown/read-timeout when remaining startup budget > 250ms).
+        assert.isAtMost(foreground.summary.elapsedMs, 2_000);
+        assert.isTrue(foreground.summary.budgetExhausted);
+        assert.equal(foreground.summary.scannedThreads, 0);
+        assert.equal(foreground.summary.deferredThreads, 3);
+        assert.equal(foreground.summary.unknownThreads, 0);
+        assert.isNotNull(foreground.continueDeferred);
+
+        const slowPtBeforeDeferredRows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = 'pt-fg-defer-slow'
+        `;
+        const slowPtBeforeDeferred = yield* decodeProviderThreadJson(
+          slowPtBeforeDeferredRows[0]!.payload_json,
+        );
+        assert.isUndefined(slowPtBeforeDeferred.nativeMetadata?.antigravityCompactionCursor);
+
+        // Post-activation deferred pass uses DEFERRED_PER_THREAD_READ_TIMEOUT_MS (2,000 ms):
+        // the 600ms slow thread and fast thread both verify cleanly, while the truly hung thread
+        // fails closed as unknown/read-timeout at 2,000ms.
+        const deferredFiber = yield* foreground.continueDeferred!.pipe(Effect.forkScoped);
+        yield* Deferred.await(slowDeferredStarted);
+        fakeNowMs += 600;
+        yield* TestClock.adjust("600 millis");
+        yield* Deferred.await(hungDeferredStarted);
+        fakeNowMs += 2_000;
+        yield* TestClock.adjust("2000 millis");
+        const deferred = yield* Fiber.join(deferredFiber);
+
+        assert.equal(deferred.totalEligibleThreads, 3);
+        assert.equal(deferred.scannedThreads, 3);
+        assert.equal(deferred.deferredThreads, 0);
+        assert.equal(deferred.updatedThreads, 3);
+        assert.equal(deferred.projectedCompactions, 2);
+        assert.equal(deferred.unknownThreads, 1);
+        assert.equal(readAttemptsBySession.get(slowUuid), 2);
+
+        const slowItemId = ids.derive.turnItemFromProviderItem({
+          driver: ANTIGRAVITY_DRIVER,
+          nativeItemId: `${slowUuid}:checkpoint:42`,
+        });
+        const slowItem = yield* projections.getTurnItem({
+          threadId: ThreadId.make("thread-fg-defer-slow"),
+          itemId: slowItemId,
+        });
+        assert.isNotNull(slowItem);
+        assert.equal(slowItem?.type, "compaction");
+        if (slowItem?.type === "compaction") {
+          assert.equal(slowItem.nativeItemRef?.strength, "strong");
+          assert.equal(slowItem.beforeTokenCount, 195_000);
+        }
+
+        const slowPtAfterDeferredRows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = 'pt-fg-defer-slow'
+        `;
+        const slowPtAfterDeferred = yield* decodeProviderThreadJson(
+          slowPtAfterDeferredRows[0]!.payload_json,
+        );
+        assert.equal(
+          slowPtAfterDeferred.nativeMetadata?.antigravityCompactionCursor?.coverageState,
+          "verified",
+        );
+        assert.equal(
+          slowPtAfterDeferred.nativeMetadata?.antigravityCompactionCursor?.lastTerminalStepIndex,
+          42,
+        );
+
+        const hungPtAfterDeferredRows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = 'pt-fg-defer-hung'
+        `;
+        const hungPtAfterDeferred = yield* decodeProviderThreadJson(
+          hungPtAfterDeferredRows[0]!.payload_json,
+        );
+        assert.equal(
+          hungPtAfterDeferred.nativeMetadata?.antigravityCompactionCursor?.coverageState,
+          "unknown",
+        );
+        assert.equal(
+          hungPtAfterDeferred.nativeMetadata?.antigravityCompactionCursor?.reason,
+          "read-timeout",
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 });

@@ -4,8 +4,8 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Synchronous snapshot cleanup on child exit and process exit guarantees zero leaked temp DB copies.
 import * as NodeFS from "node:fs";
-// @effect-diagnostics-next-line nodeBuiltinImport:off - Direct read-only lstat avoids Effect FileSystem overhead and keeps symlink checks exact.
-import * as NodeFSP from "node:fs/promises";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - FileHandle type for /proc/self/fd-pinned async sweep.
+import type * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Path join for profile-local conversation DB path without requiring Path service.
 import * as NodePath from "node:path";
@@ -547,6 +547,7 @@ function readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, assignedSnapsh
   const tmpWal = tmpDb + "-wal";
 
   try {
+    let copyStable = false;
     for (let copyAttempt = 0; copyAttempt <= MAX_SNAPSHOT_COPY_RETRIES; copyAttempt += 1) {
       if (copyAttempt > 0) {
         cleanSnapshotFiles(tmpDb);
@@ -583,8 +584,13 @@ function readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, assignedSnapsh
       const dbChanged = statsChanged(dbBefore, dbAfter);
       const walChanged = statsChanged(walBefore, walAfter);
       if (!dbChanged && !walChanged) {
+        copyStable = true;
         break;
       }
+    }
+
+    if (!copyStable) {
+      return { kind: "busy" };
     }
 
     let db;
@@ -682,6 +688,10 @@ function handleRequest(request) {
       writeReply({ id, corruptRow: true });
       return;
     }
+    if (outcome.kind === "busy") {
+      writeReply({ id, busy: true });
+      return;
+    }
     writeReply({ id, rows: outcome.rows });
   } catch (error) {
     writeReply({
@@ -765,9 +775,688 @@ const activeWorkers = new Set<ReaderWorker>();
 const terminatingWorkers = new Set<ReaderWorker>();
 const terminationDrainWaiters = new Set<() => void>();
 const trackedSnapshotDirs = new Set<string>();
+const STALE_POOL_SNAPSHOT_DIR_PATTERN = /^t3-ag-wal-pool-([1-9]\d*)-.+$/;
+const MAX_STALE_POOL_SWEEP_DEPTH = 2;
+const MAX_STALE_POOL_SWEEP_DIRS = 64;
+const MAX_STALE_POOL_SWEEP_ROOT_ENTRIES = 16_384;
+const MAX_STALE_POOL_SWEEP_ENTRIES = 512;
+const MAX_STALE_POOL_SWEEP_BUDGET_MS = 100;
 let poolSnapshotRoot: string | null = null;
 let nextWorkerRequestId = 1;
 let processExitCleanupInstalled = false;
+let stalePoolSnapshotSweepStarted = false;
+
+function getErrnoCode(error: unknown): unknown {
+  return typeof error === "object" && error !== null
+    ? (error as { readonly code?: unknown }).code
+    : undefined;
+}
+
+function isOwnerOnlyWritable(stat: NodeFS.BigIntStats): boolean {
+  return (stat.mode & 0o022n) === 0n;
+}
+
+async function canUseProcSelfFdDir(fd: number, fdStat: NodeFS.BigIntStats): Promise<boolean> {
+  try {
+    const procStat = await NodeFS.promises.stat(`/proc/self/fd/${fd}`, { bigint: true });
+    return procStat.isDirectory() && procStat.dev === fdStat.dev && procStat.ino === fdStat.ino;
+  } catch {
+    return false;
+  }
+}
+
+interface StalePoolSweepContext {
+  readonly currentUid: number;
+  readonly currentUidBigInt: bigint;
+  readonly oDirectory: number;
+  readonly oNoFollow: number;
+  readonly customCanUseProcSelfFd?: (
+    fd: number,
+    fdStat: NodeFS.Stats,
+  ) => boolean | Promise<boolean>;
+  readonly beforePhase2?: () => void | Promise<void>;
+  readonly beforeFinalRmdir?: (dirPath: string) => void | Promise<void>;
+  readonly maxDepth: number;
+  readonly maxDirs: number;
+  readonly maxRootEntries: number;
+  readonly maxEntries: number;
+  readonly deadlineMs: number;
+  readonly nowMs: () => number;
+  dirsVisited: number;
+  rootEntriesVisited: number;
+  entriesVisited: number;
+  budgetExhausted: boolean;
+  procSelfFdAborted: boolean;
+  identityMismatchAborted: boolean;
+  scanLimitReached: boolean;
+}
+
+interface VerifiedDirPlan {
+  readonly name: string;
+  readonly logicalPath: string;
+  readonly depth: number;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly files: ReadonlyArray<string>;
+  readonly subdirs: ReadonlyArray<VerifiedDirPlan>;
+  readonly complete: boolean;
+}
+
+type PreVerifyTreeResult =
+  | { readonly status: "ok"; readonly plan: VerifiedDirPlan }
+  | { readonly status: "skip" }
+  | { readonly status: "incomplete" }
+  | { readonly status: "aborted" };
+
+function isSweepStopped(ctx: StalePoolSweepContext): boolean {
+  if (ctx.procSelfFdAborted || ctx.identityMismatchAborted || ctx.budgetExhausted) {
+    return true;
+  }
+  if (ctx.nowMs() >= ctx.deadlineMs) {
+    ctx.budgetExhausted = true;
+    return true;
+  }
+  return false;
+}
+
+async function verifyProcSelfFdDir(
+  handle: NodeFSP.FileHandle,
+  fdStat: NodeFS.BigIntStats,
+  ctx: StalePoolSweepContext,
+): Promise<boolean> {
+  if (isSweepStopped(ctx)) {
+    return false;
+  }
+  let ok = false;
+  try {
+    if (ctx.customCanUseProcSelfFd !== undefined) {
+      const numberStat = await handle.stat();
+      ok = Boolean(await ctx.customCanUseProcSelfFd(handle.fd, numberStat));
+    } else {
+      ok = await canUseProcSelfFdDir(handle.fd, fdStat);
+    }
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    ctx.procSelfFdAborted = true;
+    return false;
+  }
+  if (isSweepStopped(ctx)) {
+    return false;
+  }
+  return true;
+}
+
+function isSafeSingleEntryName(name: string): boolean {
+  return (
+    name.length > 0 && name !== "." && name !== ".." && !name.includes("/") && !name.includes("\\")
+  );
+}
+
+/**
+ * Read-only `/proc/self/fd`-pinned pre-verification pass (`O_DIRECTORY | O_NOFOLLOW`,
+ * owner-UID + `(mode & 0o022) === 0`, streaming `opendir`). Issues ZERO `unlink` or `rmdir`
+ * calls and aborts the entire sweep (`procSelfFdAborted = true`) if `canUseProcSelfFd` or
+ * opening/reading a verified `/proc/self/fd/<fd>` directory stream fails anywhere in the tree.
+ */
+async function preVerifyOwnedDirectoryTree(
+  parentFd: number,
+  entryName: string,
+  logicalPath: string,
+  depth: number,
+  ctx: StalePoolSweepContext,
+): Promise<PreVerifyTreeResult> {
+  if (!isSafeSingleEntryName(entryName) || depth > ctx.maxDepth) {
+    return { status: "skip" };
+  }
+  if (isSweepStopped(ctx)) {
+    return { status: "aborted" };
+  }
+
+  const entryProcPath = `/proc/self/fd/${parentFd}/${entryName}`;
+  let dirHandle: NodeFSP.FileHandle | null = null;
+  try {
+    dirHandle = await NodeFS.promises.open(
+      entryProcPath,
+      NodeFS.constants.O_RDONLY | ctx.oDirectory | ctx.oNoFollow,
+    );
+    if (isSweepStopped(ctx)) {
+      return { status: "aborted" };
+    }
+    const dirStat = await dirHandle.stat({ bigint: true });
+    if (
+      !dirStat.isDirectory() ||
+      dirStat.uid !== ctx.currentUidBigInt ||
+      !isOwnerOnlyWritable(dirStat)
+    ) {
+      return { status: "skip" };
+    }
+    if (!(await verifyProcSelfFdDir(dirHandle, dirStat, ctx))) {
+      return { status: "aborted" };
+    }
+
+    const dirProcPath = `/proc/self/fd/${dirHandle.fd}`;
+    const files: Array<string> = [];
+    const subdirs: Array<VerifiedDirPlan> = [];
+    let complete = true;
+
+    let dirStream: NodeFS.Dir | null = null;
+    try {
+      if (isSweepStopped(ctx)) {
+        return { status: "aborted" };
+      }
+      if (ctx.entriesVisited >= ctx.maxEntries) {
+        ctx.scanLimitReached = true;
+        return { status: "incomplete" };
+      }
+      try {
+        dirStream = await NodeFS.promises.opendir(dirProcPath);
+      } catch {
+        ctx.procSelfFdAborted = true;
+        return { status: "aborted" };
+      }
+      while (true) {
+        if (isSweepStopped(ctx)) {
+          return { status: "aborted" };
+        }
+        if (ctx.entriesVisited >= ctx.maxEntries) {
+          ctx.scanLimitReached = true;
+          return { status: "incomplete" };
+        }
+        let dirent: NodeFS.Dirent | null;
+        try {
+          dirent = await dirStream.read();
+        } catch {
+          ctx.procSelfFdAborted = true;
+          return { status: "aborted" };
+        }
+        if (dirent === null) {
+          break;
+        }
+        ctx.entriesVisited += 1;
+        if (isSweepStopped(ctx)) {
+          return { status: "aborted" };
+        }
+
+        const childName = dirent.name;
+        if (!isSafeSingleEntryName(childName)) {
+          complete = false;
+          continue;
+        }
+
+        const childProcPath = `${dirProcPath}/${childName}`;
+        let childStat: NodeFS.Stats;
+        try {
+          childStat = await NodeFS.promises.lstat(childProcPath);
+        } catch (error) {
+          if (getErrnoCode(error) !== "ENOENT") {
+            complete = false;
+          }
+          continue;
+        }
+        if (isSweepStopped(ctx)) {
+          return { status: "aborted" };
+        }
+
+        if (childStat.isSymbolicLink()) {
+          // Never follow or unlink symlinks inside a candidate directory.
+          complete = false;
+          continue;
+        }
+
+        if (childStat.isDirectory()) {
+          if (depth >= ctx.maxDepth) {
+            complete = false;
+            continue;
+          }
+          const childRes = await preVerifyOwnedDirectoryTree(
+            dirHandle.fd,
+            childName,
+            NodePath.join(logicalPath, childName),
+            depth + 1,
+            ctx,
+          );
+          if (childRes.status === "aborted") {
+            return { status: "aborted" };
+          }
+          if (childRes.status === "incomplete") {
+            return { status: "incomplete" };
+          }
+          if (childRes.status === "skip") {
+            complete = false;
+            continue;
+          }
+          subdirs.push(childRes.plan);
+          if (!childRes.plan.complete) {
+            complete = false;
+          }
+          continue;
+        }
+
+        if (childStat.isFile()) {
+          if (childStat.uid !== ctx.currentUid) {
+            complete = false;
+            continue;
+          }
+          files.push(childName);
+          continue;
+        }
+
+        // Refuse FIFOs, sockets, device nodes, or other non-regular entries.
+        complete = false;
+      }
+    } finally {
+      if (dirStream !== null) {
+        try {
+          await dirStream.close();
+        } catch {
+          // ignore close failure
+        }
+      }
+    }
+
+    return {
+      status: "ok",
+      plan: {
+        name: entryName,
+        logicalPath,
+        depth,
+        dev: dirStat.dev,
+        ino: dirStat.ino,
+        files,
+        subdirs,
+        complete,
+      },
+    };
+  } catch {
+    return isSweepStopped(ctx) ? { status: "aborted" } : { status: "skip" };
+  } finally {
+    if (dirHandle !== null) {
+      try {
+        await dirHandle.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+/**
+ * Phase 2 `/proc/self/fd`-pinned deletion: aborts all further deletions on any non-`ENOENT` reopen
+ * error, stat failure, or `(dev, ino)`/owner/mode mismatch, and checks deadline right before OS ops.
+ */
+async function deleteVerifiedOwnedDirectoryTree(
+  parentHandle: NodeFSP.FileHandle,
+  parentStat: NodeFS.BigIntStats,
+  plan: VerifiedDirPlan,
+  ctx: StalePoolSweepContext,
+): Promise<boolean> {
+  if (isSweepStopped(ctx)) {
+    return false;
+  }
+
+  const entryProcPath = `/proc/self/fd/${parentHandle.fd}/${plan.name}`;
+  let dirHandle: NodeFSP.FileHandle | null = null;
+  try {
+    try {
+      dirHandle = await NodeFS.promises.open(
+        entryProcPath,
+        NodeFS.constants.O_RDONLY | ctx.oDirectory | ctx.oNoFollow,
+      );
+    } catch (error) {
+      if (getErrnoCode(error) !== "ENOENT") {
+        ctx.identityMismatchAborted = true;
+      }
+      return false;
+    }
+    if (isSweepStopped(ctx)) {
+      return false;
+    }
+    let dirStat: NodeFS.BigIntStats;
+    try {
+      dirStat = await dirHandle.stat({ bigint: true });
+    } catch {
+      ctx.identityMismatchAborted = true;
+      return false;
+    }
+    if (
+      !dirStat.isDirectory() ||
+      dirStat.uid !== ctx.currentUidBigInt ||
+      !isOwnerOnlyWritable(dirStat) ||
+      dirStat.dev !== plan.dev ||
+      dirStat.ino !== plan.ino
+    ) {
+      ctx.identityMismatchAborted = true;
+      return false;
+    }
+    if (!(await verifyProcSelfFdDir(dirHandle, dirStat, ctx))) {
+      return false;
+    }
+
+    for (const childPlan of plan.subdirs) {
+      if (isSweepStopped(ctx)) {
+        return false;
+      }
+      if (!(await deleteVerifiedOwnedDirectoryTree(dirHandle, dirStat, childPlan, ctx))) {
+        return false;
+      }
+    }
+
+    const dirProcPath = `/proc/self/fd/${dirHandle.fd}`;
+    for (const fileName of plan.files) {
+      if (isSweepStopped(ctx)) {
+        return false;
+      }
+      const childProcPath = `${dirProcPath}/${fileName}`;
+      let childStat: NodeFS.Stats;
+      try {
+        childStat = await NodeFS.promises.lstat(childProcPath);
+      } catch (error) {
+        if (getErrnoCode(error) === "ENOENT") {
+          continue;
+        }
+        return false;
+      }
+      if (isSweepStopped(ctx)) {
+        return false;
+      }
+      if (childStat.isSymbolicLink() || !childStat.isFile() || childStat.uid !== ctx.currentUid) {
+        return false;
+      }
+      if (!(await verifyProcSelfFdDir(dirHandle, dirStat, ctx))) {
+        return false;
+      }
+      if (isSweepStopped(ctx)) {
+        return false;
+      }
+      try {
+        await NodeFS.promises.unlink(childProcPath);
+      } catch (error) {
+        if (getErrnoCode(error) !== "ENOENT") {
+          return false;
+        }
+      }
+    }
+  } catch {
+    return false;
+  } finally {
+    if (dirHandle !== null) {
+      try {
+        await dirHandle.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+
+  if (isSweepStopped(ctx)) {
+    return false;
+  }
+  if (plan.depth === 0 && ctx.beforeFinalRmdir !== undefined) {
+    await ctx.beforeFinalRmdir(plan.logicalPath);
+    if (isSweepStopped(ctx)) {
+      return false;
+    }
+  }
+  if (!(await verifyProcSelfFdDir(parentHandle, parentStat, ctx))) {
+    return false;
+  }
+  if (isSweepStopped(ctx)) {
+    return false;
+  }
+  try {
+    await NodeFS.promises.rmdir(entryProcPath);
+    return true;
+  } catch {
+    // Gracefully ignore ENOTDIR/ENOENT/ENOTEMPTY/ELOOP/EPERM/EACCES on kernel rmdir(2).
+    return false;
+  }
+}
+
+function isPidDeadEsrch(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return getErrnoCode(error) === "ESRCH";
+  }
+}
+
+export async function sweepStaleAntigravityCompactionSnapshotDirs(
+  baseDir: string = NodeOS.tmpdir(),
+  isPidDead: (pid: number) => boolean = isPidDeadEsrch,
+  options?: {
+    readonly beforePhase2?: () => void | Promise<void>;
+    readonly beforeFinalRmdir?: (dirPath: string) => void | Promise<void>;
+    readonly canUseProcSelfFd?: (fd: number, fdStat: NodeFS.Stats) => boolean | Promise<boolean>;
+    readonly maxDepth?: number;
+    readonly maxDirs?: number;
+    readonly maxRootEntries?: number;
+    readonly maxEntries?: number;
+    readonly budgetMs?: number;
+    readonly nowMs?: () => number;
+  },
+): Promise<ReadonlyArray<string>> {
+  const removed: Array<string> = [];
+  const oDirectory = NodeFS.constants.O_DIRECTORY;
+  const oNoFollow = NodeFS.constants.O_NOFOLLOW;
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (typeof oDirectory !== "number" || typeof oNoFollow !== "number" || currentUid === null) {
+    return removed;
+  }
+
+  const maxDepth = Math.max(0, options?.maxDepth ?? MAX_STALE_POOL_SWEEP_DEPTH);
+  const maxDirs = Math.max(0, options?.maxDirs ?? MAX_STALE_POOL_SWEEP_DIRS);
+  const maxRootEntries = Math.max(0, options?.maxRootEntries ?? MAX_STALE_POOL_SWEEP_ROOT_ENTRIES);
+  const maxEntries = Math.max(0, options?.maxEntries ?? MAX_STALE_POOL_SWEEP_ENTRIES);
+  const budgetMs = Math.max(0, options?.budgetMs ?? MAX_STALE_POOL_SWEEP_BUDGET_MS);
+  const nowMs = options?.nowMs ?? (() => performance.now());
+
+  if (maxDirs === 0 || maxRootEntries === 0 || maxEntries === 0 || budgetMs === 0) {
+    return removed;
+  }
+
+  const ctx: StalePoolSweepContext = {
+    currentUid,
+    currentUidBigInt: BigInt(currentUid),
+    oDirectory,
+    oNoFollow,
+    ...(options?.canUseProcSelfFd !== undefined
+      ? { customCanUseProcSelfFd: options.canUseProcSelfFd }
+      : {}),
+    ...(options?.beforePhase2 !== undefined ? { beforePhase2: options.beforePhase2 } : {}),
+    ...(options?.beforeFinalRmdir !== undefined
+      ? { beforeFinalRmdir: options.beforeFinalRmdir }
+      : {}),
+    maxDepth,
+    maxDirs,
+    maxRootEntries,
+    maxEntries,
+    deadlineMs: nowMs() + budgetMs,
+    nowMs,
+    dirsVisited: 0,
+    rootEntriesVisited: 0,
+    entriesVisited: 0,
+    budgetExhausted: false,
+    procSelfFdAborted: false,
+    identityMismatchAborted: false,
+    scanLimitReached: false,
+  };
+
+  let tmpHandle: NodeFSP.FileHandle | null = null;
+  try {
+    if (isSweepStopped(ctx)) {
+      return removed;
+    }
+    tmpHandle = await NodeFS.promises.open(
+      baseDir,
+      NodeFS.constants.O_RDONLY | oDirectory | oNoFollow,
+    );
+    if (isSweepStopped(ctx)) {
+      return removed;
+    }
+    const tmpStat = await tmpHandle.stat({ bigint: true });
+    if (!tmpStat.isDirectory()) {
+      return removed;
+    }
+    if (!(await verifyProcSelfFdDir(tmpHandle, tmpStat, ctx))) {
+      return removed;
+    }
+
+    // Phase 1: Streaming read-only discovery + pre-verification across selected stale pools.
+    const verifiedPools: Array<VerifiedDirPlan> = [];
+    let tmpDirStream: NodeFS.Dir | null = null;
+    try {
+      if (isSweepStopped(ctx)) {
+        return removed;
+      }
+      try {
+        tmpDirStream = await NodeFS.promises.opendir(`/proc/self/fd/${tmpHandle.fd}`);
+      } catch {
+        ctx.procSelfFdAborted = true;
+        return removed;
+      }
+      while (true) {
+        if (
+          isSweepStopped(ctx) ||
+          ctx.scanLimitReached ||
+          ctx.rootEntriesVisited >= ctx.maxRootEntries ||
+          ctx.entriesVisited >= ctx.maxEntries ||
+          ctx.dirsVisited >= ctx.maxDirs
+        ) {
+          break;
+        }
+        let dirent: NodeFS.Dirent | null;
+        try {
+          dirent = await tmpDirStream.read();
+        } catch {
+          ctx.procSelfFdAborted = true;
+          return removed;
+        }
+        if (dirent === null) {
+          break;
+        }
+        ctx.rootEntriesVisited += 1;
+        if (isSweepStopped(ctx)) {
+          break;
+        }
+
+        const entry = dirent.name;
+        const match = STALE_POOL_SNAPSHOT_DIR_PATTERN.exec(entry);
+        if (match === null || !isSafeSingleEntryName(entry)) {
+          continue;
+        }
+
+        if (ctx.entriesVisited >= ctx.maxEntries) {
+          ctx.scanLimitReached = true;
+          break;
+        }
+        ctx.entriesVisited += 1;
+
+        const pid = Number(match[1]);
+        if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) {
+          continue;
+        }
+        if (isSweepStopped(ctx)) {
+          break;
+        }
+        let dead = false;
+        try {
+          dead = isPidDead(pid);
+        } catch {
+          dead = false;
+        }
+        if (!dead) {
+          continue;
+        }
+        if (isSweepStopped(ctx)) {
+          break;
+        }
+
+        if (ctx.dirsVisited >= ctx.maxDirs) {
+          ctx.scanLimitReached = true;
+          break;
+        }
+        ctx.dirsVisited += 1;
+
+        const candidatePath = NodePath.join(baseDir, entry);
+        const verifyResult = await preVerifyOwnedDirectoryTree(
+          tmpHandle.fd,
+          entry,
+          candidatePath,
+          0,
+          ctx,
+        );
+        if (verifyResult.status === "aborted" || verifyResult.status === "incomplete") {
+          break;
+        }
+        if (verifyResult.status === "ok" && verifyResult.plan.complete) {
+          verifiedPools.push(verifyResult.plan);
+        }
+      }
+    } finally {
+      if (tmpDirStream !== null) {
+        try {
+          await tmpDirStream.close();
+        } catch {
+          // ignore close failure
+        }
+      }
+    }
+
+    if (ctx.procSelfFdAborted || ctx.identityMismatchAborted || isSweepStopped(ctx)) {
+      return removed;
+    }
+
+    if (ctx.beforePhase2 !== undefined) {
+      await ctx.beforePhase2();
+      if (isSweepStopped(ctx)) {
+        return removed;
+      }
+    }
+
+    // Phase 2: Delete fully-pre-verified pools while within budget; any non-ENOENT reopen error,
+    // stat failure, or (dev, ino)/owner/mode/proc-fd mismatch aborts all further deletions. Each
+    // unlink/rmdir runs a synchronous deadline check immediately before the OS call.
+    for (const poolPlan of verifiedPools) {
+      if (isSweepStopped(ctx)) {
+        break;
+      }
+      if (await deleteVerifiedOwnedDirectoryTree(tmpHandle, tmpStat, poolPlan, ctx)) {
+        removed.push(poolPlan.logicalPath);
+      }
+      if (isSweepStopped(ctx)) {
+        break;
+      }
+    }
+  } catch {
+    return removed;
+  } finally {
+    if (tmpHandle !== null) {
+      try {
+        await tmpHandle.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+
+  return removed;
+}
+
+function ensureStalePoolSnapshotSweepStarted(): void {
+  if (stalePoolSnapshotSweepStarted) {
+    return;
+  }
+  stalePoolSnapshotSweepStarted = true;
+  void sweepStaleAntigravityCompactionSnapshotDirs().catch(() => {
+    // Best-effort startup sweep must never reject unhandled.
+  });
+}
 
 function getPoolSnapshotRoot(): string {
   if (poolSnapshotRoot === null) {
@@ -906,6 +1595,7 @@ export function shutdownAntigravityCompactionReaderPool(): void {
 }
 
 function ensureProcessExitCleanup(): void {
+  ensureStalePoolSnapshotSweepStarted();
   if (processExitCleanupInstalled) {
     return;
   }
@@ -1261,6 +1951,7 @@ function acquireWorker(): ReaderWorker | null {
 }
 
 export function prewarmAntigravityCompactionReader(): void {
+  ensureStalePoolSnapshotSweepStarted();
   if (!isRunningInsideSea() || totalWorkerCount() > 0) {
     return;
   }
@@ -1380,6 +2071,16 @@ const queryCheckpointRowsOffThread = (
             Effect.fail(
               new AntigravityCompactionReaderFailure({
                 reason: "corrupt-step-row",
+              }),
+            ),
+          );
+          return;
+        }
+        if ("busy" in reply && reply.busy) {
+          resume(
+            Effect.fail(
+              new AntigravityCompactionReaderFailure({
+                reason: "busy",
               }),
             ),
           );
@@ -1535,7 +2236,7 @@ export function readAntigravityCompactions(input: {
     lockKey,
     Effect.gen(function* () {
       const stat = yield* Effect.tryPromise({
-        try: () => NodeFSP.lstat(dbPath),
+        try: () => NodeFS.promises.lstat(dbPath),
         catch: (cause) => {
           const code =
             typeof cause === "object" && cause !== null && "code" in cause

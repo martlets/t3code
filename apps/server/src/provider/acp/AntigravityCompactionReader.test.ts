@@ -7,9 +7,10 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -24,6 +25,7 @@ import {
   getAntigravityCompactionWorkerPoolStats,
   readAntigravityCompactions,
   shutdownAntigravityCompactionReaderPool,
+  sweepStaleAntigravityCompactionSnapshotDirs,
   waitForAntigravityCompactionWorkersDrained,
 } from "./AntigravityCompactionReader.ts";
 
@@ -2717,6 +2719,1618 @@ describe("AntigravityCompactionReader", () => {
           NodeFS.statSync(truncJournalPath, { bigint: true }).mtimeNs,
           truncJournalMtime,
         );
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "returns busy instead of reading an unstable final copy when WAL snapshot copy retries are exhausted in BOTH worker implementations",
+    () =>
+      Effect.gen(function* () {
+        const meta = (createdSec: number) =>
+          makeStepMetadata({
+            createdSec,
+            completedSec: createdSec + 5,
+            uncachedInput: 1_000,
+            cachedInput: 50_000,
+          });
+
+        // 1. Compiled SEA worker (antigravityCompactionReaderWorker.ts):
+        //    Mutate -wal between .db and -wal copy on EVERY attempt; verify retries exhaust
+        //    at 3 attempts, DatabaseSync is NEVER opened on the unstable copy, and reply is { id, busy: true }.
+        const workerUuid = "31313131-4242-4343-8484-575757575757";
+        const workerFixture = yield* makeProfileFixture(workerUuid);
+        const workerWalPath = `${workerFixture.dbPath}-wal`;
+        const workerWriter = new NodeSqlite.DatabaseSync(workerFixture.dbPath);
+        try {
+          workerWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(workerWriter);
+          workerWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (10, 23, 3, ?)")
+            .run(meta(1_796_000_000));
+          assert.isAbove(Number(NodeFS.statSync(workerWalPath, { bigint: true }).size), 0);
+
+          let copyAttempts = 0;
+          let snapshotOpenCalled = false;
+          const workerReply = executeCompactionWorkerRequest(
+            {
+              id: 401,
+              dbPath: workerFixture.dbPath,
+              afterStepIndex: -1,
+            },
+            {
+              onBetweenDbAndWalCopy: () => {
+                copyAttempts += 1;
+                workerWriter
+                  .prepare(
+                    "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, 3, ?)",
+                  )
+                  .run(10 + copyAttempts, meta(1_796_000_000 + copyAttempts * 10));
+              },
+              onBeforeSnapshotOpen: () => {
+                snapshotOpenCalled = true;
+              },
+            },
+          );
+          assert.equal(copyAttempts, 3);
+          assert.isFalse(snapshotOpenCalled);
+          assert.deepEqual(workerReply, { id: 401, busy: true });
+        } finally {
+          workerWriter.close();
+        }
+
+        // 2. Inline child-process worker (AntigravityCompactionReader.ts):
+        //    Pad a real WAL DB (~4 MiB) and continuously advance -wal mtime in a worker thread
+        //    so every snapshot copy attempt sees walChanged=true and returns { state: "unknown", reason: "busy" }
+        //    instead of reading the unstable final copy.
+        const poolUuid = "41414141-5252-4343-8484-585858585858";
+        const poolFixture = yield* makeProfileFixture(poolUuid);
+        const poolWalPath = `${poolFixture.dbPath}-wal`;
+        const poolWriter = new NodeSqlite.DatabaseSync(poolFixture.dbPath);
+        try {
+          poolWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(poolWriter);
+          poolWriter.exec("CREATE TABLE pad (blob BLOB NOT NULL);");
+          poolWriter.prepare("INSERT INTO pad (blob) VALUES (zeroblob(4 * 1024 * 1024))").run();
+          poolWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (10, 23, 3, ?)")
+            .run(meta(1_796_000_100));
+          assert.isAbove(Number(NodeFS.statSync(poolWalPath, { bigint: true }).size), 0);
+
+          const stopBuffer = new SharedArrayBuffer(4);
+          const stopView = new Int32Array(stopBuffer);
+          const mutator = new NodeWorkerThreads.Worker(
+            `
+            const fs = require("node:fs");
+            const { parentPort, workerData } = require("node:worker_threads");
+            const stopView = new Int32Array(workerData.stopBuffer);
+            let tick = 1_750_000_000;
+            parentPort.postMessage("ready");
+            while (Atomics.load(stopView, 0) === 0) {
+              tick += 1;
+              try {
+                fs.utimesSync(workerData.walPath, tick, tick);
+              } catch {
+                // ignore transient stat race
+              }
+            }
+            `,
+            { eval: true, workerData: { walPath: poolWalPath, stopBuffer } },
+          );
+          try {
+            yield* Effect.tryPromise(
+              () =>
+                new Promise<void>((resolve, reject) => {
+                  mutator.once("message", () => resolve());
+                  mutator.once("error", reject);
+                }),
+            );
+
+            const poolRes = yield* readAntigravityCompactions({
+              profileDirectory: poolFixture.profileDir,
+              sessionId: poolUuid,
+              afterStepIndex: -1,
+            });
+            assert.deepEqual(poolRes, { state: "unknown", reason: "busy" });
+          } finally {
+            Atomics.store(stopView, 0, 1);
+            yield* Effect.tryPromise(() => mutator.terminate()).pipe(Effect.ignore);
+          }
+
+          // Once the mutator stops, the same WAL DB reads cleanly as state: "ok".
+          const stableRes = yield* readAntigravityCompactions({
+            profileDirectory: poolFixture.profileDir,
+            sessionId: poolUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(stableRes.state, "ok");
+          if (stableRes.state === "ok") {
+            assert.deepEqual(
+              stableRes.compactions.map((c) => c.stepIndex),
+              [10],
+            );
+          }
+          assert.equal(getAntigravityCompactionWorkerPoolStats().activeSnapshotDirs, 0);
+        } finally {
+          poolWriter.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "sweeps stale dead-PID /tmp/t3-ag-wal-pool-<pid>-* directories without removing live-PID dirs, EPERM PIDs, regular files, or following/removing symlinks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-test-",
+        });
+
+        // Produce a guaranteed dead PID whose process.kill(deadPid, 0) throws ESRCH.
+        const deadChild = NodeChildProcess.spawnSync(process.execPath, ["-e", ""]);
+        const deadPid = deadChild.pid;
+        assert.isNumber(deadPid);
+        assert.isAbove(deadPid, 0);
+        const probePidKillCode = (pid: number): unknown => {
+          try {
+            process.kill(pid, 0);
+            return null;
+          } catch (error) {
+            return (error as { readonly code?: unknown }).code;
+          }
+        };
+        assert.equal(probePidKillCode(deadPid), "ESRCH");
+
+        // Spawn a real live child PID to verify live-PID dirs remain untouched.
+        const liveChild = NodeChildProcess.spawn(
+          process.execPath,
+          ["-e", "setTimeout(() => {}, 30_000)"],
+          { stdio: "ignore" },
+        );
+        const livePid = liveChild.pid;
+        assert.isDefined(livePid);
+
+        try {
+          const staleDeadDir = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-stale001`);
+          NodeFS.mkdirSync(NodePath.join(staleDeadDir, "req-1"), { recursive: true, mode: 0o700 });
+          NodeFS.writeFileSync(NodePath.join(staleDeadDir, "req-1", "session.db"), "stale");
+          NodeFS.writeFileSync(NodePath.join(staleDeadDir, "req-1", "session.db-wal"), "stale-wal");
+          NodeFS.writeFileSync(NodePath.join(staleDeadDir, "req-1", "session.db-shm"), "stale-shm");
+
+          // Symlink named t3-ag-wal-pool-<deadPid>-* pointing to an external real directory:
+          // MUST NOT be followed or removed!
+          const symlinkTargetDir = NodePath.join(baseDir, "protected-target-dir");
+          NodeFS.mkdirSync(symlinkTargetDir, { recursive: true });
+          const symlinkTargetSentinel = NodePath.join(symlinkTargetDir, "keep.txt");
+          NodeFS.writeFileSync(symlinkTargetSentinel, "do-not-delete");
+          const deadPidSymlink = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-symlink`);
+          NodeFS.symlinkSync(symlinkTargetDir, deadPidSymlink, "dir");
+
+          // Regular file matching the naming pattern: MUST NOT be removed.
+          const deadPidFile = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-plainfile`);
+          NodeFS.writeFileSync(deadPidFile, "keep-file");
+
+          // Live child PID directory: MUST NOT be removed.
+          const liveChildDir = NodePath.join(baseDir, `t3-ag-wal-pool-${livePid!}-live001`);
+          NodeFS.mkdirSync(liveChildDir, { mode: 0o700 });
+
+          // Current process PID directory: MUST NOT be removed.
+          const selfPidDir = NodePath.join(baseDir, `t3-ag-wal-pool-${process.pid}-self001`);
+          NodeFS.mkdirSync(selfPidDir, { mode: 0o700 });
+
+          // PID 1 (typically EPERM for non-root, or live if root): MUST NOT be removed.
+          const pidOneDir = NodePath.join(baseDir, "t3-ag-wal-pool-1-initpid");
+          NodeFS.mkdirSync(pidOneDir, { mode: 0o700 });
+
+          // Malformed names matching prefix but invalid PID: MUST NOT be removed.
+          const malformedZeroPidDir = NodePath.join(baseDir, "t3-ag-wal-pool-0-zero");
+          const malformedAlphaPidDir = NodePath.join(baseDir, "t3-ag-wal-pool-abc-nonnum");
+          NodeFS.mkdirSync(malformedZeroPidDir, { mode: 0o700 });
+          NodeFS.mkdirSync(malformedAlphaPidDir, { mode: 0o700 });
+
+          // Unrelated directory: MUST NOT be removed.
+          const unrelatedDir = NodePath.join(baseDir, `other-dir-${deadPid}-keep`);
+          NodeFS.mkdirSync(unrelatedDir, { mode: 0o700 });
+
+          const removed = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDir),
+          );
+          assert.deepEqual(removed, [staleDeadDir]);
+
+          assert.isFalse(NodeFS.existsSync(staleDeadDir));
+          assert.isTrue(NodeFS.lstatSync(deadPidSymlink).isSymbolicLink());
+          assert.equal(NodeFS.readFileSync(symlinkTargetSentinel, "utf8"), "do-not-delete");
+          assert.equal(NodeFS.readFileSync(deadPidFile, "utf8"), "keep-file");
+          assert.isTrue(NodeFS.existsSync(liveChildDir));
+          assert.isTrue(NodeFS.existsSync(selfPidDir));
+          assert.isTrue(NodeFS.existsSync(pidOneDir));
+          assert.isTrue(NodeFS.existsSync(malformedZeroPidDir));
+          assert.isTrue(NodeFS.existsSync(malformedAlphaPidDir));
+          assert.isTrue(NodeFS.existsSync(unrelatedDir));
+
+          // Verify explicit EPERM handling via process.kill: EPERM must NEVER remove the directory,
+          // while ESRCH removes only real directories.
+          const epermPid = 999_991;
+          const epermDir = NodePath.join(baseDir, `t3-ag-wal-pool-${epermPid}-eperm001`);
+          NodeFS.mkdirSync(epermDir, { mode: 0o700 });
+          const originalKill = process.kill.bind(process);
+          const killSpy = (pid: number, signal?: string | number): true => {
+            if (pid === epermPid && signal === 0) {
+              throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+            }
+            return originalKill(pid, signal);
+          };
+          process.kill = killSpy as typeof process.kill;
+          try {
+            const epermRemoved = yield* Effect.promise(() =>
+              sweepStaleAntigravityCompactionSnapshotDirs(baseDir),
+            );
+            assert.deepEqual(epermRemoved, []);
+            assert.isTrue(NodeFS.existsSync(epermDir));
+          } finally {
+            process.kill = originalKill;
+          }
+        } finally {
+          liveChild.kill("SIGKILL");
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "refuses TOCTOU replacement symlinks and regular files at final fd-pinned rmdir and preserves nested symlinks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-toctou-",
+        });
+        const deadPid = 999_992;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        // 1. Race case A: real stale directory is replaced by a symlink (pointing to an empty
+        // protected directory) immediately before the final rmdirSync. Kernel rmdir(2) MUST reject
+        // it with ENOTDIR and NEVER unlink the replacement symlink or its target.
+        const protectedEmptyTarget = NodePath.join(baseDir, "protected-empty-target");
+        NodeFS.mkdirSync(protectedEmptyTarget, { mode: 0o700 });
+        const raceSymlinkPath = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-race-symlink`);
+        NodeFS.mkdirSync(NodePath.join(raceSymlinkPath, "req-1"), { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(NodePath.join(raceSymlinkPath, "req-1", "session.db"), "db");
+        NodeFS.writeFileSync(NodePath.join(raceSymlinkPath, "req-1", "session.db-wal"), "wal");
+        NodeFS.writeFileSync(NodePath.join(raceSymlinkPath, "req-1", "session.db-shm"), "shm");
+
+        // 2. Race case B: real stale directory is replaced by a regular file immediately before
+        // final rmdirSync. Kernel rmdir(2) MUST reject it with ENOTDIR and preserve the file.
+        const raceFilePath = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-race-file`);
+        NodeFS.mkdirSync(NodePath.join(raceFilePath, "req-1"), { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(NodePath.join(raceFilePath, "req-1", "session.db"), "db");
+
+        // 3. Nested symlink inside a stale directory: MUST NOT be followed or unlinked, and the
+        // non-empty parent directory MUST remain intact.
+        const nestedTargetDir = NodePath.join(baseDir, "nested-symlink-target");
+        NodeFS.mkdirSync(nestedTargetDir, { mode: 0o700 });
+        const nestedSentinel = NodePath.join(nestedTargetDir, "keep-nested.txt");
+        NodeFS.writeFileSync(nestedSentinel, "intact");
+        const dirWithNestedSymlink = NodePath.join(
+          baseDir,
+          `t3-ag-wal-pool-${deadPid}-nested-symlink`,
+        );
+        NodeFS.mkdirSync(NodePath.join(dirWithNestedSymlink, "req-1"), {
+          recursive: true,
+          mode: 0o700,
+        });
+        const nestedSymlinkPath = NodePath.join(dirWithNestedSymlink, "req-1", "escape");
+        NodeFS.symlinkSync(nestedTargetDir, nestedSymlinkPath, "dir");
+
+        // 4. Clean stale directory alongside the race fixtures: MUST still be completely removed.
+        const cleanStaleDir = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-clean-ok`);
+        NodeFS.mkdirSync(NodePath.join(cleanStaleDir, "req-1"), { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(NodePath.join(cleanStaleDir, "req-1", "session.db"), "db");
+        NodeFS.writeFileSync(NodePath.join(cleanStaleDir, "req-1", "session.db-wal"), "wal");
+        NodeFS.writeFileSync(NodePath.join(cleanStaleDir, "req-1", "session.db-shm"), "shm");
+
+        const hookVisited = new Set<string>();
+        const removed = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            beforeFinalRmdir: (dirPath) => {
+              hookVisited.add(dirPath);
+              if (dirPath === raceSymlinkPath) {
+                NodeFS.rmdirSync(dirPath);
+                NodeFS.symlinkSync(protectedEmptyTarget, dirPath, "dir");
+              } else if (dirPath === raceFilePath) {
+                NodeFS.rmdirSync(dirPath);
+                NodeFS.writeFileSync(dirPath, "replacement-regular-file");
+              }
+            },
+          }),
+        );
+
+        assert.isTrue(hookVisited.has(raceSymlinkPath));
+        assert.isTrue(hookVisited.has(raceFilePath));
+        assert.isTrue(hookVisited.has(cleanStaleDir));
+        assert.deepEqual(removed, [cleanStaleDir]);
+
+        // Clean stale dir and all nested files are completely gone (0 leftovers).
+        assert.isFalse(NodeFS.existsSync(cleanStaleDir));
+
+        // Replacement symlink and its empty target directory were NEVER removed.
+        assert.isTrue(NodeFS.lstatSync(raceSymlinkPath).isSymbolicLink());
+        assert.isTrue(NodeFS.lstatSync(protectedEmptyTarget).isDirectory());
+
+        // Replacement regular file was NEVER removed and retains its exact content.
+        assert.isTrue(NodeFS.lstatSync(raceFilePath).isFile());
+        assert.equal(NodeFS.readFileSync(raceFilePath, "utf8"), "replacement-regular-file");
+
+        // Nested symlink and its target remain completely intact.
+        assert.isTrue(NodeFS.lstatSync(nestedSymlinkPath).isSymbolicLink());
+        assert.equal(NodeFS.readFileSync(nestedSentinel, "utf8"), "intact");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "fails closed with zero path-based fallback when /proc/self/fd pinning is unavailable",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-failclosed-",
+        });
+        const deadPid = 999_993;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        const staleDir = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-failclosed01`);
+        const nestedFile = NodePath.join(staleDir, "req-1", "session.db");
+        NodeFS.mkdirSync(NodePath.dirname(nestedFile), { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(nestedFile, "must-remain-intact");
+
+        // 1. /proc/self/fd unavailable on tmpDir itself -> return immediately, zero deletions.
+        const removedOnBaseFailure = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            canUseProcSelfFd: () => false,
+          }),
+        );
+        assert.deepEqual(removedOnBaseFailure, []);
+        assert.isTrue(NodeFS.existsSync(staleDir));
+        assert.equal(NodeFS.readFileSync(nestedFile, "utf8"), "must-remain-intact");
+
+        // 2. /proc/self/fd succeeds on baseDir but fails on the candidate pool dir -> skip cleanly,
+        //    zero fallback to path-based traversal or deletion.
+        let procCheckCalls = 0;
+        const removedOnDirFailure = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            canUseProcSelfFd: () => {
+              procCheckCalls += 1;
+              return procCheckCalls === 1;
+            },
+          }),
+        );
+        assert.isAtLeast(procCheckCalls, 2);
+        assert.deepEqual(removedOnDirFailure, []);
+        assert.isTrue(NodeFS.existsSync(staleDir));
+        assert.equal(NodeFS.readFileSync(nestedFile, "utf8"), "must-remain-intact");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "refuses group-writable (0o770) and world-writable (0o777) pool dirs and child subdirs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-mode-",
+        });
+        const deadPid = 999_994;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        const worldWritablePool = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-mode777`);
+        const worldWritableFile = NodePath.join(worldWritablePool, "session.db");
+        NodeFS.mkdirSync(worldWritablePool, { mode: 0o700 });
+        NodeFS.writeFileSync(worldWritableFile, "keep-777");
+        NodeFS.chmodSync(worldWritablePool, 0o777);
+        assert.notEqual(NodeFS.statSync(worldWritablePool).mode & 0o022, 0);
+
+        const groupWritablePool = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-mode770`);
+        const groupWritableFile = NodePath.join(groupWritablePool, "session.db");
+        NodeFS.mkdirSync(groupWritablePool, { mode: 0o700 });
+        NodeFS.writeFileSync(groupWritableFile, "keep-770");
+        NodeFS.chmodSync(groupWritablePool, 0o770);
+        assert.notEqual(NodeFS.statSync(groupWritablePool).mode & 0o022, 0);
+
+        const badChildPool = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-child777`);
+        const badChildSubdir = NodePath.join(badChildPool, "req-1");
+        const badChildFile = NodePath.join(badChildSubdir, "session.db");
+        NodeFS.mkdirSync(badChildSubdir, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(badChildFile, "keep-child-777");
+        NodeFS.chmodSync(badChildSubdir, 0o777);
+        assert.notEqual(NodeFS.statSync(badChildSubdir).mode & 0o022, 0);
+
+        const cleanPrivatePool = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-mode700`);
+        NodeFS.mkdirSync(NodePath.join(cleanPrivatePool, "req-1"), {
+          recursive: true,
+          mode: 0o700,
+        });
+        NodeFS.writeFileSync(NodePath.join(cleanPrivatePool, "req-1", "session.db"), "remove-me");
+
+        try {
+          const removed = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead),
+          );
+          assert.deepEqual(removed, [cleanPrivatePool]);
+          assert.isFalse(NodeFS.existsSync(cleanPrivatePool));
+
+          assert.isTrue(NodeFS.existsSync(worldWritablePool));
+          assert.equal(NodeFS.readFileSync(worldWritableFile, "utf8"), "keep-777");
+
+          assert.isTrue(NodeFS.existsSync(groupWritablePool));
+          assert.equal(NodeFS.readFileSync(groupWritableFile, "utf8"), "keep-770");
+
+          assert.isTrue(NodeFS.existsSync(badChildPool));
+          assert.isTrue(NodeFS.existsSync(badChildSubdir));
+          assert.equal(NodeFS.readFileSync(badChildFile, "utf8"), "keep-child-777");
+        } finally {
+          for (const dir of [worldWritablePool, groupWritablePool, badChildSubdir]) {
+            if (NodeFS.existsSync(dir)) {
+              NodeFS.chmodSync(dir, 0o700);
+            }
+          }
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "aborts the entire sweep with zero deletions when any nested or pool /proc/self/fd identity check fails",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-nested-abort-",
+        });
+        const deadPid = 999_996;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        // Pool A: regular sibling file + nested subdir whose canUseProcSelfFd returns false.
+        const poolA = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-poolA`);
+        const poolASibling = NodePath.join(poolA, "sibling.txt");
+        const poolANestedDir = NodePath.join(poolA, "req-1");
+        const poolANestedFile = NodePath.join(poolANestedDir, "session.db");
+        NodeFS.mkdirSync(poolANestedDir, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(poolASibling, "keep-sibling");
+        NodeFS.writeFileSync(poolANestedFile, "keep-nested");
+
+        // Pool B: completely separate clean stale pool.
+        const poolB = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-poolB`);
+        const poolBNestedDir = NodePath.join(poolB, "req-1");
+        const poolBNestedFile = NodePath.join(poolBNestedDir, "session.db");
+        NodeFS.mkdirSync(poolBNestedDir, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(poolBNestedFile, "keep-poolB");
+
+        const nestedStat = NodeFS.statSync(poolANestedDir);
+        const removedOnNestedFailure = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            canUseProcSelfFd: (_fd, fdStat) =>
+              !(fdStat.dev === nestedStat.dev && fdStat.ino === nestedStat.ino),
+          }),
+        );
+
+        assert.deepEqual(removedOnNestedFailure, []);
+        assert.isTrue(NodeFS.existsSync(poolA));
+        assert.equal(NodeFS.readFileSync(poolASibling, "utf8"), "keep-sibling");
+        assert.isTrue(NodeFS.existsSync(poolANestedDir));
+        assert.equal(NodeFS.readFileSync(poolANestedFile, "utf8"), "keep-nested");
+        assert.isTrue(NodeFS.existsSync(poolB));
+        assert.equal(NodeFS.readFileSync(poolBNestedFile, "utf8"), "keep-poolB");
+
+        // Also verify pool-level /proc/self/fd failure aborts the entire sweep (Pool B stays intact).
+        const poolAStat = NodeFS.statSync(poolA);
+        const removedOnPoolFailure = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            canUseProcSelfFd: (_fd, fdStat) =>
+              !(fdStat.dev === poolAStat.dev && fdStat.ino === poolAStat.ino),
+          }),
+        );
+
+        assert.deepEqual(removedOnPoolFailure, []);
+        assert.equal(NodeFS.readFileSync(poolASibling, "utf8"), "keep-sibling");
+        assert.equal(NodeFS.readFileSync(poolANestedFile, "utf8"), "keep-nested");
+        assert.equal(NodeFS.readFileSync(poolBNestedFile, "utf8"), "keep-poolB");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "enforces cooperative maxDirs, maxRootEntries, maxEntries, and budgetMs sweep caps cleanly without throwing",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const deadPid = 999_995;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        // 1. maxDirs cap: 5 empty stale pool dirs with maxDirs=2 removes exactly 2 and leaves 3.
+        const maxDirsBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-maxdirs-",
+        });
+        const maxDirsPools = Array.from({ length: 5 }, (_, idx) => {
+          const dir = NodePath.join(maxDirsBase, `t3-ag-wal-pool-${deadPid}-dir${idx}`);
+          NodeFS.mkdirSync(dir, { mode: 0o700 });
+          return dir;
+        });
+        const removedMaxDirs = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(maxDirsBase, alwaysDead, {
+            maxDirs: 2,
+          }),
+        );
+        assert.equal(removedMaxDirs.length, 2);
+        const remainingMaxDirs = maxDirsPools.filter((dir) => NodeFS.existsSync(dir));
+        assert.equal(remainingMaxDirs.length, 3);
+
+        // 2. maxEntries cap on nested files: 1 stale pool dir containing 6 files with maxEntries=3
+        //    aborts pre-verification cleanly with zero deletions (all 6 files and pool remain intact).
+        const maxEntriesBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-maxentries-",
+        });
+        const heavyPool = NodePath.join(maxEntriesBase, `t3-ag-wal-pool-${deadPid}-heavy`);
+        NodeFS.mkdirSync(heavyPool, { mode: 0o700 });
+        const heavyFiles = Array.from({ length: 6 }, (_, idx) => {
+          const filePath = NodePath.join(heavyPool, `file-${idx}.db`);
+          NodeFS.writeFileSync(filePath, `payload-${idx}`);
+          return filePath;
+        });
+        const removedMaxEntries = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(maxEntriesBase, alwaysDead, {
+            maxEntries: 3,
+          }),
+        );
+        assert.deepEqual(removedMaxEntries, []);
+        assert.isTrue(NodeFS.existsSync(heavyPool));
+        const remainingHeavyFiles = heavyFiles.filter((filePath) => NodeFS.existsSync(filePath));
+        assert.equal(remainingHeavyFiles.length, 6);
+
+        // 3. maxEntries cap on live-PID matching pool dirs:
+        //    a) Default maxEntries (512) with 513 live-PID matching pool dirs performs at most 512 PID checks.
+        const live513Base = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-live513-",
+        });
+        for (let idx = 0; idx < 513; idx += 1) {
+          NodeFS.mkdirSync(NodePath.join(live513Base, `t3-ag-wal-pool-${500_000 + idx}-live`), {
+            mode: 0o700,
+          });
+        }
+        let defaultLivePidChecks = 0;
+        const removedLive513 = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(
+            live513Base,
+            () => {
+              defaultLivePidChecks += 1;
+              return false;
+            },
+            { budgetMs: 5_000 },
+          ),
+        );
+        assert.deepEqual(removedLive513, []);
+        assert.equal(defaultLivePidChecks, 512);
+
+        //    b) Configured maxEntries=5 with 10 live-PID matching pool dirs performs at most 5 PID checks.
+        const live10Base = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-live10-",
+        });
+        for (let idx = 0; idx < 10; idx += 1) {
+          NodeFS.mkdirSync(NodePath.join(live10Base, `t3-ag-wal-pool-${600_000 + idx}-live`), {
+            mode: 0o700,
+          });
+        }
+        let smallLivePidChecks = 0;
+        const removedLive10 = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(
+            live10Base,
+            () => {
+              smallLivePidChecks += 1;
+              return false;
+            },
+            { maxEntries: 5, budgetMs: 5_000 },
+          ),
+        );
+        assert.deepEqual(removedLive10, []);
+        assert.equal(smallLivePidChecks, 5);
+
+        // 4. maxRootEntries cap: stops top-level streaming opendir scan cleanly after at most maxRootEntries.
+        const maxRootBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-maxroot-",
+        });
+        for (let idx = 0; idx < 12; idx += 1) {
+          NodeFS.writeFileSync(NodePath.join(maxRootBase, `unrelated-${idx}.tmp`), "x");
+        }
+        const rootCapPools = Array.from({ length: 12 }, (_, idx) => {
+          const dir = NodePath.join(maxRootBase, `t3-ag-wal-pool-${deadPid}-root${idx}`);
+          NodeFS.mkdirSync(dir, { mode: 0o700 });
+          return dir;
+        });
+        let rootCapPidChecks = 0;
+        const removedRootCap = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(
+            maxRootBase,
+            (pid) => {
+              rootCapPidChecks += 1;
+              return pid === deadPid;
+            },
+            { maxRootEntries: 4, budgetMs: 5_000 },
+          ),
+        );
+        assert.isAtMost(rootCapPidChecks, 4);
+        assert.isAtMost(removedRootCap.length, 4);
+        const remainingRootCapPools = rootCapPools.filter((dir) => NodeFS.existsSync(dir));
+        assert.isAtLeast(remainingRootCapPools.length, 8);
+
+        // 5. budgetMs cap:
+        //    a) budgetMs=0 exits immediately with zero removals.
+        const budgetBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-budget-",
+        });
+        const budgetPools = Array.from({ length: 3 }, (_, idx) => {
+          const dir = NodePath.join(budgetBase, `t3-ag-wal-pool-${deadPid}-budget${idx}`);
+          NodeFS.mkdirSync(NodePath.join(dir, "req-1"), { recursive: true, mode: 0o700 });
+          NodeFS.writeFileSync(NodePath.join(dir, "sibling.txt"), `keep-sib-${idx}`);
+          NodeFS.writeFileSync(NodePath.join(dir, "req-1", "session.db"), `keep-db-${idx}`);
+          return dir;
+        });
+        const removedZeroBudget = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(budgetBase, alwaysDead, {
+            budgetMs: 0,
+          }),
+        );
+        assert.deepEqual(removedZeroBudget, []);
+        assert.equal(budgetPools.filter((dir) => NodeFS.existsSync(dir)).length, 3);
+
+        //    b) Deterministic clock crossing budgetMs during /proc/self/fd identity verification
+        //       issues ZERO unlinks and ZERO rmdirs (all files and dirs stay intact).
+        let verifyClockMs = 0;
+        let verifyCalls = 0;
+        const removedDuringVerifyBudget = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(budgetBase, alwaysDead, {
+            budgetMs: 100,
+            nowMs: () => verifyClockMs,
+            canUseProcSelfFd: () => {
+              verifyCalls += 1;
+              if (verifyCalls >= 2) {
+                verifyClockMs = 150;
+              }
+              return true;
+            },
+          }),
+        );
+        assert.deepEqual(removedDuringVerifyBudget, []);
+        for (const [idx, dir] of budgetPools.entries()) {
+          assert.isTrue(NodeFS.existsSync(dir));
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(dir, "sibling.txt"), "utf8"),
+            `keep-sib-${idx}`,
+          );
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(dir, "req-1", "session.db"), "utf8"),
+            `keep-db-${idx}`,
+          );
+        }
+
+        //    c) Deterministic clock crossing budgetMs right before final rmdir issues ZERO rmdirs.
+        const rmdirBudgetBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-budget-rmdir-",
+        });
+        const emptyBudgetPools = Array.from({ length: 3 }, (_, idx) => {
+          const dir = NodePath.join(rmdirBudgetBase, `t3-ag-wal-pool-${deadPid}-empty${idx}`);
+          NodeFS.mkdirSync(dir, { mode: 0o700 });
+          return dir;
+        });
+        let rmdirClockMs = 0;
+        const removedAtFinalRmdirBudget = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(rmdirBudgetBase, alwaysDead, {
+            budgetMs: 10,
+            nowMs: () => rmdirClockMs,
+            beforeFinalRmdir: () => {
+              rmdirClockMs = 25;
+            },
+          }),
+        );
+        assert.deepEqual(removedAtFinalRmdirBudget, []);
+        assert.equal(emptyBudgetPools.filter((dir) => NodeFS.existsSync(dir)).length, 3);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "completes Phase 1 across all pools before deleting anything so a Pool 2 identity failure after clean Pool 1 issues zero deletions",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-2pool-phase1-",
+        });
+        const deadPid = 999_994;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        const poolAlpha = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-alpha`);
+        const poolAlphaSibling = NodePath.join(poolAlpha, "sibling.txt");
+        const poolAlphaNestedDir = NodePath.join(poolAlpha, "req-1");
+        const poolAlphaNestedFile = NodePath.join(poolAlphaNestedDir, "session.db");
+        NodeFS.mkdirSync(poolAlphaNestedDir, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(poolAlphaSibling, "keep-alpha-sibling");
+        NodeFS.writeFileSync(poolAlphaNestedFile, "keep-alpha-nested");
+
+        const poolBeta = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-beta`);
+        const poolBetaSibling = NodePath.join(poolBeta, "sibling.txt");
+        const poolBetaNestedDir = NodePath.join(poolBeta, "req-1");
+        const poolBetaNestedFile = NodePath.join(poolBetaNestedDir, "session.db");
+        NodeFS.mkdirSync(poolBetaNestedDir, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(poolBetaSibling, "keep-beta-sibling");
+        NodeFS.writeFileSync(poolBetaNestedFile, "keep-beta-nested");
+
+        const statKey = (st: NodeFS.Stats): string => `${st.dev}:${st.ino}`;
+        const baseKey = statKey(NodeFS.statSync(baseDir));
+        const poolKeys = new Set([
+          statKey(NodeFS.statSync(poolAlpha)),
+          statKey(NodeFS.statSync(poolBeta)),
+        ]);
+        const nestedKeys = new Set([
+          statKey(NodeFS.statSync(poolAlphaNestedDir)),
+          statKey(NodeFS.statSync(poolBetaNestedDir)),
+        ]);
+
+        const unlinkSpy = vi.spyOn(NodeFS.promises, "unlink");
+        const rmdirSpy = vi.spyOn(NodeFS.promises, "rmdir");
+        try {
+          // Case A: Pool 1 (whichever pool opendir visits first) passes Phase 1 completely
+          //         (pool + nested subdir), then Pool 2 fails Phase 1 at pool level -> ZERO deletions.
+          let firstPoolKey: string | null = null;
+          let firstPoolNestedVerified = false;
+          let secondPoolFailed = false;
+          const removedPool2Fail = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+              canUseProcSelfFd: (_fd, fdStat) => {
+                const key = statKey(fdStat);
+                if (key === baseKey) {
+                  return true;
+                }
+                if (poolKeys.has(key)) {
+                  if (firstPoolKey === null) {
+                    firstPoolKey = key;
+                    return true;
+                  }
+                  if (key === firstPoolKey) {
+                    return true;
+                  }
+                  secondPoolFailed = true;
+                  return false;
+                }
+                if (nestedKeys.has(key)) {
+                  firstPoolNestedVerified = true;
+                  return true;
+                }
+                return true;
+              },
+            }),
+          );
+          assert.isNotNull(firstPoolKey);
+          assert.isTrue(firstPoolNestedVerified);
+          assert.isTrue(secondPoolFailed);
+          assert.deepEqual(removedPool2Fail, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assert.equal(NodeFS.readFileSync(poolAlphaSibling, "utf8"), "keep-alpha-sibling");
+          assert.equal(NodeFS.readFileSync(poolAlphaNestedFile, "utf8"), "keep-alpha-nested");
+          assert.equal(NodeFS.readFileSync(poolBetaSibling, "utf8"), "keep-beta-sibling");
+          assert.equal(NodeFS.readFileSync(poolBetaNestedFile, "utf8"), "keep-beta-nested");
+
+          // Case B: Pool 1 passes Phase 1 completely, Pool 2 passes at pool level, then Pool 2's
+          //         nested subdir fails Phase 1 -> ZERO deletions across both pools.
+          let firstNestedKey: string | null = null;
+          let secondNestedFailed = false;
+          const removedPool2NestedFail = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+              canUseProcSelfFd: (_fd, fdStat) => {
+                const key = statKey(fdStat);
+                if (nestedKeys.has(key)) {
+                  if (firstNestedKey === null) {
+                    firstNestedKey = key;
+                    return true;
+                  }
+                  if (key === firstNestedKey) {
+                    return true;
+                  }
+                  secondNestedFailed = true;
+                  return false;
+                }
+                return true;
+              },
+            }),
+          );
+          assert.isNotNull(firstNestedKey);
+          assert.isTrue(secondNestedFailed);
+          assert.deepEqual(removedPool2NestedFail, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assert.equal(NodeFS.readFileSync(poolAlphaSibling, "utf8"), "keep-alpha-sibling");
+          assert.equal(NodeFS.readFileSync(poolAlphaNestedFile, "utf8"), "keep-alpha-nested");
+          assert.equal(NodeFS.readFileSync(poolBetaSibling, "utf8"), "keep-beta-sibling");
+          assert.equal(NodeFS.readFileSync(poolBetaNestedFile, "utf8"), "keep-beta-nested");
+        } finally {
+          unlinkSpy.mockRestore();
+          rmdirSpy.mockRestore();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "checks deadline synchronously after verifyProcSelfFdDir resolves so zero unlink or rmdir calls are issued at or past budgetMs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const deadPid = 999_993;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        // Case 1: Clock reaches budgetMs (100ms) right as verifyProcSelfFdDir resolves before unlink.
+        const unlinkBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-sync-budget-unlink-",
+        });
+        const unlinkPool = NodePath.join(unlinkBase, `t3-ag-wal-pool-${deadPid}-unlink`);
+        const unlinkFile = NodePath.join(unlinkPool, "session.db");
+        NodeFS.mkdirSync(unlinkPool, { mode: 0o700 });
+        NodeFS.writeFileSync(unlinkFile, "keep-at-deadline");
+
+        const unlinkSpy = vi.spyOn(NodeFS.promises, "unlink");
+        const rmdirSpy = vi.spyOn(NodeFS.promises, "rmdir");
+        try {
+          let unlinkClockMs = 0;
+          let unlinkVerifyCalls = 0;
+          let armUnlinkPostHelperBoundary = false;
+          let unlinkHelperReturnedAt99 = false;
+          const removedUnlinkCase = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(unlinkBase, alwaysDead, {
+              budgetMs: 100,
+              nowMs: () => {
+                if (armUnlinkPostHelperBoundary) {
+                  armUnlinkPostHelperBoundary = false;
+                  unlinkHelperReturnedAt99 = true;
+                  unlinkClockMs = 100;
+                  return 99;
+                }
+                return unlinkClockMs;
+              },
+              canUseProcSelfFd: () => {
+                unlinkVerifyCalls += 1;
+                // Call 1: tmpDir (Phase 1)
+                // Call 2: unlinkPool (Phase 1 pre-verify)
+                // Call 3: unlinkPool (Phase 2 open)
+                // Call 4: unlinkPool (Phase 2 right before unlink)
+                if (unlinkVerifyCalls === 4) {
+                  armUnlinkPostHelperBoundary = true;
+                }
+                return true;
+              },
+            }),
+          );
+          assert.equal(unlinkVerifyCalls, 4);
+          assert.isTrue(unlinkHelperReturnedAt99);
+          assert.deepEqual(removedUnlinkCase, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assert.isTrue(NodeFS.existsSync(unlinkPool));
+          assert.equal(NodeFS.readFileSync(unlinkFile, "utf8"), "keep-at-deadline");
+
+          // Case 2: Separate fixture where clock reaches budgetMs (100ms) right as
+          //         verifyProcSelfFdDir resolves before rmdir.
+          const rmdirBase = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-ag-stale-sweep-sync-budget-rmdir-",
+          });
+          const rmdirPool = NodePath.join(rmdirBase, `t3-ag-wal-pool-${deadPid}-rmdir`);
+          NodeFS.mkdirSync(rmdirPool, { mode: 0o700 });
+
+          let rmdirClockMs = 0;
+          let rmdirVerifyCalls = 0;
+          let armRmdirPostHelperBoundary = false;
+          let rmdirHelperReturnedAt99 = false;
+          const removedRmdirCase = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(rmdirBase, alwaysDead, {
+              budgetMs: 100,
+              nowMs: () => {
+                if (armRmdirPostHelperBoundary) {
+                  armRmdirPostHelperBoundary = false;
+                  rmdirHelperReturnedAt99 = true;
+                  rmdirClockMs = 100;
+                  return 99;
+                }
+                return rmdirClockMs;
+              },
+              canUseProcSelfFd: () => {
+                rmdirVerifyCalls += 1;
+                // Call 1: tmpDir (Phase 1)
+                // Call 2: rmdirPool (Phase 1 pre-verify)
+                // Call 3: rmdirPool (Phase 2 open)
+                // Call 4: tmpDir (Phase 2 right before rmdir)
+                if (rmdirVerifyCalls === 4) {
+                  armRmdirPostHelperBoundary = true;
+                }
+                return true;
+              },
+            }),
+          );
+          assert.equal(rmdirVerifyCalls, 4);
+          assert.isTrue(rmdirHelperReturnedAt99);
+          assert.deepEqual(removedRmdirCase, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assert.isTrue(NodeFS.existsSync(rmdirPool));
+        } finally {
+          unlinkSpy.mockRestore();
+          rmdirSpy.mockRestore();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "checks nested maxEntries cap before dir.read() so maxEntries=3 reads at most 2 children (3 entries total) and skips the incomplete pool",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-nested-maxentries-exact-",
+        });
+        const deadPid = 999_992;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        const poolDir = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-threechildren`);
+        NodeFS.mkdirSync(poolDir, { mode: 0o700 });
+        const children = ["child-0.db", "child-1.db", "child-2.db"].map((name) => {
+          const full = NodePath.join(poolDir, name);
+          NodeFS.writeFileSync(full, `payload-${name}`);
+          return full;
+        });
+
+        const realOpendir = NodeFS.promises.opendir.bind(NodeFS.promises);
+        let opendirCalls = 0;
+        let closedStreams = 0;
+        let nestedDirReadCalls = 0;
+        let nestedNonNullReads = 0;
+
+        const opendirSpy = vi
+          .spyOn(NodeFS.promises, "opendir")
+          .mockImplementation(async (...args) => {
+            opendirCalls += 1;
+            const callIndex = opendirCalls;
+            const dir = await realOpendir(...args);
+            const origRead = dir.read.bind(dir);
+            const origClose = dir.close.bind(dir);
+            if (callIndex >= 2) {
+              dir.read = (async () => {
+                nestedDirReadCalls += 1;
+                const entry = await origRead();
+                if (entry !== null) {
+                  nestedNonNullReads += 1;
+                }
+                return entry;
+              }) as typeof dir.read;
+            }
+            dir.close = (async () => {
+              closedStreams += 1;
+              await origClose();
+            }) as typeof dir.close;
+            return dir;
+          });
+
+        try {
+          const removed = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+              maxEntries: 3,
+            }),
+          );
+          assert.deepEqual(removed, []);
+          assert.equal(opendirCalls, 2);
+          assert.equal(closedStreams, 2);
+          // 1 matched pool dir + 2 nested children = 3 entries total; 3rd child must never be read.
+          assert.equal(nestedDirReadCalls, 2);
+          assert.equal(nestedNonNullReads, 2);
+          assert.isTrue(NodeFS.existsSync(poolDir));
+          for (const childPath of children) {
+            assert.isTrue(NodeFS.existsSync(childPath));
+          }
+        } finally {
+          opendirSpy.mockRestore();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "aborts the entire sweep with zero deletions when Phase 1 opendir on a verified /proc/self/fd/<fd> directory fails",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-phase1-opendir-abort-",
+        });
+        const deadPid = 999_991;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        const poolAlpha = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-alpha`);
+        const poolAlphaSibling = NodePath.join(poolAlpha, "sibling.txt");
+        const poolAlphaNested = NodePath.join(poolAlpha, "req-1");
+        const poolAlphaNestedFile = NodePath.join(poolAlphaNested, "session.db");
+        NodeFS.mkdirSync(poolAlphaNested, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(poolAlphaSibling, "keep-alpha-sibling");
+        NodeFS.writeFileSync(poolAlphaNestedFile, "keep-alpha-nested");
+
+        const poolBeta = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-beta`);
+        const poolBetaSibling = NodePath.join(poolBeta, "sibling.txt");
+        const poolBetaNested = NodePath.join(poolBeta, "req-1");
+        const poolBetaNestedFile = NodePath.join(poolBetaNested, "session.db");
+        NodeFS.mkdirSync(poolBetaNested, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(poolBetaSibling, "keep-beta-sibling");
+        NodeFS.writeFileSync(poolBetaNestedFile, "keep-beta-nested");
+
+        const realOpendir = NodeFS.promises.opendir.bind(NodeFS.promises);
+        const unlinkSpy = vi.spyOn(NodeFS.promises, "unlink");
+        const rmdirSpy = vi.spyOn(NodeFS.promises, "rmdir");
+
+        try {
+          // Case A: Pool 1 scans completely (baseDir + pool1 + pool1/req-1), then opendir on
+          //         Pool 2's verified /proc/self/fd/<fd> throws ENOENT -> 0 unlinks, 0 rmdirs.
+          let opendirCallsA = 0;
+          let openedStreamsA = 0;
+          let closedStreamsA = 0;
+          let injectedPool2OpendirError = false;
+          const opendirSpyA = vi
+            .spyOn(NodeFS.promises, "opendir")
+            .mockImplementation(async (dirPath, ...rest) => {
+              opendirCallsA += 1;
+              if (opendirCallsA === 4) {
+                injectedPool2OpendirError = true;
+                throw Object.assign(
+                  new Error(`ENOENT: no such file or directory, scandir '${String(dirPath)}'`),
+                  {
+                    code: "ENOENT",
+                  },
+                );
+              }
+              const dir = await realOpendir(dirPath, ...rest);
+              openedStreamsA += 1;
+              const origClose = dir.close.bind(dir);
+              dir.close = (async () => {
+                closedStreamsA += 1;
+                await origClose();
+              }) as typeof dir.close;
+              return dir;
+            });
+
+          try {
+            const removedA = yield* Effect.promise(() =>
+              sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead),
+            );
+            assert.isTrue(injectedPool2OpendirError);
+            assert.equal(opendirCallsA, 4);
+            assert.equal(openedStreamsA, 3);
+            assert.equal(closedStreamsA, 3);
+            assert.deepEqual(removedA, []);
+            assert.equal(unlinkSpy.mock.calls.length, 0);
+            assert.equal(rmdirSpy.mock.calls.length, 0);
+            assert.equal(NodeFS.readFileSync(poolAlphaSibling, "utf8"), "keep-alpha-sibling");
+            assert.equal(NodeFS.readFileSync(poolAlphaNestedFile, "utf8"), "keep-alpha-nested");
+            assert.equal(NodeFS.readFileSync(poolBetaSibling, "utf8"), "keep-beta-sibling");
+            assert.equal(NodeFS.readFileSync(poolBetaNestedFile, "utf8"), "keep-beta-nested");
+          } finally {
+            opendirSpyA.mockRestore();
+          }
+
+          // Case B: Pool 1 scans completely, Pool 2 opens cleanly, then opendir on Pool 2's
+          //         verified nested subdir /proc/self/fd/<fd> throws EACCES -> 0 unlinks, 0 rmdirs.
+          let opendirCallsB = 0;
+          let openedStreamsB = 0;
+          let closedStreamsB = 0;
+          let injectedNestedOpendirError = false;
+          const opendirSpyB = vi
+            .spyOn(NodeFS.promises, "opendir")
+            .mockImplementation(async (dirPath, ...rest) => {
+              opendirCallsB += 1;
+              if (opendirCallsB === 5) {
+                injectedNestedOpendirError = true;
+                throw Object.assign(
+                  new Error(`EACCES: permission denied, scandir '${String(dirPath)}'`),
+                  {
+                    code: "EACCES",
+                  },
+                );
+              }
+              const dir = await realOpendir(dirPath, ...rest);
+              openedStreamsB += 1;
+              const origClose = dir.close.bind(dir);
+              dir.close = (async () => {
+                closedStreamsB += 1;
+                await origClose();
+              }) as typeof dir.close;
+              return dir;
+            });
+
+          try {
+            const removedB = yield* Effect.promise(() =>
+              sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead),
+            );
+            assert.isTrue(injectedNestedOpendirError);
+            assert.equal(opendirCallsB, 5);
+            assert.equal(openedStreamsB, 4);
+            assert.equal(closedStreamsB, 4);
+            assert.deepEqual(removedB, []);
+            assert.equal(unlinkSpy.mock.calls.length, 0);
+            assert.equal(rmdirSpy.mock.calls.length, 0);
+            assert.equal(NodeFS.readFileSync(poolAlphaSibling, "utf8"), "keep-alpha-sibling");
+            assert.equal(NodeFS.readFileSync(poolAlphaNestedFile, "utf8"), "keep-alpha-nested");
+            assert.equal(NodeFS.readFileSync(poolBetaSibling, "utf8"), "keep-beta-sibling");
+            assert.equal(NodeFS.readFileSync(poolBetaNestedFile, "utf8"), "keep-beta-nested");
+          } finally {
+            opendirSpyB.mockRestore();
+          }
+        } finally {
+          unlinkSpy.mockRestore();
+          rmdirSpy.mockRestore();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "pins Phase 1 (dev, ino) directory identity into Phase 2 and stops all further deletions on pool or nested-subdir replacement",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const deadPid = 999_990;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        const unlinkSpy = vi.spyOn(NodeFS.promises, "unlink");
+        const rmdirSpy = vi.spyOn(NodeFS.promises, "rmdir");
+
+        try {
+          // Case A: Replace the first Phase 1 verified pool with a fresh same-user directory
+          //         (different inode) between Phase 1 and Phase 2 -> 0 unlink/rmdir on the
+          //         replacement AND subsequent Pool 2 stays untouched.
+          const baseDirA = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-ag-stale-sweep-phase2-ino-pool-",
+          });
+          const backupDirA = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-ag-stale-sweep-phase2-ino-backupA-",
+          });
+          const poolAlphaA = NodePath.join(baseDirA, `t3-ag-wal-pool-${deadPid}-alpha`);
+          const poolBetaA = NodePath.join(baseDirA, `t3-ag-wal-pool-${deadPid}-beta`);
+          for (const pool of [poolAlphaA, poolBetaA]) {
+            NodeFS.mkdirSync(NodePath.join(pool, "req-1"), { recursive: true, mode: 0o700 });
+            NodeFS.writeFileSync(NodePath.join(pool, "sibling.txt"), "original-sibling");
+            NodeFS.writeFileSync(NodePath.join(pool, "req-1", "session.db"), "original-nested");
+          }
+
+          const alphaStatA = NodeFS.statSync(poolAlphaA);
+          const betaStatA = NodeFS.statSync(poolBetaA);
+          const statKey = (stat: NodeFS.Stats) => `${stat.dev}:${stat.ino}`;
+          const poolByKeyA = new Map<string, string>([
+            [statKey(alphaStatA), poolAlphaA],
+            [statKey(betaStatA), poolBetaA],
+          ]);
+
+          let firstPoolPathA: string | null = null;
+          let replacedPoolA = false;
+          const removedA = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDirA, alwaysDead, {
+              canUseProcSelfFd: (_fd, fdStat) => {
+                const matched = poolByKeyA.get(statKey(fdStat));
+                if (matched !== undefined && firstPoolPathA === null) {
+                  firstPoolPathA = matched;
+                }
+                return true;
+              },
+              beforePhase2: () => {
+                assert.isNotNull(firstPoolPathA);
+                const oldStat = NodeFS.statSync(firstPoolPathA, { bigint: true });
+                // Rename aside instead of deleting so the kernel keeps the old inode allocated.
+                NodeFS.renameSync(firstPoolPathA, NodePath.join(backupDirA, "original-pool"));
+                NodeFS.mkdirSync(NodePath.join(firstPoolPathA, "req-1"), {
+                  recursive: true,
+                  mode: 0o700,
+                });
+                NodeFS.writeFileSync(
+                  NodePath.join(firstPoolPathA, "sibling.txt"),
+                  "replacement-pool-sibling",
+                );
+                NodeFS.writeFileSync(
+                  NodePath.join(firstPoolPathA, "req-1", "session.db"),
+                  "replacement-pool-nested",
+                );
+                const newStat = NodeFS.statSync(firstPoolPathA, { bigint: true });
+                assert.notEqual(newStat.ino, oldStat.ino);
+                replacedPoolA = true;
+              },
+            }),
+          );
+
+          assert.isTrue(replacedPoolA);
+          assert.isNotNull(firstPoolPathA);
+          const secondPoolPathA = firstPoolPathA === poolAlphaA ? poolBetaA : poolAlphaA;
+          assert.deepEqual(removedA, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(firstPoolPathA, "sibling.txt"), "utf8"),
+            "replacement-pool-sibling",
+          );
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(firstPoolPathA, "req-1", "session.db"), "utf8"),
+            "replacement-pool-nested",
+          );
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(secondPoolPathA, "sibling.txt"), "utf8"),
+            "original-sibling",
+          );
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(secondPoolPathA, "req-1", "session.db"), "utf8"),
+            "original-nested",
+          );
+
+          // Case B: Replace the first Phase 1 verified pool's nested subdir with a fresh same-user
+          //         directory (different inode) between Phase 1 and Phase 2 -> 0 unlink/rmdir on
+          //         the replacement subdir, first pool sibling, AND subsequent Pool 2.
+          const baseDirB = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-ag-stale-sweep-phase2-ino-nested-",
+          });
+          const backupDirB = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-ag-stale-sweep-phase2-ino-backupB-",
+          });
+          const poolAlphaB = NodePath.join(baseDirB, `t3-ag-wal-pool-${deadPid}-alpha`);
+          const poolBetaB = NodePath.join(baseDirB, `t3-ag-wal-pool-${deadPid}-beta`);
+          for (const pool of [poolAlphaB, poolBetaB]) {
+            NodeFS.mkdirSync(NodePath.join(pool, "req-1"), { recursive: true, mode: 0o700 });
+            NodeFS.writeFileSync(NodePath.join(pool, "sibling.txt"), "original-sibling");
+            NodeFS.writeFileSync(NodePath.join(pool, "req-1", "session.db"), "original-nested");
+          }
+
+          const alphaStatB = NodeFS.statSync(poolAlphaB);
+          const betaStatB = NodeFS.statSync(poolBetaB);
+          const poolByKeyB = new Map<string, string>([
+            [statKey(alphaStatB), poolAlphaB],
+            [statKey(betaStatB), poolBetaB],
+          ]);
+
+          let firstPoolPathB: string | null = null;
+          let replacedNestedB = false;
+          const removedB = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDirB, alwaysDead, {
+              canUseProcSelfFd: (_fd, fdStat) => {
+                const matched = poolByKeyB.get(statKey(fdStat));
+                if (matched !== undefined && firstPoolPathB === null) {
+                  firstPoolPathB = matched;
+                }
+                return true;
+              },
+              beforePhase2: () => {
+                assert.isNotNull(firstPoolPathB);
+                const nestedDir = NodePath.join(firstPoolPathB, "req-1");
+                const oldNestedStat = NodeFS.statSync(nestedDir, { bigint: true });
+                NodeFS.renameSync(nestedDir, NodePath.join(backupDirB, "original-nested"));
+                NodeFS.mkdirSync(nestedDir, { mode: 0o700 });
+                NodeFS.writeFileSync(
+                  NodePath.join(nestedDir, "session.db"),
+                  "replacement-nested-subdir-file",
+                );
+                const newNestedStat = NodeFS.statSync(nestedDir, { bigint: true });
+                assert.notEqual(newNestedStat.ino, oldNestedStat.ino);
+                replacedNestedB = true;
+              },
+            }),
+          );
+
+          assert.isTrue(replacedNestedB);
+          assert.isNotNull(firstPoolPathB);
+          const secondPoolPathB = firstPoolPathB === poolAlphaB ? poolBetaB : poolAlphaB;
+          assert.deepEqual(removedB, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(firstPoolPathB, "req-1", "session.db"), "utf8"),
+            "replacement-nested-subdir-file",
+          );
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(firstPoolPathB, "sibling.txt"), "utf8"),
+            "original-sibling",
+          );
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(secondPoolPathB, "sibling.txt"), "utf8"),
+            "original-sibling",
+          );
+          assert.equal(
+            NodeFS.readFileSync(NodePath.join(secondPoolPathB, "req-1", "session.db"), "utf8"),
+            "original-nested",
+          );
+        } finally {
+          unlinkSpy.mockRestore();
+          rmdirSpy.mockRestore();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "stops all further Phase 2 deletions across later pools on non-ENOENT reopen/stat errors or mode changes while allowing benign ENOENT",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const deadPid = 999_989;
+        const alwaysDead = (pid: number) => pid === deadPid;
+        const statKey = (stat: NodeFS.Stats) => `${stat.dev}:${stat.ino}`;
+
+        const createTwoPoolFixture = (prefix: string) =>
+          Effect.gen(function* () {
+            const baseDir = yield* fs.makeTempDirectoryScoped({ prefix });
+            const poolAlpha = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-alpha`);
+            const poolBeta = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-beta`);
+            for (const pool of [poolAlpha, poolBeta]) {
+              NodeFS.mkdirSync(NodePath.join(pool, "req-1"), { recursive: true, mode: 0o700 });
+              NodeFS.writeFileSync(NodePath.join(pool, "sibling.txt"), "original-sibling");
+              NodeFS.writeFileSync(NodePath.join(pool, "req-1", "session.db"), "original-nested");
+            }
+            const poolByKey = new Map<string, string>([
+              [statKey(NodeFS.statSync(poolAlpha)), poolAlpha],
+              [statKey(NodeFS.statSync(poolBeta)), poolBeta],
+            ]);
+            return { baseDir, poolAlpha, poolBeta, poolByKey };
+          });
+
+        const assertBothPoolsIntact = (poolAlpha: string, poolBeta: string) => {
+          for (const pool of [poolAlpha, poolBeta]) {
+            assert.equal(
+              NodeFS.readFileSync(NodePath.join(pool, "sibling.txt"), "utf8"),
+              "original-sibling",
+            );
+            assert.equal(
+              NodeFS.readFileSync(NodePath.join(pool, "req-1", "session.db"), "utf8"),
+              "original-nested",
+            );
+          }
+        };
+
+        const origOpen = NodeFS.promises.open.bind(NodeFS.promises);
+        const openSpy = vi.spyOn(NodeFS.promises, "open");
+        const unlinkSpy = vi.spyOn(NodeFS.promises, "unlink");
+        const rmdirSpy = vi.spyOn(NodeFS.promises, "rmdir");
+
+        try {
+          // Case A & B: EACCES and EPERM on the first Phase 2 reopen MUST abort the sweep with
+          //             0 unlink and 0 rmdir across BOTH Pool 1 and Pool 2.
+          for (const errorCode of ["EACCES", "EPERM"] as const) {
+            unlinkSpy.mockClear();
+            rmdirSpy.mockClear();
+            const { baseDir, poolAlpha, poolBeta } = yield* createTwoPoolFixture(
+              `t3-ag-stale-sweep-phase2-${errorCode.toLowerCase()}-`,
+            );
+
+            let inPhase2 = false;
+            let injected = false;
+            openSpy.mockImplementation(((pathArg, flags, mode) => {
+              if (inPhase2 && !injected && String(pathArg).startsWith("/proc/self/fd/")) {
+                injected = true;
+                return Promise.reject(
+                  Object.assign(
+                    new Error(
+                      `${errorCode}: injected Phase 2 reopen error for '${String(pathArg)}'`,
+                    ),
+                    { code: errorCode },
+                  ),
+                );
+              }
+              return origOpen(pathArg, flags, mode);
+            }) as typeof NodeFS.promises.open);
+
+            const removed = yield* Effect.promise(() =>
+              sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+                beforePhase2: () => {
+                  inPhase2 = true;
+                },
+              }),
+            );
+
+            assert.isTrue(injected, `expected ${errorCode} injection on first Phase 2 reopen`);
+            assert.deepEqual(removed, []);
+            assert.equal(unlinkSpy.mock.calls.length, 0);
+            assert.equal(rmdirSpy.mock.calls.length, 0);
+            assertBothPoolsIntact(poolAlpha, poolBeta);
+          }
+
+          // Case B2: Nested subdirectory EACCES on Phase 2 reopen MUST abort the sweep with 0
+          //          unlink and 0 rmdir on Pool 1's sibling files AND subsequent Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureB2 = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-nested-eacces-");
+          let inPhase2B2 = false;
+          let injectedNestedEacces = false;
+          openSpy.mockImplementation(((pathArg, flags, mode) => {
+            if (inPhase2B2 && !injectedNestedEacces && String(pathArg).endsWith("/req-1")) {
+              injectedNestedEacces = true;
+              return Promise.reject(
+                Object.assign(
+                  new Error(
+                    `EACCES: injected nested Phase 2 reopen error for '${String(pathArg)}'`,
+                  ),
+                  { code: "EACCES" },
+                ),
+              );
+            }
+            return origOpen(pathArg, flags, mode);
+          }) as typeof NodeFS.promises.open);
+
+          const removedB2 = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(fixtureB2.baseDir, alwaysDead, {
+              beforePhase2: () => {
+                inPhase2B2 = true;
+              },
+            }),
+          );
+          assert.isTrue(injectedNestedEacces);
+          assert.deepEqual(removedB2, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assertBothPoolsIntact(fixtureB2.poolAlpha, fixtureB2.poolBeta);
+
+          // Case C: dirHandle.stat({ bigint: true }) throwing on Phase 2 reopen MUST close the
+          //         handle in finally and abort all further deletions across Pool 1 and Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureC = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-stat-err-");
+          let inPhase2C = false;
+          let injectedStatErr = false;
+          let handleClosedC = false;
+          openSpy.mockImplementation((async (pathArg, flags, mode) => {
+            const handle = await origOpen(pathArg, flags, mode);
+            if (inPhase2C && !injectedStatErr && String(pathArg).startsWith("/proc/self/fd/")) {
+              injectedStatErr = true;
+              const origClose = handle.close.bind(handle);
+              handle.close = async () => {
+                handleClosedC = true;
+                return origClose();
+              };
+              handle.stat = (() =>
+                Promise.reject(
+                  Object.assign(new Error("EIO: injected Phase 2 stat error"), { code: "EIO" }),
+                )) as typeof handle.stat;
+            }
+            return handle;
+          }) as typeof NodeFS.promises.open);
+
+          const removedC = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(fixtureC.baseDir, alwaysDead, {
+              beforePhase2: () => {
+                inPhase2C = true;
+              },
+            }),
+          );
+          assert.isTrue(injectedStatErr);
+          assert.isTrue(handleClosedC);
+          assert.deepEqual(removedC, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assertBothPoolsIntact(fixtureC.poolAlpha, fixtureC.poolBeta);
+
+          // Case C2: Owner UID mismatch on Phase 2 reopen MUST close the handle in finally and
+          //          abort all further deletions across Pool 1 and Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureC2 = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-uid-mismatch-");
+          let inPhase2C2 = false;
+          let injectedUidMismatch = false;
+          let handleClosedC2 = false;
+          openSpy.mockImplementation((async (pathArg, flags, mode) => {
+            const handle = await origOpen(pathArg, flags, mode);
+            if (
+              inPhase2C2 &&
+              !injectedUidMismatch &&
+              String(pathArg).startsWith("/proc/self/fd/")
+            ) {
+              injectedUidMismatch = true;
+              const origClose = handle.close.bind(handle);
+              const origStat = handle.stat.bind(handle);
+              handle.close = async () => {
+                handleClosedC2 = true;
+                return origClose();
+              };
+              handle.stat = (async (opts?: NodeFS.StatOptions) => {
+                const realStat = await origStat(opts as { bigint: true });
+                return new Proxy(realStat, {
+                  get(target, prop, receiver) {
+                    if (prop === "uid") {
+                      return typeof target.uid === "bigint" ? target.uid + 1n : target.uid + 1;
+                    }
+                    const value = Reflect.get(target, prop, receiver);
+                    return typeof value === "function" ? value.bind(target) : value;
+                  },
+                });
+              }) as typeof handle.stat;
+            }
+            return handle;
+          }) as typeof NodeFS.promises.open);
+
+          const removedC2 = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(fixtureC2.baseDir, alwaysDead, {
+              beforePhase2: () => {
+                inPhase2C2 = true;
+              },
+            }),
+          );
+          assert.isTrue(injectedUidMismatch);
+          assert.isTrue(handleClosedC2);
+          assert.deepEqual(removedC2, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assertBothPoolsIntact(fixtureC2.poolAlpha, fixtureC2.poolBeta);
+
+          // Restore openSpy for real kernel tests below.
+          openSpy.mockImplementation(((pathArg, flags, mode) =>
+            origOpen(pathArg, flags, mode)) as typeof NodeFS.promises.open);
+
+          // Case D: Mode change (chmod 0o777) on Pool 1 between Phase 1 and Phase 2 MUST abort
+          //         all further deletions across BOTH Pool 1 and Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureD = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-chmod-");
+          let firstPoolPathD: string | null = null;
+          let chmodAppliedD = false;
+          try {
+            const removedD = yield* Effect.promise(() =>
+              sweepStaleAntigravityCompactionSnapshotDirs(fixtureD.baseDir, alwaysDead, {
+                canUseProcSelfFd: (_fd, fdStat) => {
+                  const matched = fixtureD.poolByKey.get(statKey(fdStat));
+                  if (matched !== undefined && firstPoolPathD === null) {
+                    firstPoolPathD = matched;
+                  }
+                  return true;
+                },
+                beforePhase2: () => {
+                  assert.isNotNull(firstPoolPathD);
+                  NodeFS.chmodSync(firstPoolPathD, 0o777);
+                  assert.notEqual(NodeFS.statSync(firstPoolPathD).mode & 0o022, 0);
+                  chmodAppliedD = true;
+                },
+              }),
+            );
+            assert.isTrue(chmodAppliedD);
+            assert.deepEqual(removedD, []);
+            assert.equal(unlinkSpy.mock.calls.length, 0);
+            assert.equal(rmdirSpy.mock.calls.length, 0);
+            assertBothPoolsIntact(fixtureD.poolAlpha, fixtureD.poolBeta);
+          } finally {
+            if (firstPoolPathD !== null && NodeFS.existsSync(firstPoolPathD)) {
+              NodeFS.chmodSync(firstPoolPathD, 0o700);
+            }
+          }
+
+          // Case E: Benign ENOENT on Pool 1 Phase 2 reopen (Pool 1 already vanished) skips only
+          //         Pool 1 and still cleans verified Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureE = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-enoent-");
+          let firstPoolPathE: string | null = null;
+          let removedFirstPoolE = false;
+          const removedE = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(fixtureE.baseDir, alwaysDead, {
+              canUseProcSelfFd: (_fd, fdStat) => {
+                const matched = fixtureE.poolByKey.get(statKey(fdStat));
+                if (matched !== undefined && firstPoolPathE === null) {
+                  firstPoolPathE = matched;
+                }
+                return true;
+              },
+              beforePhase2: () => {
+                assert.isNotNull(firstPoolPathE);
+                NodeFS.rmSync(firstPoolPathE, { recursive: true, force: true });
+                removedFirstPoolE = true;
+              },
+            }),
+          );
+          assert.isTrue(removedFirstPoolE);
+          assert.isNotNull(firstPoolPathE);
+          const secondPoolPathE =
+            firstPoolPathE === fixtureE.poolAlpha ? fixtureE.poolBeta : fixtureE.poolAlpha;
+          assert.deepEqual(removedE, [secondPoolPathE]);
+          assert.isFalse(NodeFS.existsSync(firstPoolPathE));
+          assert.isFalse(NodeFS.existsSync(secondPoolPathE));
+          assert.equal(unlinkSpy.mock.calls.length, 2);
+          assert.equal(rmdirSpy.mock.calls.length, 2);
+        } finally {
+          openSpy.mockRestore();
+          unlinkSpy.mockRestore();
+          rmdirSpy.mockRestore();
+        }
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });
