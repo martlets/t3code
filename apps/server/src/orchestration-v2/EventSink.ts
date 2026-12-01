@@ -14,9 +14,11 @@ import {
   type ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -279,6 +281,7 @@ const layerBase: Layer.Layer<
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
+    let savepointCounter = 0;
     const commitThenPublish = <A, E, R>(
       transaction: (
         onObservedCustodyHold: (observation: ObservedSupervisorCustody) => void,
@@ -287,7 +290,6 @@ const layerBase: Layer.Layer<
     ) =>
       Effect.uninterruptibleMask((restore) => {
         let holdsLane = false;
-        let observedCustodyHold: ObservedSupervisorCustody | undefined;
         const takeLane = publishLane.take(1).pipe(
           Effect.andThen(
             Effect.sync(() => {
@@ -296,36 +298,60 @@ const layerBase: Layer.Layer<
           ),
           Effect.uninterruptible,
         );
-        // Cancellation may roll back the transaction's work. Once it commits,
-        // every subscriber must hear about it before this writer can exit.
-        // Otherwise a failed child run can leave its parent's task running.
+        type TransactionOutcome =
+          | { readonly _tag: "Committed"; readonly value: A }
+          | { readonly _tag: "PersistedHoldAndFailed"; readonly cause: Cause.Cause<E> };
+
+        // Cancellation may roll back command work via savepoint while committing any
+        // validated Supervisor custody hold before releasing the SQLite writer. Once a
+        // command commits, every subscriber must hear about it before this writer exits.
         return sql
           .withTransaction(
-            Effect.tap(
-              restore(
-                transaction((observation) => {
-                  observedCustodyHold = observation;
-                }),
-              ),
-              () => takeLane,
-            ),
+            Effect.gen(function* () {
+              let observedCustodyHold: ObservedSupervisorCustody | undefined;
+              const commandSavepoint = `orchestration_v2_cmd_${++savepointCounter}`;
+              yield* sql.unsafe(`SAVEPOINT ${commandSavepoint}`);
+              const exit = yield* Effect.exit(
+                Effect.tap(
+                  restore(
+                    transaction((observation) => {
+                      observedCustodyHold = observation;
+                    }),
+                  ),
+                  () => takeLane,
+                ),
+              );
+              if (Exit.isSuccess(exit)) {
+                yield* sql.unsafe(`RELEASE SAVEPOINT ${commandSavepoint}`);
+                return { _tag: "Committed", value: exit.value } as TransactionOutcome;
+              }
+              yield* sql.unsafe(`ROLLBACK TO SAVEPOINT ${commandSavepoint}`);
+              yield* sql.unsafe(`RELEASE SAVEPOINT ${commandSavepoint}`);
+              if (observedCustodyHold !== undefined) {
+                const holdSavepoint = `orchestration_v2_hold_${++savepointCounter}`;
+                yield* sql.unsafe(`SAVEPOINT ${holdSavepoint}`);
+                const persistExit = yield* Effect.exit(
+                  persistObservedSupervisorCustody(sql, observedCustodyHold),
+                );
+                if (Exit.isSuccess(persistExit)) {
+                  yield* sql.unsafe(`RELEASE SAVEPOINT ${holdSavepoint}`);
+                } else {
+                  yield* sql.unsafe(`ROLLBACK TO SAVEPOINT ${holdSavepoint}`);
+                  yield* sql.unsafe(`RELEASE SAVEPOINT ${holdSavepoint}`);
+                  yield* Effect.logError("Failed to persist observed Supervisor custody hold", {
+                    cause: persistExit.cause,
+                  });
+                }
+                return { _tag: "PersistedHoldAndFailed", cause: exit.cause } as TransactionOutcome;
+              }
+              return yield* Effect.failCause(exit.cause);
+            }),
           )
           .pipe(
-            Effect.catchCause((cause) =>
-              Effect.gen(function* () {
-                if (observedCustodyHold !== undefined) {
-                  yield* sql
-                    .withTransaction(persistObservedSupervisorCustody(sql, observedCustodyHold))
-                    .pipe(
-                      Effect.catchCause((persistCause) =>
-                        Effect.logError("Failed to persist observed Supervisor custody hold", {
-                          cause: persistCause,
-                        }),
-                      ),
-                    );
-                }
-                return yield* Effect.failCause(cause);
-              }),
+            Effect.flatMap((outcome) =>
+              outcome._tag === "Committed"
+                ? Effect.succeed(outcome.value)
+                : Effect.failCause(outcome.cause),
             ),
             Effect.tap(publish),
             Effect.ensuring(

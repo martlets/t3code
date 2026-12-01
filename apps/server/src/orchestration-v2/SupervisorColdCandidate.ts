@@ -99,7 +99,10 @@ const StartCustody = Schema.fromJsonString(
     ),
     committedTransitionId: Schema.optionalKey(Schema.String),
     pendingBootstrap: Schema.optionalKey(
-      Schema.Struct({ transitionId: Schema.String, briefing: Schema.String }),
+      Schema.Struct({
+        transitionId: Schema.String,
+        briefing: Schema.optionalKey(Schema.String),
+      }),
     ),
     lastAbort: Schema.optionalKey(
       Schema.Struct({
@@ -266,6 +269,22 @@ const validateStartCustody = (state: StartCustodyState): string | null => {
   }
 
   if (
+    state.committedTransitionId !== undefined &&
+    state.lastAbort !== undefined &&
+    state.committedTransitionId === state.lastAbort.transitionId
+  ) {
+    return "supervisor custody committedTransitionId matches lastAbort transitionId";
+  }
+
+  if (
+    state.pendingBootstrap !== undefined &&
+    state.lastAbort !== undefined &&
+    state.pendingBootstrap.transitionId === state.lastAbort.transitionId
+  ) {
+    return "supervisor custody pendingBootstrap transitionId matches lastAbort transitionId";
+  }
+
+  if (
     state.pendingBootstrap !== undefined &&
     state.pendingBootstrap.transitionId !== state.committedTransitionId
   ) {
@@ -283,6 +302,35 @@ const validateStartCustody = (state: StartCustodyState): string | null => {
 
   return null;
 };
+
+type ParsedStartCustodyResult =
+  | { readonly ok: true; readonly state: StartCustodyState }
+  | { readonly ok: false; readonly reason: string };
+
+const parseAndValidateStartCustody = Effect.fnUntraced(function* (
+  content: string,
+): Effect.fn.Return<ParsedStartCustodyResult> {
+  const decoded: ParsedStartCustodyResult = yield* decodeStartCustody(content).pipe(
+    Effect.map((state): ParsedStartCustodyResult => ({ ok: true, state })),
+    Effect.catch((error): Effect.Effect<ParsedStartCustodyResult> =>
+      Effect.succeed<ParsedStartCustodyResult>({
+        ok: false,
+        reason: `supervisor custody file malformed or schema mismatch: ${describeError(error)}`,
+      }),
+    ),
+  );
+
+  if (!decoded.ok) {
+    return decoded;
+  }
+
+  const validationError = validateStartCustody(decoded.state);
+  if (validationError !== null) {
+    return { ok: false, reason: validationError };
+  }
+
+  return decoded;
+});
 
 const readExternalStartCustody = Effect.fnUntraced(function* (
   options?: CustodyFileReadOptions,
@@ -307,30 +355,12 @@ const readExternalStartCustody = Effect.fnUntraced(function* (
     return rawResult.absent ? { kind: "absent" } : { kind: "corrupt", reason: rawResult.reason };
   }
 
-  type DecodeResult =
-    | { readonly ok: true; readonly state: StartCustodyState }
-    | { readonly ok: false; readonly reason: string };
-
-  const decoded: DecodeResult = yield* decodeStartCustody(rawResult.content).pipe(
-    Effect.map((state): DecodeResult => ({ ok: true, state })),
-    Effect.catch((error): Effect.Effect<DecodeResult> =>
-      Effect.succeed<DecodeResult>({
-        ok: false,
-        reason: `supervisor custody file malformed or schema mismatch: ${describeError(error)}`,
-      }),
-    ),
-  );
-
-  if (!decoded.ok) {
-    return { kind: "corrupt", reason: decoded.reason };
+  const parsed = yield* parseAndValidateStartCustody(rawResult.content);
+  if (!parsed.ok) {
+    return { kind: "corrupt", reason: parsed.reason };
   }
 
-  const validationError = validateStartCustody(decoded.state);
-  if (validationError !== null) {
-    return { kind: "corrupt", reason: validationError };
-  }
-
-  return { kind: "ok", state: decoded.state };
+  return { kind: "ok", state: parsed.state };
 });
 
 const hasTable = (sql: SqlClient.SqlClient, tableName: string) =>
@@ -458,40 +488,67 @@ const upsertCustodyMember = (
   ON CONFLICT(thread_id)
   DO UPDATE SET
     role = CASE
+      WHEN orchestration_v2_supervisor_custody_members.retired = 1
+        AND excluded.source = 'projection-reconcile'
+        AND orchestration_v2_supervisor_custody_members.source != 'projection-reconcile'
+        THEN orchestration_v2_supervisor_custody_members.role
       WHEN orchestration_v2_supervisor_custody_members.retired = 1 THEN 'retired'
+      WHEN excluded.source = 'projection-reconcile'
+        AND orchestration_v2_supervisor_custody_members.source != 'projection-reconcile'
+        AND excluded.retired = 0
+        THEN orchestration_v2_supervisor_custody_members.role
       ELSE excluded.role
     END,
     generation = MAX(orchestration_v2_supervisor_custody_members.generation, excluded.generation),
     retired = MAX(orchestration_v2_supervisor_custody_members.retired, excluded.retired),
     source = CASE
-      WHEN orchestration_v2_supervisor_custody_members.source = 'custody-file'
-        AND excluded.source = 'projection-reconcile'
+      WHEN excluded.source = 'projection-reconcile'
+        AND orchestration_v2_supervisor_custody_members.source != 'projection-reconcile'
         THEN orchestration_v2_supervisor_custody_members.source
       ELSE excluded.source
     END,
-    updated_at = excluded.updated_at
+    updated_at = CASE
+      WHEN excluded.source = 'projection-reconcile'
+        AND orchestration_v2_supervisor_custody_members.source != 'projection-reconcile'
+        AND orchestration_v2_supervisor_custody_members.retired = MAX(orchestration_v2_supervisor_custody_members.retired, excluded.retired)
+        THEN orchestration_v2_supervisor_custody_members.updated_at
+      ELSE excluded.updated_at
+    END
 `;
 
-type MonotonicCustodyCandidate = {
-  readonly generation: number;
-  readonly holder: { readonly threadId: string };
-  readonly stage?:
-    | {
-        readonly generation: number;
-        readonly old: string;
-        readonly transitionId: string;
-        readonly phase: CustodyStagePhase;
-        readonly candidate?: { readonly threadId: string };
-      }
-    | undefined;
-  readonly committedTransitionId?: string | undefined;
-  readonly pendingBootstrap?: { readonly transitionId: string } | undefined;
-  readonly lastAbort?: { readonly transitionId: string } | undefined;
-};
+const isVerifiedSuccessorCommitForStage = (
+  existing: DurableCustodyStateRow,
+  fileState: StartCustodyState,
+): boolean =>
+  existing.stage_transition_id !== null &&
+  fileState.committedTransitionId === existing.stage_transition_id &&
+  fileState.holder.threadId !== existing.holder_thread_id &&
+  (existing.stage_candidate_thread_id === null ||
+    fileState.holder.threadId === existing.stage_candidate_thread_id) &&
+  fileState.previousThreadId === existing.holder_thread_id &&
+  (existing.stage_old === null || fileState.previousThreadId === existing.stage_old) &&
+  (fileState.pendingArchive === existing.holder_thread_id ||
+    (fileState.retiredThreadIds?.includes(existing.holder_thread_id) ?? false));
+
+const isVerifiedSuccessorCommitForPendingBootstrap = (
+  existing: DurableCustodyStateRow,
+  fileState: StartCustodyState,
+): boolean =>
+  fileState.committedTransitionId !== undefined &&
+  fileState.committedTransitionId !== existing.pending_bootstrap_transition_id &&
+  fileState.committedTransitionId !== existing.committed_transition_id &&
+  fileState.holder.threadId !== existing.holder_thread_id &&
+  fileState.previousThreadId === existing.holder_thread_id &&
+  (fileState.pendingArchive === existing.holder_thread_id ||
+    (fileState.retiredThreadIds?.includes(existing.holder_thread_id) ?? false)) &&
+  (existing.stage_transition_id === null ||
+    fileState.committedTransitionId === existing.stage_transition_id) &&
+  (existing.stage_candidate_thread_id === null ||
+    fileState.holder.threadId === existing.stage_candidate_thread_id);
 
 const validateMonotonicCustody = (
   durable: DurableCustodySnapshot,
-  fileState: MonotonicCustodyCandidate,
+  fileState: StartCustodyState,
 ): string | null => {
   if (durable.retiredIds.has(fileState.holder.threadId)) {
     return "supervisor custody file attempts to activate a durably retired holder";
@@ -504,7 +561,20 @@ const validateMonotonicCustody = (
     return "stale supervisor custody generation behind committed state";
   }
 
-  if (existing.custody_source === "custody-file" && fileState.generation === existing.generation) {
+  if (existing.custody_source !== "custody-file") {
+    return null;
+  }
+
+  if (
+    existing.last_abort_transition_id !== null &&
+    (fileState.stage?.transitionId === existing.last_abort_transition_id ||
+      fileState.committedTransitionId === existing.last_abort_transition_id ||
+      fileState.pendingBootstrap?.transitionId === existing.last_abort_transition_id)
+  ) {
+    return "stale supervisor custody file replaying aborted transition";
+  }
+
+  if (fileState.generation === existing.generation) {
     if (fileState.holder.threadId !== existing.holder_thread_id) {
       return "conflicting supervisor custody holder for committed generation";
     }
@@ -515,14 +585,6 @@ const validateMonotonicCustody = (
       fileState.committedTransitionId !== existing.committed_transition_id
     ) {
       return "conflicting supervisor custody committedTransitionId for committed generation";
-    }
-
-    if (
-      fileState.stage !== undefined &&
-      existing.last_abort_transition_id !== null &&
-      existing.last_abort_transition_id === fileState.stage.transitionId
-    ) {
-      return "stale supervisor custody file replaying aborted transition";
     }
 
     if (existing.stage_phase !== null) {
@@ -557,6 +619,40 @@ const validateMonotonicCustody = (
       fileState.pendingBootstrap.transitionId !== existing.pending_bootstrap_transition_id
     ) {
       return "conflicting supervisor custody pendingBootstrap transitionId for committed generation";
+    }
+
+    return null;
+  }
+
+  // Higher generation: an active unresolved stage or unconsumed pendingBootstrap cannot be
+  // cleared without either a matching abort or a verified successor commit.
+  if (existing.stage_phase !== null) {
+    const hasMatchingStageAbort =
+      existing.stage_transition_id !== null &&
+      fileState.lastAbort?.transitionId === existing.stage_transition_id;
+    const isValidPostAbortHolderChange =
+      hasMatchingStageAbort &&
+      (fileState.holder.threadId === existing.holder_thread_id ||
+        (fileState.committedTransitionId !== undefined &&
+          fileState.previousThreadId === existing.holder_thread_id &&
+          (fileState.pendingArchive === existing.holder_thread_id ||
+            (fileState.retiredThreadIds?.includes(existing.holder_thread_id) ?? false))));
+    if (!isValidPostAbortHolderChange && !isVerifiedSuccessorCommitForStage(existing, fileState)) {
+      return "higher-generation supervisor custody file cannot clear active stage without matching abort or verified successor commit";
+    }
+  }
+
+  if (
+    existing.pending_bootstrap_transition_id !== null &&
+    existing.consumed_bootstrap_transition_id !== existing.pending_bootstrap_transition_id
+  ) {
+    const hasMatchingBootstrapAbort =
+      fileState.lastAbort?.transitionId === existing.pending_bootstrap_transition_id;
+    if (
+      !hasMatchingBootstrapAbort &&
+      !isVerifiedSuccessorCommitForPendingBootstrap(existing, fileState)
+    ) {
+      return "higher-generation supervisor custody file cannot clear pendingBootstrap before bootstrap seed committed";
     }
   }
 
@@ -625,10 +721,12 @@ const commitDurableCustodyState = Effect.fnUntraced(function* (
     readonly lastDecision: "reconciled" | "admitted" | "verified" | "denied";
     readonly lastDecisionReason: string | null;
     readonly consumedBootstrapTransitionId?: string;
+    readonly memberSource?: "custody-file" | "cold-candidate-create";
   },
 ) {
   const now = DateTime.formatIso(yield* DateTime.now);
   const { state, durable } = input;
+  const memberSource = input.memberSource ?? "custody-file";
   const retiredSet = collectRetiredIdsFromState(state);
 
   yield* upsertCustodyMember(sql, {
@@ -636,7 +734,7 @@ const commitDurableCustodyState = Effect.fnUntraced(function* (
     role: state.pendingBootstrap !== undefined ? "pending_bootstrap" : "holder",
     generation: state.generation,
     retired: false,
-    source: "custody-file",
+    source: memberSource,
     now,
   });
 
@@ -646,7 +744,7 @@ const commitDurableCustodyState = Effect.fnUntraced(function* (
       role: "staged",
       generation: state.generation,
       retired: false,
-      source: "custody-file",
+      source: memberSource,
       now,
     });
   }
@@ -665,7 +763,7 @@ const commitDurableCustodyState = Effect.fnUntraced(function* (
       role,
       generation: state.generation,
       retired: true,
-      source: "custody-file",
+      source: memberSource,
       now,
     });
   }
@@ -1130,6 +1228,7 @@ export const guardSupervisorStarts = Effect.fn("SupervisorColdCandidate.guardSta
           event.threadId === threadId &&
           event.payload.id === seed &&
           event.payload.role === "user" &&
+          pendingBootstrap.briefing !== undefined &&
           event.payload.text === pendingBootstrap.briefing &&
           event.payload.attachments.length === 0,
       )
@@ -1225,23 +1324,34 @@ export const permitsColdCandidateCreate = Effect.fn("SupervisorColdCandidate.per
       return false;
     }
 
-    const state = yield* readFileString(path, options).pipe(
-      Effect.flatMap(decodeCommittedCandidate),
+    const rawContent = yield* readFileString(path, options).pipe(Effect.orElseSucceed(() => null));
+    if (rawContent === null) {
+      return false;
+    }
+
+    const parsedFull = yield* parseAndValidateStartCustody(rawContent);
+    if (!parsedFull.ok) {
+      return false;
+    }
+    const fullState = parsedFull.state;
+
+    const coldState = yield* decodeCommittedCandidate(rawContent).pipe(
       Effect.orElseSucceed(() => null),
     );
     if (
-      state === null ||
-      state.generation <= 1 ||
-      !isSupervisorPrefixedThreadId(state.holder.threadId) ||
-      !isSupervisorPrefixedThreadId(state.previousThreadId) ||
-      state.previousThreadId !== state.pendingArchive ||
-      state.previousThreadId === state.holder.threadId ||
-      state.pendingBootstrap.transitionId !== state.committedTransitionId ||
-      state.pendingBootstrap.inventoryDigest !== state.inventoryDigest ||
-      commandId !== `supervisor-bootstrap-create:${state.committedTransitionId}` ||
-      state.holder.threadId !== thread.id ||
-      state.holder.projectId !== thread.projectId ||
-      thread.title !== (state.pendingBootstrap.createTitle ?? "Lazerpug Supervisor") ||
+      coldState === null ||
+      coldState.generation <= 1 ||
+      coldState.generation !== fullState.generation ||
+      !isSupervisorPrefixedThreadId(coldState.holder.threadId) ||
+      !isSupervisorPrefixedThreadId(coldState.previousThreadId) ||
+      coldState.previousThreadId !== coldState.pendingArchive ||
+      coldState.previousThreadId === coldState.holder.threadId ||
+      coldState.pendingBootstrap.transitionId !== coldState.committedTransitionId ||
+      coldState.pendingBootstrap.inventoryDigest !== coldState.inventoryDigest ||
+      commandId !== `supervisor-bootstrap-create:${coldState.committedTransitionId}` ||
+      coldState.holder.threadId !== thread.id ||
+      coldState.holder.projectId !== thread.projectId ||
+      thread.title !== (coldState.pendingBootstrap.createTitle ?? "Lazerpug Supervisor") ||
       thread.linkOrigin !== undefined ||
       thread.delegatedFrom !== undefined ||
       thread.runtimeMode !== "full-access" ||
@@ -1249,9 +1359,9 @@ export const permitsColdCandidateCreate = Effect.fn("SupervisorColdCandidate.per
       thread.branch !== null ||
       thread.worktreePath !== null ||
       !modelSelectionsEqual(thread.modelSelection, {
-        instanceId: state.holder.provider,
-        model: state.holder.model,
-        options: state.holder.options,
+        instanceId: coldState.holder.provider,
+        model: coldState.holder.model,
+        options: coldState.holder.options,
       })
     ) {
       return false;
@@ -1259,101 +1369,17 @@ export const permitsColdCandidateCreate = Effect.fn("SupervisorColdCandidate.per
 
     yield* ensureSupervisorCustodyTables(sql);
     const durable = yield* loadDurableCustodyReadOnly(sql);
-    if (validateMonotonicCustody(durable, state) !== null) {
+    if (validateMonotonicCustody(durable, fullState) !== null) {
       return false;
     }
 
-    const now = DateTime.formatIso(yield* DateTime.now);
-    yield* upsertCustodyMember(sql, {
-      threadId: state.holder.threadId,
-      role: "pending_bootstrap",
-      generation: state.generation,
-      retired: false,
-      source: "cold-candidate-create",
-      now,
+    yield* commitDurableCustodyState(sql, {
+      state: fullState,
+      durable,
+      lastDecision: "admitted",
+      lastDecisionReason: "admitted cold supervisor candidate create",
+      memberSource: "cold-candidate-create",
     });
-    yield* upsertCustodyMember(sql, {
-      threadId: state.previousThreadId,
-      role: "pending_archive",
-      generation: state.generation,
-      retired: true,
-      source: "cold-candidate-create",
-      now,
-    });
-
-    const preservedConsumedBootstrap =
-      durable.state !== null &&
-      durable.state.committed_transition_id === state.committedTransitionId
-        ? durable.state.consumed_bootstrap_transition_id
-        : null;
-    const preservedAbortTransition =
-      durable.state !== null &&
-      durable.state.custody_source === "custody-file" &&
-      durable.state.generation === state.generation
-        ? durable.state.last_abort_transition_id
-        : null;
-
-    yield* sql`
-      INSERT INTO orchestration_v2_supervisor_custody_state (
-        singleton_id,
-        generation,
-        holder_thread_id,
-        previous_thread_id,
-        pending_archive,
-        stage_phase,
-        stage_old,
-        stage_generation,
-        stage_transition_id,
-        stage_candidate_thread_id,
-        committed_transition_id,
-        pending_bootstrap_transition_id,
-        consumed_bootstrap_transition_id,
-        last_abort_transition_id,
-        last_decision,
-        last_decision_reason,
-        custody_source,
-        updated_at
-      )
-      VALUES (
-        1,
-        ${state.generation},
-        ${state.holder.threadId},
-        ${state.previousThreadId},
-        ${state.pendingArchive},
-        NULL,
-        NULL,
-        NULL,
-        NULL,
-        NULL,
-        ${state.committedTransitionId},
-        ${state.pendingBootstrap.transitionId},
-        ${preservedConsumedBootstrap},
-        ${preservedAbortTransition},
-        'admitted',
-        'admitted cold supervisor candidate create',
-        'custody-file',
-        ${now}
-      )
-      ON CONFLICT(singleton_id)
-      DO UPDATE SET
-        generation = excluded.generation,
-        holder_thread_id = excluded.holder_thread_id,
-        previous_thread_id = excluded.previous_thread_id,
-        pending_archive = excluded.pending_archive,
-        stage_phase = NULL,
-        stage_old = NULL,
-        stage_generation = NULL,
-        stage_transition_id = NULL,
-        stage_candidate_thread_id = NULL,
-        committed_transition_id = excluded.committed_transition_id,
-        pending_bootstrap_transition_id = excluded.pending_bootstrap_transition_id,
-        consumed_bootstrap_transition_id = excluded.consumed_bootstrap_transition_id,
-        last_abort_transition_id = excluded.last_abort_transition_id,
-        last_decision = excluded.last_decision,
-        last_decision_reason = excluded.last_decision_reason,
-        custody_source = excluded.custody_source,
-        updated_at = excluded.updated_at
-    `;
 
     return true;
   },

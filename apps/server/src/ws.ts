@@ -2035,22 +2035,18 @@ export const layerWsRpc = (
             yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId });
             if (input.supervisorStartFence !== undefined) {
               const fence = input.supervisorStartFence;
-              const hasUnsettledWork = yield* sql.withTransaction(
-                Effect.gen(function* () {
-                  yield* verifySupervisorStartFence(sql, input.threadId, fence);
-                  const records = yield* threadManagement.getThreadRecords(input.threadId, [
-                    "runs",
-                    "runtimeRequests",
-                  ]);
-                  return (
-                    records.runs.some(
-                      (run) =>
-                        run.completedAt === null ||
-                        !ThreadManagementService.isTerminalRunStatus(run.status),
-                    ) || records.runtimeRequests.some((request) => request.status === "pending")
-                  );
-                }),
+              // Commit the verified fence before reading drain records so a projection read
+              // error or cancellation cannot roll back the durable hold.
+              yield* sql.withTransaction(verifySupervisorStartFence(sql, input.threadId, fence));
+              const records = yield* sql.withTransaction(
+                threadManagement.getThreadRecords(input.threadId, ["runs", "runtimeRequests"]),
               );
+              const hasUnsettledWork =
+                records.runs.some(
+                  (run) =>
+                    run.completedAt === null ||
+                    !ThreadManagementService.isTerminalRunStatus(run.status),
+                ) || records.runtimeRequests.some((request) => request.status === "pending");
               if (hasUnsettledWork) {
                 return yield* new OrchestrationV2GetThreadProjectionError({
                   threadId: input.threadId,

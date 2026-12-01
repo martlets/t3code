@@ -19,7 +19,9 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -1547,6 +1549,651 @@ describe("SupervisorColdCandidate custody scoping", () => {
             ).pipe(Effect.flip);
             assert.instanceOf(err, SupervisorStartFencedError);
           }
+        }),
+      ).pipe(Effect.provide(layerMemoryWithFs)),
+  );
+  it.effect(
+    "rejects higher-generation files that clear active holds or pending bootstrap without matching abort or verified successor commit",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fs = yield* FileSystem.FileSystem;
+          const now = yield* DateTime.now;
+          const custodyPath = yield* makeTempCustodyPath;
+
+          const activeFence = {
+            generation: 4,
+            old: ACTIVE_SUPERVISOR,
+            transitionId: "tx-gen4-hold-higher",
+            phase: "fenced" as const,
+            candidate: { threadId: CANDIDATE_SUPERVISOR },
+          };
+          yield* fs.writeFileString(custodyPath, makeValidCustody({ stage: activeFence }));
+          yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              verifySupervisorStartFence(sql, ACTIVE_SUPERVISOR, {
+                generation: 4,
+                transitionId: activeFence.transitionId,
+              }),
+            ),
+          );
+
+          // Higher generation returning the same holder with no matching abort or successor commit MUST fail closed.
+          yield* fs.writeFileString(custodyPath, makeValidCustody({ generation: 5 }));
+          assert.strictEqual(
+            (yield* withCustodyEnv(custodyPath, readSupervisorCustodyStatus(sql))).status,
+            "corrupt",
+          );
+          const sameHolderHigherErr = yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              guardSupervisorStarts(sql, [makeRunCreatedEvent(ACTIVE_SUPERVISOR, now)], []),
+            ),
+          ).pipe(Effect.flip);
+          assert.instanceOf(sameHolderHigherErr, SupervisorStartFencedError);
+
+          // Startup reconciliation MUST also reject the higher-generation hold clear and preserve the Gen 4 fence.
+          yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+          );
+          const stateAfterReconcile = yield* sql<{
+            readonly generation: number;
+            readonly stage_phase: string | null;
+            readonly stage_transition_id: string | null;
+          }>`
+            SELECT generation, stage_phase, stage_transition_id
+            FROM orchestration_v2_supervisor_custody_state
+            WHERE singleton_id = 1
+          `;
+          assert.deepStrictEqual(stateAfterReconcile, [
+            { generation: 4, stage_phase: "fenced", stage_transition_id: activeFence.transitionId },
+          ]);
+
+          // Higher-generation successor with wrong candidate or wrong transitionId MUST also be rejected.
+          const wrongCandidate = ThreadId.make("supervisor-candidate:gen5-wrong-candidate");
+          yield* fs.writeFileString(
+            custodyPath,
+            makeValidCustody({
+              generation: 5,
+              holder: {
+                threadId: wrongCandidate,
+                provider: PROVIDER_ID,
+                model: MODEL_SELECTION.model,
+                options: MODEL_SELECTION.options,
+              },
+              previousThreadId: ACTIVE_SUPERVISOR,
+              pendingArchive: ACTIVE_SUPERVISOR,
+              committedTransitionId: activeFence.transitionId,
+            }),
+          );
+          assert.strictEqual(
+            (yield* withCustodyEnv(custodyPath, readSupervisorCustodyStatus(sql))).status,
+            "corrupt",
+          );
+
+          yield* fs.writeFileString(
+            custodyPath,
+            makeValidCustody({
+              generation: 5,
+              holder: {
+                threadId: CANDIDATE_SUPERVISOR,
+                provider: PROVIDER_ID,
+                model: MODEL_SELECTION.model,
+                options: MODEL_SELECTION.options,
+              },
+              previousThreadId: ACTIVE_SUPERVISOR,
+              pendingArchive: ACTIVE_SUPERVISOR,
+              committedTransitionId: "tx-gen4-wrong-transition",
+            }),
+          );
+          assert.strictEqual(
+            (yield* withCustodyEnv(custodyPath, readSupervisorCustodyStatus(sql))).status,
+            "corrupt",
+          );
+
+          // Removing the file MUST keep the Gen 4 durable fence active.
+          yield* fs.remove(custodyPath);
+          const absentStillFenced = yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              guardSupervisorStarts(sql, [makeRunCreatedEvent(ACTIVE_SUPERVISOR, now)], []),
+            ),
+          ).pipe(Effect.flip);
+          assert.instanceOf(absentStillFenced, SupervisorStartFencedError);
+
+          // A verified higher-generation successor commit matching holder, candidate, and transitionId succeeds.
+          yield* fs.writeFileString(
+            custodyPath,
+            JSON.stringify({
+              generation: 5,
+              committedTransitionId: activeFence.transitionId,
+              previousThreadId: ACTIVE_SUPERVISOR,
+              pendingArchive: ACTIVE_SUPERVISOR,
+              inventoryDigest: "sha256:inv-gen5-verified",
+              pendingBootstrap: {
+                transitionId: activeFence.transitionId,
+                inventoryDigest: "sha256:inv-gen5-verified",
+                briefing: "Gen 5 bootstrap briefing",
+                createTitle: "Supervisor",
+              },
+              holder: {
+                threadId: CANDIDATE_SUPERVISOR,
+                preparation: "cold",
+                projectId: PROJECT_ID,
+                provider: PROVIDER_ID,
+                model: MODEL_SELECTION.model,
+                options: MODEL_SELECTION.options,
+              },
+            }),
+          );
+          const coldCreateAllowed = yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              permitsColdCandidateCreate(
+                sql,
+                makeAppThread(CANDIDATE_SUPERVISOR, now, { title: "Supervisor" }),
+                `supervisor-bootstrap-create:${activeFence.transitionId}`,
+              ),
+            ),
+          );
+          assert.isTrue(coldCreateAllowed);
+
+          // Unconsumed pendingBootstrap at Gen 5 MUST NOT be cleared by Gen 6 without matching abort or successor commit.
+          yield* fs.writeFileString(
+            custodyPath,
+            makeValidCustody({
+              generation: 6,
+              holder: {
+                threadId: CANDIDATE_SUPERVISOR,
+                provider: PROVIDER_ID,
+                model: MODEL_SELECTION.model,
+                options: MODEL_SELECTION.options,
+              },
+            }),
+          );
+          assert.strictEqual(
+            (yield* withCustodyEnv(custodyPath, readSupervisorCustodyStatus(sql))).status,
+            "corrupt",
+          );
+          const clearedBootstrapErr = yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              guardSupervisorStarts(sql, [makeRunCreatedEvent(CANDIDATE_SUPERVISOR, now)], []),
+            ),
+          ).pipe(Effect.flip);
+          assert.instanceOf(clearedBootstrapErr, SupervisorStartFencedError);
+
+          // Matching abort at Gen 6 clears the unconsumed pendingBootstrap cleanly.
+          yield* fs.writeFileString(
+            custodyPath,
+            makeValidCustody({
+              generation: 6,
+              holder: {
+                threadId: CANDIDATE_SUPERVISOR,
+                provider: PROVIDER_ID,
+                model: MODEL_SELECTION.model,
+                options: MODEL_SELECTION.options,
+              },
+              lastAbort: { transitionId: activeFence.transitionId },
+            }),
+          );
+          assert.strictEqual(
+            (yield* withCustodyEnv(custodyPath, readSupervisorCustodyStatus(sql))).status,
+            "ok",
+          );
+        }),
+      ).pipe(Effect.provide(layerMemoryWithFs)),
+  );
+
+  it.effect(
+    "validates the full custody schema during cold create and preserves holds and retirements on commit",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fs = yield* FileSystem.FileSystem;
+          const now = yield* DateTime.now;
+          const custodyPath = yield* makeTempCustodyPath;
+
+          const baseFence = {
+            generation: 4,
+            old: ACTIVE_SUPERVISOR,
+            transitionId: "tx-gen4-cold-check",
+            phase: "fenced" as const,
+            candidate: { threadId: CANDIDATE_SUPERVISOR },
+          };
+          yield* fs.writeFileString(custodyPath, makeValidCustody({ stage: baseFence }));
+          yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+          );
+
+          // Contradictory cold commit (stage.transitionId equals lastAbort.transitionId) MUST be rejected.
+          const contradictoryColdCommit = JSON.stringify({
+            generation: 5,
+            committedTransitionId: baseFence.transitionId,
+            previousThreadId: ACTIVE_SUPERVISOR,
+            pendingArchive: ACTIVE_SUPERVISOR,
+            inventoryDigest: "sha256:inv-contradiction",
+            pendingBootstrap: {
+              transitionId: baseFence.transitionId,
+              inventoryDigest: "sha256:inv-contradiction",
+              briefing: "Contradictory seed",
+              createTitle: "Supervisor",
+            },
+            holder: {
+              threadId: CANDIDATE_SUPERVISOR,
+              preparation: "cold",
+              projectId: PROJECT_ID,
+              provider: PROVIDER_ID,
+              model: MODEL_SELECTION.model,
+              options: MODEL_SELECTION.options,
+            },
+            stage: {
+              generation: 5,
+              old: CANDIDATE_SUPERVISOR,
+              transitionId: "tx-gen5-contradiction",
+              phase: "fenced",
+            },
+            lastAbort: { transitionId: "tx-gen5-contradiction" },
+          });
+          yield* fs.writeFileString(custodyPath, contradictoryColdCommit);
+          assert.strictEqual(
+            (yield* withCustodyEnv(custodyPath, readSupervisorCustodyStatus(sql))).status,
+            "corrupt",
+          );
+          const contradictoryAllowed = yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              permitsColdCandidateCreate(
+                sql,
+                makeAppThread(CANDIDATE_SUPERVISOR, now, { title: "Supervisor" }),
+                `supervisor-bootstrap-create:${baseFence.transitionId}`,
+              ),
+            ),
+          );
+          assert.isFalse(contradictoryAllowed);
+
+          const stateAfterReject = yield* sql<{
+            readonly generation: number;
+            readonly stage_phase: string | null;
+          }>`
+            SELECT generation, stage_phase
+            FROM orchestration_v2_supervisor_custody_state
+            WHERE singleton_id = 1
+          `;
+          assert.deepStrictEqual(stateAfterReject, [{ generation: 4, stage_phase: "fenced" }]);
+
+          // Valid cold commit with extra retirements, pendingDiscard, and a self-consistent stage preserves all of them.
+          const discardedCandidate = ThreadId.make("supervisor-candidate:gen4-discarded");
+          const validColdCommitWithExtras = JSON.stringify({
+            generation: 5,
+            committedTransitionId: baseFence.transitionId,
+            previousThreadId: ACTIVE_SUPERVISOR,
+            pendingArchive: ACTIVE_SUPERVISOR,
+            retiredThreadIds: [RETIRED_SUPERVISOR],
+            pendingDiscard: {
+              transitionId: "tx-gen4-old-discard",
+              candidate: { threadId: discardedCandidate },
+            },
+            inventoryDigest: "sha256:inv-valid-extras",
+            pendingBootstrap: {
+              transitionId: baseFence.transitionId,
+              inventoryDigest: "sha256:inv-valid-extras",
+              briefing: "Valid seed with extras",
+              createTitle: "Supervisor",
+            },
+            holder: {
+              threadId: CANDIDATE_SUPERVISOR,
+              preparation: "cold",
+              projectId: PROJECT_ID,
+              provider: PROVIDER_ID,
+              model: MODEL_SELECTION.model,
+              options: MODEL_SELECTION.options,
+            },
+            stage: {
+              generation: 5,
+              old: CANDIDATE_SUPERVISOR,
+              transitionId: "tx-gen5-active-hold",
+              phase: "fenced",
+            },
+          });
+          yield* fs.writeFileString(custodyPath, validColdCommitWithExtras);
+          const validAllowed = yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              permitsColdCandidateCreate(
+                sql,
+                makeAppThread(CANDIDATE_SUPERVISOR, now, { title: "Supervisor" }),
+                `supervisor-bootstrap-create:${baseFence.transitionId}`,
+              ),
+            ),
+          );
+          assert.isTrue(validAllowed);
+
+          const stateAfterCommit = yield* sql<{
+            readonly generation: number;
+            readonly stage_phase: string | null;
+            readonly stage_transition_id: string | null;
+          }>`
+            SELECT generation, stage_phase, stage_transition_id
+            FROM orchestration_v2_supervisor_custody_state
+            WHERE singleton_id = 1
+          `;
+          assert.deepStrictEqual(stateAfterCommit, [
+            { generation: 5, stage_phase: "fenced", stage_transition_id: "tx-gen5-active-hold" },
+          ]);
+
+          const membersAfterCommit = yield* sql<{
+            readonly thread_id: string;
+            readonly role: string;
+            readonly retired: number;
+            readonly source: string;
+          }>`
+            SELECT thread_id, role, retired, source
+            FROM orchestration_v2_supervisor_custody_members
+            ORDER BY thread_id
+          `;
+          assert.deepStrictEqual(
+            membersAfterCommit.map((row) => [row.thread_id, row.role, row.retired, row.source]),
+            [
+              [discardedCandidate, "pending_discard", 1, "cold-candidate-create"],
+              [CANDIDATE_SUPERVISOR, "pending_bootstrap", 0, "cold-candidate-create"],
+              [ACTIVE_SUPERVISOR, "pending_archive", 1, "cold-candidate-create"],
+              [RETIRED_SUPERVISOR, "retired", 1, "cold-candidate-create"],
+            ],
+          );
+        }),
+      ).pipe(Effect.provide(layerMemoryWithFs)),
+  );
+
+  it.effect(
+    "persists observed custody holds atomically via savepoint inside the outer EventSink transaction across concurrent starts and cancellation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          for (const mode of ["concurrent", "cancellation"] as const) {
+            const innerLayer = (() => {
+              const db = SqlitePersistence.layerMemory;
+              const stores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
+                Layer.provide(db),
+              );
+              return Layer.mergeAll(db, stores, layerFs);
+            })();
+
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const fs = yield* FileSystem.FileSystem;
+                const now = yield* DateTime.now;
+                const custodyPath = yield* makeTempCustodyPath;
+
+                const savepointRolledBack = yield* Deferred.make<void>();
+                const releaseSavepointPause = yield* Deferred.make<void>();
+                let pauseNextSavepointRollback = false;
+                let withTransactionCalls = 0;
+
+                // Pause right after ROLLBACK TO SAVEPOINT while the outer SQLite transaction still holds the writer.
+                const wrappedSql = new Proxy(sql, {
+                  get(target, prop, receiver) {
+                    if (prop === "withTransaction") {
+                      const wrapped: SqlClient.SqlClient["withTransaction"] = (effect) => {
+                        withTransactionCalls += 1;
+                        return target.withTransaction(effect);
+                      };
+                      return wrapped;
+                    }
+                    if (prop === "unsafe") {
+                      const wrapped = <A extends object>(
+                        statement: string,
+                        params?: ReadonlyArray<unknown>,
+                      ) => {
+                        const result = target.unsafe<A>(statement, params);
+                        if (
+                          pauseNextSavepointRollback &&
+                          statement.startsWith("ROLLBACK TO SAVEPOINT orchestration_v2_cmd_")
+                        ) {
+                          pauseNextSavepointRollback = false;
+                          return Effect.tap(result, () =>
+                            Deferred.succeed(savepointRolledBack, undefined).pipe(
+                              Effect.andThen(Deferred.await(releaseSavepointPause)),
+                            ),
+                          );
+                        }
+                        return result;
+                      };
+                      return wrapped;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                  },
+                });
+
+                const sinkLayer = EventSink.layer.pipe(
+                  Layer.provide(Layer.succeed(SqlClient.SqlClient, wrappedSql)),
+                );
+
+                yield* Effect.gen(function* () {
+                  const sink = yield* EventSink.EventSinkV2;
+                  yield* sink.commitCommand({
+                    commandId: CommandId.make(`cmd:create-holder:${mode}`),
+                    commandType: "thread.create",
+                    threadId: ACTIVE_SUPERVISOR,
+                    acceptedAt: now,
+                    events: [
+                      {
+                        id: nextEventId(`evt:create:${mode}`),
+                        threadId: ACTIVE_SUPERVISOR,
+                        occurredAt: now,
+                        type: "thread.created",
+                        payload: makeAppThread(ACTIVE_SUPERVISOR, now),
+                      },
+                    ],
+                    effects: [],
+                  });
+
+                  yield* fs.writeFileString(
+                    custodyPath,
+                    makeValidCustody({
+                      stage: {
+                        generation: 4,
+                        old: ACTIVE_SUPERVISOR,
+                        transitionId: `tx-savepoint-${mode}`,
+                        phase: "fenced",
+                        candidate: { threadId: CANDIDATE_SUPERVISOR },
+                      },
+                    }),
+                  );
+
+                  const dispatch = (cmdName: string) =>
+                    sink.commitCommand({
+                      commandId: CommandId.make(cmdName),
+                      commandType: "message.dispatch",
+                      threadId: ACTIVE_SUPERVISOR,
+                      acceptedAt: now,
+                      events: [makeRunCreatedEvent(ACTIVE_SUPERVISOR, now)],
+                      effects: [],
+                    });
+
+                  withTransactionCalls = 0;
+                  pauseNextSavepointRollback = true;
+                  const deniedFiber = yield* Effect.forkScoped(dispatch(`cmd:denied:${mode}`));
+                  yield* Deferred.await(savepointRolledBack);
+
+                  // File disappears while the first command is mid-rollback inside the outer transaction.
+                  yield* fs.remove(custodyPath);
+
+                  let competingFiber:
+                    | Fiber.Fiber<{ readonly _tag: "Success" | "Failure" }, never>
+                    | undefined;
+                  if (mode === "cancellation") {
+                    deniedFiber.interruptUnsafe();
+                  } else {
+                    competingFiber = yield* Effect.forkScoped(
+                      dispatch("cmd:competing-start").pipe(Effect.result),
+                    );
+                  }
+
+                  yield* Deferred.succeed(releaseSavepointPause, undefined);
+                  const deniedExit = yield* Fiber.await(deniedFiber);
+                  assert.strictEqual(deniedExit._tag, "Failure");
+
+                  if (mode === "cancellation") {
+                    // Single outer transaction only: never released writer and opened a second tx.
+                    assert.strictEqual(withTransactionCalls, 1);
+                  } else {
+                    const competingResult = yield* Fiber.join(competingFiber!);
+                    assert.strictEqual(competingResult._tag, "Failure");
+                    // Exactly 2 outer transactions total (one for denied, one for competing start).
+                    assert.strictEqual(withTransactionCalls, 2);
+                  }
+
+                  const persistedState = yield* sql<{
+                    readonly stage_phase: string | null;
+                    readonly stage_transition_id: string | null;
+                  }>`
+                    SELECT stage_phase, stage_transition_id
+                    FROM orchestration_v2_supervisor_custody_state
+                    WHERE singleton_id = 1
+                  `;
+                  assert.deepStrictEqual(persistedState, [
+                    { stage_phase: "fenced", stage_transition_id: `tx-savepoint-${mode}` },
+                  ]);
+
+                  const receipts = yield* sql<{ readonly command_id: string }>`
+                    SELECT command_id
+                    FROM orchestration_command_receipts
+                    WHERE command_id IN (${`cmd:denied:${mode}`}, 'cmd:competing-start')
+                  `;
+                  assert.deepStrictEqual(receipts, []);
+
+                  const afterErr = yield* dispatch(`cmd:after:${mode}`).pipe(Effect.flip);
+                  assert.instanceOf(afterErr.cause, SupervisorStartFencedError);
+                }).pipe(Effect.provide(sinkLayer), (effect) => withCustodyEnv(custodyPath, effect));
+              }),
+            ).pipe(Effect.provide(innerLayer));
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "preserves explicitly verified fence even when the subsequent drain records read fails or is cancelled",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fs = yield* FileSystem.FileSystem;
+          const now = yield* DateTime.now;
+          const custodyPath = yield* makeTempCustodyPath;
+
+          const fenceStage = {
+            generation: 4,
+            old: ACTIVE_SUPERVISOR,
+            transitionId: "tx-fence-isolated-drain",
+            phase: "fenced" as const,
+            candidate: { threadId: CANDIDATE_SUPERVISOR },
+          };
+          yield* fs.writeFileString(custodyPath, makeValidCustody({ stage: fenceStage }));
+
+          // Step 1 commits the verified fence in its own transaction before Step 2 reads drain records.
+          const readFailure = yield* withCustodyEnv(
+            custodyPath,
+            Effect.gen(function* () {
+              yield* sql.withTransaction(
+                verifySupervisorStartFence(sql, ACTIVE_SUPERVISOR, {
+                  generation: 4,
+                  transitionId: fenceStage.transitionId,
+                }),
+              );
+              return yield* sql.withTransaction(
+                Effect.fail("synthetic drain projection read error"),
+              );
+            }),
+          ).pipe(Effect.flip);
+          assert.strictEqual(readFailure, "synthetic drain projection read error");
+
+          // Removing the custody file after the read failure MUST still keep the verified fence active.
+          yield* fs.remove(custodyPath);
+          const deniedAfterReadError = yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              guardSupervisorStarts(sql, [makeRunCreatedEvent(ACTIVE_SUPERVISOR, now)], []),
+            ),
+          ).pipe(Effect.flip);
+          assert.instanceOf(deniedAfterReadError, SupervisorStartFencedError);
+        }),
+      ).pipe(Effect.provide(layerMemoryWithFs)),
+  );
+
+  it.effect(
+    "preserves verified cold-create and migration membership source and role during startup projection reconciliation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fs = yield* FileSystem.FileSystem;
+          const custodyPath = yield* makeTempCustodyPath;
+
+          const verifiedMigration = ThreadId.make("supervisor:synthetic-verified-migration");
+          const falseLookalike = ThreadId.make("Supervisor:synthetic-ordinary");
+
+          yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+          );
+
+          for (const id of [verifiedMigration, CANDIDATE_SUPERVISOR, falseLookalike]) {
+            yield* seedProjectionThread(sql, {
+              threadId: id,
+              title: "Supervisor",
+              archivedAt: null,
+              createdAt: "2026-12-01T12:00:00.000Z",
+            });
+          }
+
+          yield* sql`
+            INSERT INTO orchestration_v2_supervisor_custody_members (
+              thread_id, role, generation, retired, source, updated_at
+            )
+            VALUES
+              (${verifiedMigration}, 'holder', 4, 0, 'verified-migration', '2026-12-01T12:00:00.000Z'),
+              (${CANDIDATE_SUPERVISOR}, 'pending_bootstrap', 5, 0, 'cold-candidate-create', '2026-12-01T12:00:00.000Z'),
+              (${falseLookalike}, 'holder', 0, 0, 'projection-reconcile', '2026-12-01T12:00:00.000Z')
+          `;
+
+          yield* fs.writeFileString(custodyPath, "{");
+          yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+          );
+
+          const members = yield* sql<{
+            readonly thread_id: string;
+            readonly role: string;
+            readonly generation: number;
+            readonly source: string;
+          }>`
+            SELECT thread_id, role, generation, source
+            FROM orchestration_v2_supervisor_custody_members
+            ORDER BY thread_id
+          `;
+          assert.deepStrictEqual(members, [
+            {
+              thread_id: CANDIDATE_SUPERVISOR,
+              role: "pending_bootstrap",
+              generation: 5,
+              source: "cold-candidate-create",
+            },
+            {
+              thread_id: verifiedMigration,
+              role: "holder",
+              generation: 4,
+              source: "verified-migration",
+            },
+          ]);
         }),
       ).pipe(Effect.provide(layerMemoryWithFs)),
   );
