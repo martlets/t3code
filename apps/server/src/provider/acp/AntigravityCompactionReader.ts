@@ -212,10 +212,14 @@ const NON_NULL_ERROR_DETAILS = new Uint8Array(0);
 // Inline child-process loop used in Vitest/Node source mode where process.execPath is `node`.
 // Compiled Node SEA binaries instead dispatch T3_ANTIGRAVITY_COMPACTION_READER_WORKER=1 in bin.ts.
 const compactionReaderChildSource = `
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 
 const STEP_TYPE_CHECKPOINT = ${STEP_TYPE_CHECKPOINT};
 const COMPACTION_PAGE_ROWS = ${COMPACTION_PAGE_ROWS};
+const MAX_READ_ATTEMPTS = 3;
 
 function writeReply(reply) {
   try {
@@ -225,62 +229,241 @@ function writeReply(reply) {
   }
 }
 
-function handleRequest(request) {
-  const { id, dbPath, afterStepIndex } = request;
+function encodeSqliteUriPath(filePath) {
+  let normalized = filePath.replace(/\\\\/g, "/");
+  if (!normalized.startsWith("/")) {
+    normalized = "/" + normalized;
+  }
+  return normalized.replace(/%/g, "%25").replace(/\\?/g, "%3F").replace(/#/g, "%23");
+}
+
+function safeStat(filePath) {
+  try {
+    return fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function isWalModeDatabase(dbPath) {
+  let fd;
+  try {
+    fd = fs.openSync(dbPath, "r");
+    const header = Buffer.alloc(20);
+    const bytesRead = fs.readSync(fd, header, 0, 20, 0);
+    if (bytesRead < 20) {
+      return false;
+    }
+    if (header.subarray(0, 16).toString("ascii") !== "SQLite format 3\\0") {
+      return false;
+    }
+    return header[18] === 2 || header[19] === 2;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function isReadOnlyOpenError(error) {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  if (typeof error.errcode === "number") {
+    const base = error.errcode & 0xff;
+    if (base === 8 || base === 14) {
+      return true;
+    }
+  }
+  const text = (String(error.errstr || "") + " " + String(error.message || "")).toLowerCase();
+  return text.includes("readonly") || text.includes("unable to open");
+}
+
+function queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout) {
+  db.exec(
+    setBusyTimeout
+      ? "PRAGMA query_only = ON; PRAGMA busy_timeout = 100;"
+      : "PRAGMA query_only = ON;",
+  );
+  const stmt = db.prepare(
+    "SELECT idx, status, metadata, error_details FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx ASC LIMIT ?",
+  );
+  const allRows = [];
+  let cursorIdx = afterStepIndex;
+  while (true) {
+    const rows = stmt.all(STEP_TYPE_CHECKPOINT, cursorIdx, COMPACTION_PAGE_ROWS);
+    if (rows.length === 0) {
+      break;
+    }
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      const idx = typeof row.idx === "bigint" ? Number(row.idx) : row.idx;
+      const status = typeof row.status === "bigint" ? Number(row.status) : row.status;
+      const metadataKind =
+        row.metadata === null || row.metadata === undefined
+          ? "null"
+          : row.metadata instanceof Uint8Array
+            ? "bytes"
+            : "invalid";
+      const metadataBase64 =
+        row.metadata instanceof Uint8Array
+          ? Buffer.from(
+              row.metadata.buffer,
+              row.metadata.byteOffset,
+              row.metadata.byteLength,
+            ).toString("base64")
+          : null;
+      allRows.push({
+        idx,
+        status,
+        metadataKind,
+        metadataBase64,
+        errorDetailsIsNull: row.error_details === null,
+      });
+    }
+    if (rows.length < COMPACTION_PAGE_ROWS) {
+      break;
+    }
+    const lastRow = rows[rows.length - 1];
+    const lastIdx = typeof lastRow.idx === "bigint" ? Number(lastRow.idx) : lastRow.idx;
+    if (typeof lastIdx !== "number" || !Number.isSafeInteger(lastIdx) || lastIdx <= cursorIdx) {
+      return { kind: "corruptRow" };
+    }
+    cursorIdx = lastIdx;
+  }
+  return { kind: "rows", rows: allRows };
+}
+
+function readRowsFromUri(uri, afterStepIndex, setBusyTimeout) {
   let db;
   try {
-    // Strictly read-only without immutable=1 so WAL frames written by the live
-    // Antigravity process are always visible to the reader.
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
-    db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 100;");
-    const stmt = db.prepare(
-      "SELECT idx, status, metadata, error_details FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx ASC LIMIT ?",
-    );
-    const allRows = [];
-    let cursorIdx = afterStepIndex;
-    while (true) {
-      const rows = stmt.all(STEP_TYPE_CHECKPOINT, cursorIdx, COMPACTION_PAGE_ROWS);
-      if (rows.length === 0) {
-        break;
+    db = new DatabaseSync(uri, { readOnly: true, timeout: 100 });
+    return queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout);
+  } finally {
+    if (db !== undefined) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error on release
       }
-      for (let i = 0; i < rows.length; i += 1) {
-        const row = rows[i];
-        const idx = typeof row.idx === "bigint" ? Number(row.idx) : row.idx;
-        const status = typeof row.status === "bigint" ? Number(row.status) : row.status;
-        const metadataKind =
-          row.metadata === null || row.metadata === undefined
-            ? "null"
-            : row.metadata instanceof Uint8Array
-              ? "bytes"
-              : "invalid";
-        const metadataBase64 =
-          row.metadata instanceof Uint8Array
-            ? Buffer.from(
-                row.metadata.buffer,
-                row.metadata.byteOffset,
-                row.metadata.byteLength,
-              ).toString("base64")
-            : null;
-        allRows.push({
-          idx,
-          status,
-          metadataKind,
-          metadataBase64,
-          errorDetailsIsNull: row.error_details === null,
-        });
-      }
-      if (rows.length < COMPACTION_PAGE_ROWS) {
-        break;
-      }
-      const lastRow = rows[rows.length - 1];
-      const lastIdx = typeof lastRow.idx === "bigint" ? Number(lastRow.idx) : lastRow.idx;
-      if (typeof lastIdx !== "number" || !Number.isSafeInteger(lastIdx) || lastIdx <= cursorIdx) {
-        writeReply({ id, corruptRow: true });
-        return;
-      }
-      cursorIdx = lastIdx;
     }
-    writeReply({ id, rows: allRows });
+  }
+}
+
+function readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-ag-wal-"));
+  try {
+    fs.chmodSync(tmpDir, 0o700);
+    const tmpDb = path.join(tmpDir, "session.db");
+    fs.copyFileSync(dbPath, tmpDb);
+    fs.copyFileSync(walPath, tmpDb + "-wal");
+    let db;
+    try {
+      db = new DatabaseSync(tmpDb, { readOnly: true, timeout: 100 });
+      return queryRowsFromDatabase(db, afterStepIndex, true);
+    } finally {
+      if (db !== undefined) {
+        try {
+          db.close();
+        } catch {
+          // ignore close error on release
+        }
+      }
+    }
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup error
+    }
+  }
+}
+
+function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex) {
+  const encodedPath = encodeSqliteUriPath(dbPath);
+  const walPath = dbPath + "-wal";
+  const shmPath = dbPath + "-shm";
+
+  for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt += 1) {
+    const dbStatBefore = fs.statSync(dbPath);
+    const walStat = safeStat(walPath);
+    const shmStat = safeStat(shmPath);
+    const walSize = walStat === null ? -1 : walStat.size;
+    const walExists = walStat !== null;
+    const shmExists = shmStat !== null;
+    const walMode = isWalModeDatabase(dbPath);
+
+    if (!walMode) {
+      return readRowsFromUri("file://" + encodedPath + "?mode=ro", afterStepIndex, true);
+    }
+
+    if (walExists && shmExists) {
+      try {
+        return readRowsFromUri("file://" + encodedPath + "?mode=ro", afterStepIndex, true);
+      } catch (error) {
+        if (isReadOnlyOpenError(error)) {
+          if (walSize > 0) {
+            return readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex);
+          }
+          return readRowsFromUri("file://" + encodedPath + "?immutable=1", afterStepIndex, false);
+        }
+        throw error;
+      }
+    }
+
+    if (walSize > 0 && !shmExists) {
+      try {
+        return readRowsFromTempWalSnapshot(dbPath, walPath, afterStepIndex);
+      } catch (error) {
+        if (error && error.code === "ENOENT" && attempt + 1 < MAX_READ_ATTEMPTS) {
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    let outcome;
+    let readError = null;
+    let hasError = false;
+    try {
+      outcome = readRowsFromUri("file://" + encodedPath + "?immutable=1", afterStepIndex, false);
+    } catch (error) {
+      readError = error;
+      hasError = true;
+    }
+    const walAfter = safeStat(walPath);
+    const shmAfter = safeStat(shmPath);
+    const dbStatAfter = safeStat(dbPath);
+    const concurrentWrite =
+      (walAfter !== null && walAfter.size > 0) ||
+      shmAfter !== null ||
+      (dbStatAfter !== null &&
+        (dbStatAfter.mtimeMs !== dbStatBefore.mtimeMs || dbStatAfter.size !== dbStatBefore.size));
+    if (concurrentWrite && attempt + 1 < MAX_READ_ATTEMPTS) {
+      continue;
+    }
+    if (hasError) {
+      throw readError;
+    }
+    return outcome;
+  }
+
+  return readRowsFromUri("file://" + encodedPath + "?immutable=1", afterStepIndex, false);
+}
+
+function handleRequest(request) {
+  const { id, dbPath, afterStepIndex } = request;
+  try {
+    const outcome = readCheckpointRowsNoDirMutation(dbPath, afterStepIndex);
+    if (outcome.kind === "corruptRow") {
+      writeReply({ id, corruptRow: true });
+      return;
+    }
+    writeReply({ id, rows: outcome.rows });
   } catch (error) {
     writeReply({
       id,
@@ -291,14 +474,6 @@ function handleRequest(request) {
         errstr: error && error.errstr,
       },
     });
-  } finally {
-    if (db !== undefined) {
-      try {
-        db.close();
-      } catch {
-        // ignore close error on release
-      }
-    }
   }
 }
 

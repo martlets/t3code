@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests exercise real node:sqlite WAL/locking/immutable controls and temp fixture files.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeURL from "node:url";
 import * as NodePath from "node:path";
@@ -16,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 
 import { fields } from "../Drivers/antigravityProtobuf.ts";
+import { executeCompactionWorkerRequest } from "./antigravityCompactionReaderWorker.ts";
 import {
   getAntigravityCompactionWorkerPoolStats,
   readAntigravityCompactions,
@@ -1118,6 +1120,227 @@ describe("AntigravityCompactionReader", () => {
             yield* waitForPidReaped(pid),
             `Idle helper PID ${pid} remained alive after normal exit`,
           );
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+  it.effect(
+    "creates zero -wal/-shm companion files across closed WAL, live WAL, uncheckpointed WAL without -shm, 0-byte -wal, and read-only dir in both source and worker paths",
+    () =>
+      Effect.gen(function* () {
+        const metaA = makeStepMetadata({
+          createdSec: 1_795_920_000,
+          completedSec: 1_795_920_010,
+          uncachedInput: 1_000,
+          cachedInput: 140_000,
+        });
+        const metaB = makeStepMetadata({
+          createdSec: 1_795_920_100,
+          completedSec: 1_795_920_115,
+          uncachedInput: 2_500,
+          cachedInput: 250_000,
+        });
+
+        // 1. Cleanly closed WAL-mode DB (no -wal, no -shm): ZERO companion files created, .db mtime/size unchanged.
+        const closedFixture = yield* makeProfileFixture(VALID_UUID_1);
+        const closedDir = NodePath.dirname(closedFixture.dbPath);
+        const closedWriter = new NodeSqlite.DatabaseSync(closedFixture.dbPath);
+        try {
+          closedWriter.exec("PRAGMA journal_mode = WAL;");
+          createStepsSchema(closedWriter);
+          closedWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (11, 23, 3, ?)")
+            .run(metaA);
+        } finally {
+          closedWriter.close();
+        }
+        // Confirm WAL-mode DB closed cleanly with zero companion files.
+        const beforeClosedEntries = NodeFS.readdirSync(closedDir).sort();
+        assert.deepEqual(beforeClosedEntries, [`${VALID_UUID_1}.db`]);
+        const beforeClosedStat = NodeFS.statSync(closedFixture.dbPath);
+
+        // 1a. Source child-process pool path
+        const closedSourceRes = yield* readAntigravityCompactions({
+          profileDirectory: closedFixture.profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(closedSourceRes.state, "ok");
+        if (closedSourceRes.state === "ok") {
+          assert.deepEqual(
+            closedSourceRes.compactions.map((c) => c.stepIndex),
+            [11],
+          );
+        }
+        assert.deepEqual(NodeFS.readdirSync(closedDir).sort(), beforeClosedEntries);
+        assert.equal(NodeFS.statSync(closedFixture.dbPath).mtimeMs, beforeClosedStat.mtimeMs);
+        assert.equal(NodeFS.statSync(closedFixture.dbPath).size, beforeClosedStat.size);
+
+        // 1b. Direct worker path (exact code compiled into SEA T3_ANTIGRAVITY_COMPACTION_READER_WORKER=1)
+        const closedWorkerRes = executeCompactionWorkerRequest({
+          id: 1,
+          dbPath: closedFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("rows" in closedWorkerRes);
+        if ("rows" in closedWorkerRes) {
+          assert.deepEqual(
+            closedWorkerRes.rows.map((r) => r.idx),
+            [11],
+          );
+        }
+        assert.deepEqual(NodeFS.readdirSync(closedDir).sort(), beforeClosedEntries);
+        assert.equal(NodeFS.statSync(closedFixture.dbPath).mtimeMs, beforeClosedStat.mtimeMs);
+        assert.equal(NodeFS.statSync(closedFixture.dbPath).size, beforeClosedStat.size);
+
+        // 1c. Read-only directory (0500) succeeds cleanly via immutable=1 without directory writes
+        NodeFS.chmodSync(closedDir, 0o500);
+        try {
+          const roSourceRes = yield* readAntigravityCompactions({
+            profileDirectory: closedFixture.profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(roSourceRes.state, "ok");
+          const roWorkerRes = executeCompactionWorkerRequest({
+            id: 2,
+            dbPath: closedFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in roWorkerRes);
+        } finally {
+          NodeFS.chmodSync(closedDir, 0o700);
+        }
+
+        // 1d. Empty 0-byte -wal without -shm: still treated under Case A (no -shm created!)
+        const emptyWalPath = `${closedFixture.dbPath}-wal`;
+        NodeFS.writeFileSync(emptyWalPath, Buffer.alloc(0));
+        const beforeEmptyWalEntries = NodeFS.readdirSync(closedDir).sort();
+        assert.deepEqual(beforeEmptyWalEntries, [`${VALID_UUID_1}.db`, `${VALID_UUID_1}.db-wal`]);
+        const emptyWalSourceRes = yield* readAntigravityCompactions({
+          profileDirectory: closedFixture.profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(emptyWalSourceRes.state, "ok");
+        const emptyWalWorkerRes = executeCompactionWorkerRequest({
+          id: 3,
+          dbPath: closedFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("rows" in emptyWalWorkerRes);
+        assert.deepEqual(NodeFS.readdirSync(closedDir).sort(), beforeEmptyWalEntries);
+        NodeFS.rmSync(emptyWalPath, { force: true });
+
+        // 2. Live open WAL-mode DB with uncheckpointed WAL rows (-wal + -shm present):
+        //    Sees ALL uncheckpointed rows immediately and leaves readdirSync unchanged.
+        const liveFixture = yield* makeProfileFixture(VALID_UUID_2);
+        const liveDir = NodePath.dirname(liveFixture.dbPath);
+        const liveWriter = new NodeSqlite.DatabaseSync(liveFixture.dbPath);
+        try {
+          liveWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+          createStepsSchema(liveWriter);
+          liveWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (21, 23, 3, ?)")
+            .run(metaA);
+          liveWriter.exec("PRAGMA wal_checkpoint(FULL);");
+          liveWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (22, 23, 3, ?)")
+            .run(metaB);
+
+          const beforeLiveEntries = NodeFS.readdirSync(liveDir).sort();
+          assert.deepEqual(beforeLiveEntries, [
+            `${VALID_UUID_2}.db`,
+            `${VALID_UUID_2}.db-shm`,
+            `${VALID_UUID_2}.db-wal`,
+          ]);
+
+          const liveSourceRes = yield* readAntigravityCompactions({
+            profileDirectory: liveFixture.profileDir,
+            sessionId: VALID_UUID_2,
+            afterStepIndex: -1,
+          });
+          assert.equal(liveSourceRes.state, "ok");
+          if (liveSourceRes.state === "ok") {
+            assert.deepEqual(
+              liveSourceRes.compactions.map((c) => c.stepIndex),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeLiveEntries);
+
+          const liveWorkerRes = executeCompactionWorkerRequest({
+            id: 4,
+            dbPath: liveFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in liveWorkerRes);
+          if ("rows" in liveWorkerRes) {
+            assert.deepEqual(
+              liveWorkerRes.rows.map((r) => r.idx),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(liveDir).sort(), beforeLiveEntries);
+
+          // 3. Uncheckpointed WAL-mode DB with non-empty -wal and NO -shm:
+          //    Copy live .db and -wal into a separate fixture directory (no -shm).
+          const noShmUuid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+          const noShmFixture = yield* makeProfileFixture(noShmUuid);
+          const noShmDir = NodePath.dirname(noShmFixture.dbPath);
+          NodeFS.copyFileSync(liveFixture.dbPath, noShmFixture.dbPath);
+          NodeFS.copyFileSync(`${liveFixture.dbPath}-wal`, `${noShmFixture.dbPath}-wal`);
+
+          const beforeNoShmEntries = NodeFS.readdirSync(noShmDir).sort();
+          assert.deepEqual(beforeNoShmEntries, [`${noShmUuid}.db`, `${noShmUuid}.db-wal`]);
+          const beforeNoShmDbStat = NodeFS.statSync(noShmFixture.dbPath);
+          const beforeNoShmWalStat = NodeFS.statSync(`${noShmFixture.dbPath}-wal`);
+          assert.isAbove(beforeNoShmWalStat.size, 0);
+
+          // 3a. Source child-process pool path sees ALL uncheckpointed WAL rows and creates ZERO -shm!
+          const noShmSourceRes = yield* readAntigravityCompactions({
+            profileDirectory: noShmFixture.profileDir,
+            sessionId: noShmUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(noShmSourceRes.state, "ok");
+          if (noShmSourceRes.state === "ok") {
+            assert.deepEqual(
+              noShmSourceRes.compactions.map((c) => c.stepIndex),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(noShmDir).sort(), beforeNoShmEntries);
+          assert.equal(NodeFS.statSync(noShmFixture.dbPath).mtimeMs, beforeNoShmDbStat.mtimeMs);
+          assert.equal(NodeFS.statSync(noShmFixture.dbPath).size, beforeNoShmDbStat.size);
+          assert.equal(
+            NodeFS.statSync(`${noShmFixture.dbPath}-wal`).mtimeMs,
+            beforeNoShmWalStat.mtimeMs,
+          );
+          assert.equal(NodeFS.statSync(`${noShmFixture.dbPath}-wal`).size, beforeNoShmWalStat.size);
+
+          // 3b. Direct worker path sees ALL uncheckpointed WAL rows and creates ZERO -shm!
+          const noShmWorkerRes = executeCompactionWorkerRequest({
+            id: 5,
+            dbPath: noShmFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in noShmWorkerRes);
+          if ("rows" in noShmWorkerRes) {
+            assert.deepEqual(
+              noShmWorkerRes.rows.map((r) => r.idx),
+              [21, 22],
+            );
+          }
+          assert.deepEqual(NodeFS.readdirSync(noShmDir).sort(), beforeNoShmEntries);
+          assert.equal(NodeFS.statSync(noShmFixture.dbPath).mtimeMs, beforeNoShmDbStat.mtimeMs);
+          assert.equal(NodeFS.statSync(noShmFixture.dbPath).size, beforeNoShmDbStat.size);
+          assert.equal(
+            NodeFS.statSync(`${noShmFixture.dbPath}-wal`).mtimeMs,
+            beforeNoShmWalStat.mtimeMs,
+          );
+          assert.equal(NodeFS.statSync(`${noShmFixture.dbPath}-wal`).size, beforeNoShmWalStat.size);
+        } finally {
+          liveWriter.close();
         }
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );

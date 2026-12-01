@@ -31,6 +31,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
@@ -2063,5 +2064,398 @@ describe("AntigravityCompactionReconciler", () => {
           ["thread.created", "provider-thread.updated"],
         );
       }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+  it.live(
+    "bounds foreground startup <= 2000ms when a same-process fiber holds writer.lock for 2400ms BEFORE initial scan (both file readerWorker and writer-only fallback)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-sameproc-pre-" });
+        const stateDir = path.join(tempDir, "state");
+        const appDbPath = path.join(tempDir, "app-statev2.sqlite");
+
+        const fileDbLayer = makeLayerTestWithDb(
+          SqlitePersistence.layerFromPath(appDbPath).pipe(Layer.provide(NodeServices.layer)),
+        );
+
+        const seedFiveEligibleThreads = (agInstanceId: ProviderInstanceId) =>
+          Effect.gen(function* () {
+            const eventSink = yield* EventSink.EventSinkV2;
+            const ids = yield* IdAllocator.IdAllocatorV2;
+            const crypto = yield* Crypto.Crypto;
+            const now = DateTime.makeUnsafe(1_770_300_000_000);
+            const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+              Effect.provideService(Crypto.Crypto, crypto),
+              Effect.provideService(Path.Path, path),
+            );
+            const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+            yield* fs.makeDirectory(convDir, { recursive: true });
+
+            for (let i = 1; i <= 5; i += 1) {
+              const threadId = ThreadId.make(`thread-sameproc-pre-${agInstanceId}-${i}`);
+              const providerThreadId = ProviderThreadId.make(
+                `pt-sameproc-pre-${agInstanceId}-${i}`,
+              );
+              const uuid = `34000000-0000-4000-8000-00000000000${i}`;
+              populateSyntheticConversationDb(path.join(convDir, `${uuid}.db`), [
+                {
+                  idx: 10 + i,
+                  status: 3,
+                  startedMs: 1_770_300_000_000 + i * 1_000,
+                  completedMs: 1_770_300_005_000 + i * 1_000,
+                  uncachedInput: 1_000,
+                  cachedInput: 150_000,
+                },
+              ]);
+              const seedCmd = CommandId.make(`cmd-seed-sameproc-pre-${agInstanceId}-${i}`);
+              yield* eventSink.commitCommand({
+                commandId: seedCmd,
+                threadId,
+                commandType: "thread.create",
+                acceptedAt: now,
+                events: [
+                  {
+                    id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+                    type: "thread.created",
+                    threadId,
+                    occurredAt: now,
+                    payload: makeAppThread({
+                      id: threadId,
+                      providerInstanceId: agInstanceId,
+                      activeProviderThreadId: providerThreadId,
+                      now,
+                    }),
+                  },
+                  {
+                    id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+                    type: "provider-thread.updated",
+                    threadId,
+                    providerInstanceId: agInstanceId,
+                    occurredAt: now,
+                    payload: makeProviderThread({
+                      id: providerThreadId,
+                      appThreadId: threadId,
+                      providerInstanceId: agInstanceId,
+                      driver: ANTIGRAVITY_DRIVER,
+                      nativeId: uuid,
+                      now,
+                    }),
+                  },
+                ],
+                effects: [],
+              });
+            }
+          });
+
+        // Part A: Disposable file app DB (production config: readerWorker + checkpointWorker)
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* seedFiveEligibleThreads(ProviderInstanceId.make("antigravity-sameproc-pre-file"));
+          yield* sql`CREATE TABLE sameproc_holder_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL);`;
+
+          const holderEntered = yield* Deferred.make<void>();
+          const releaseHolder = yield* Deferred.make<void>();
+          const holderFiber = yield* Effect.forkChild(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const beforePragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                  "PRAGMA busy_timeout;",
+                );
+                yield* sql`INSERT INTO sameproc_holder_probe (note) VALUES ('pre-scan-held')`;
+                yield* Deferred.succeed(holderEntered, undefined);
+                yield* Deferred.await(releaseHolder);
+                const afterPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                  "PRAGMA busy_timeout;",
+                );
+                return {
+                  before: beforePragma[0]?.timeout ?? -1,
+                  after: afterPragma[0]?.timeout ?? -1,
+                };
+              }),
+            ),
+          );
+
+          yield* Deferred.await(holderEntered);
+
+          const startMs = yield* Clock.currentTimeMillis;
+          const foreground = yield* reconcilePersistedAntigravityCompactions({
+            stateDir,
+            startupBudgetMs: 2_000,
+          });
+          const elapsedMs = (yield* Clock.currentTimeMillis) - startMs;
+
+          assert.isAtMost(elapsedMs, 1_000);
+          assert.isTrue(foreground.summary.budgetExhausted);
+          assert.equal(foreground.summary.totalEligibleThreads, 5);
+          assert.equal(foreground.summary.scannedThreads, 0);
+          assert.equal(foreground.summary.deferredThreads, 5);
+          assert.equal(foreground.summary.updatedThreads, 0);
+          assert.equal(foreground.summary.projectedCompactions, 0);
+          assert.isNotNull(foreground.continueDeferred);
+
+          // Holder is STILL holding writer.lock until explicitly released after foreground returned.
+          yield* Deferred.succeed(releaseHolder, undefined);
+          const holderPragmas = yield* Fiber.join(holderFiber);
+          assert.equal(holderPragmas.before, 5_000);
+          assert.equal(holderPragmas.after, 5_000);
+
+          const probeRows = yield* sql<{ readonly note: string }>`
+            SELECT note FROM sameproc_holder_probe
+          `;
+          assert.deepEqual(
+            probeRows.map((row) => row.note),
+            ["pre-scan-held"],
+          );
+
+          const finalPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+            "PRAGMA busy_timeout;",
+          );
+          assert.equal(finalPragma[0]?.timeout, 5_000);
+
+          // Zero compactions or cursors were written during foreground; deferred pass reconciles all 5.
+          const compactionsBeforeDeferred = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count
+            FROM orchestration_v2_projection_turn_items
+            WHERE type = 'compaction'
+          `;
+          assert.equal(compactionsBeforeDeferred[0]?.count, 0);
+
+          const deferred = yield* foreground.continueDeferred!;
+          assert.equal(deferred.scannedThreads, 5);
+          assert.equal(deferred.updatedThreads, 5);
+          assert.equal(deferred.projectedCompactions, 5);
+        }).pipe(Effect.provide(fileDbLayer), Effect.scoped);
+
+        // Part B: Single-connection fallback (no readerWorker) — initial scan itself hits writer.lock
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* seedFiveEligibleThreads(ProviderInstanceId.make("antigravity-sameproc-pre-mem"));
+          yield* sql`CREATE TABLE sameproc_mem_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL);`;
+
+          const holderEntered = yield* Deferred.make<void>();
+          const releaseHolder = yield* Deferred.make<void>();
+          const holderFiber = yield* Effect.forkChild(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const beforePragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                  "PRAGMA busy_timeout;",
+                );
+                yield* sql`INSERT INTO sameproc_mem_probe (note) VALUES ('mem-pre-scan-held')`;
+                yield* Deferred.succeed(holderEntered, undefined);
+                yield* Deferred.await(releaseHolder);
+                const afterPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                  "PRAGMA busy_timeout;",
+                );
+                return {
+                  before: beforePragma[0]?.timeout ?? -1,
+                  after: afterPragma[0]?.timeout ?? -1,
+                };
+              }),
+            ),
+          );
+
+          yield* Deferred.await(holderEntered);
+
+          const startMs = yield* Clock.currentTimeMillis;
+          const foreground = yield* reconcilePersistedAntigravityCompactions({
+            stateDir,
+            startupBudgetMs: 2_000,
+          });
+          const elapsedMs = (yield* Clock.currentTimeMillis) - startMs;
+
+          assert.isAtMost(elapsedMs, 1_000);
+          assert.isTrue(foreground.summary.budgetExhausted);
+          assert.equal(foreground.summary.updatedThreads, 0);
+          assert.equal(foreground.summary.projectedCompactions, 0);
+          assert.isNotNull(foreground.continueDeferred);
+
+          yield* Deferred.succeed(releaseHolder, undefined);
+          const holderPragmas = yield* Fiber.join(holderFiber);
+          assert.equal(holderPragmas.before, 5_000);
+          assert.equal(holderPragmas.after, 5_000);
+
+          const deferred = yield* foreground.continueDeferred!;
+          assert.equal(deferred.totalEligibleThreads, 5);
+          assert.equal(deferred.scannedThreads, 5);
+          assert.equal(deferred.updatedThreads, 5);
+          assert.equal(deferred.projectedCompactions, 5);
+        }).pipe(Effect.provide(layerTest), Effect.scoped);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "bounds foreground startup <= 2000ms when a same-process fiber acquires writer.lock for 2400ms AFTER the first native read",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-sameproc-mid-" });
+        const stateDir = path.join(tempDir, "state");
+        const appDbPath = path.join(tempDir, "app-statev2.sqlite");
+
+        const fileDbLayer = makeLayerTestWithDb(
+          SqlitePersistence.layerFromPath(appDbPath).pipe(Layer.provide(NodeServices.layer)),
+        );
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const ids = yield* IdAllocator.IdAllocatorV2;
+          const crypto = yield* Crypto.Crypto;
+
+          const now = DateTime.makeUnsafe(1_770_350_000_000);
+          const agInstanceId = ProviderInstanceId.make("antigravity-sameproc-mid");
+          const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+            Effect.provideService(Crypto.Crypto, crypto),
+            Effect.provideService(Path.Path, path),
+          );
+          const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+          yield* fs.makeDirectory(convDir, { recursive: true });
+
+          for (let i = 1; i <= 5; i += 1) {
+            const threadId = ThreadId.make(`thread-sameproc-mid-${i}`);
+            const providerThreadId = ProviderThreadId.make(`pt-sameproc-mid-${i}`);
+            const uuid = `35000000-0000-4000-8000-00000000000${i}`;
+            populateSyntheticConversationDb(path.join(convDir, `${uuid}.db`), [
+              {
+                idx: 20 + i,
+                status: 3,
+                startedMs: 1_770_350_000_000 + i * 1_000,
+                completedMs: 1_770_350_005_000 + i * 1_000,
+                uncachedInput: 1_200,
+                cachedInput: 160_000,
+              },
+            ]);
+            const seedCmd = CommandId.make(`cmd-seed-sameproc-mid-${i}`);
+            yield* eventSink.commitCommand({
+              commandId: seedCmd,
+              threadId,
+              commandType: "thread.create",
+              acceptedAt: now,
+              events: [
+                {
+                  id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+                  type: "thread.created",
+                  threadId,
+                  occurredAt: now,
+                  payload: makeAppThread({
+                    id: threadId,
+                    providerInstanceId: agInstanceId,
+                    activeProviderThreadId: providerThreadId,
+                    now,
+                  }),
+                },
+                {
+                  id: yield* ids.allocate.event({ threadId, commandId: seedCmd }),
+                  type: "provider-thread.updated",
+                  threadId,
+                  providerInstanceId: agInstanceId,
+                  occurredAt: now,
+                  payload: makeProviderThread({
+                    id: providerThreadId,
+                    appThreadId: threadId,
+                    providerInstanceId: agInstanceId,
+                    driver: ANTIGRAVITY_DRIVER,
+                    nativeId: uuid,
+                    now,
+                  }),
+                },
+              ],
+              effects: [],
+            });
+          }
+
+          yield* sql`CREATE TABLE sameproc_mid_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL);`;
+
+          const releaseHolder = yield* Deferred.make<void>();
+          const holderFiberRef: {
+            current: Fiber.Fiber<
+              { readonly before: number; readonly after: number },
+              SqlError.SqlError
+            > | null;
+          } = { current: null };
+          let firstReadObserved = false;
+
+          const startMs = yield* Clock.currentTimeMillis;
+          const foreground = yield* reconcilePersistedAntigravityCompactions({
+            stateDir,
+            startupBudgetMs: 2_000,
+            readCompactions: (readInput) =>
+              Effect.gen(function* () {
+                const res = yield* readAntigravityCompactions(readInput);
+                if (!firstReadObserved) {
+                  firstReadObserved = true;
+                  const holderEntered = yield* Deferred.make<void>();
+                  holderFiberRef.current = yield* Effect.forkDetach(
+                    sql.withTransaction(
+                      Effect.gen(function* () {
+                        const beforePragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                          "PRAGMA busy_timeout;",
+                        );
+                        yield* sql`INSERT INTO sameproc_mid_probe (note) VALUES ('post-read-held')`;
+                        yield* Deferred.succeed(holderEntered, undefined);
+                        yield* Deferred.await(releaseHolder);
+                        const afterPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+                          "PRAGMA busy_timeout;",
+                        );
+                        return {
+                          before: beforePragma[0]?.timeout ?? -1,
+                          after: afterPragma[0]?.timeout ?? -1,
+                        };
+                      }),
+                    ),
+                  );
+                  yield* Deferred.await(holderEntered);
+                }
+                return res;
+              }),
+          });
+          const elapsedMs = (yield* Clock.currentTimeMillis) - startMs;
+
+          assert.isTrue(firstReadObserved);
+          assert.isAtMost(elapsedMs, 1_000);
+          assert.isTrue(foreground.summary.budgetExhausted);
+          assert.equal(foreground.summary.totalEligibleThreads, 5);
+          assert.equal(foreground.summary.scannedThreads, 0);
+          assert.equal(foreground.summary.deferredThreads, 5);
+          assert.equal(foreground.summary.updatedThreads, 0);
+          assert.equal(foreground.summary.projectedCompactions, 0);
+          assert.isNotNull(foreground.continueDeferred);
+
+          const joinedHolderFiber = holderFiberRef.current;
+          assert.isNotNull(joinedHolderFiber);
+          if (joinedHolderFiber === null) return;
+          yield* Deferred.succeed(releaseHolder, undefined);
+          const holderPragmas = yield* Fiber.join(joinedHolderFiber);
+          assert.equal(holderPragmas.before, 5_000);
+          assert.equal(holderPragmas.after, 5_000);
+
+          const probeRows = yield* sql<{ readonly note: string }>`
+            SELECT note FROM sameproc_mid_probe
+          `;
+          assert.deepEqual(
+            probeRows.map((row) => row.note),
+            ["post-read-held"],
+          );
+
+          const finalPragma = yield* sql.unsafe<{ readonly timeout: number }>(
+            "PRAGMA busy_timeout;",
+          );
+          assert.equal(finalPragma[0]?.timeout, 5_000);
+
+          const compactionsBeforeDeferred = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count
+            FROM orchestration_v2_projection_turn_items
+            WHERE type = 'compaction'
+          `;
+          assert.equal(compactionsBeforeDeferred[0]?.count, 0);
+
+          const deferred = yield* foreground.continueDeferred!;
+          assert.equal(deferred.scannedThreads, 5);
+          assert.equal(deferred.updatedThreads, 5);
+          assert.equal(deferred.projectedCompactions, 5);
+        }).pipe(Effect.provide(fileDbLayer), Effect.scoped);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });

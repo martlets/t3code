@@ -24,7 +24,7 @@ import * as Tracer from "effect/Tracer";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Client from "effect/sql/SqlClient";
 import type { Borrower, Connection } from "effect/sql/SqlConnection";
-import { SqlError, classifySqliteError } from "effect/sql/SqlError";
+import { LockTimeoutError, SqlError, classifySqliteError } from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name";
@@ -57,10 +57,9 @@ const WriterBusyTimeout = Context.Reference<number | undefined>(
 );
 
 /**
- * Bound SQLite's `PRAGMA busy_timeout` exclusively for writer-connection borrows and
- * transactions in `effect`. The writer semaphore permit is held continuously across reading
- * the prior timeout, lowering `busy_timeout`, executing the statement or transaction, and
- * restoring the prior `busy_timeout` before releasing the writer connection to other fibers.
+ * Bound waiting on the writer lock and SQLite `PRAGMA busy_timeout` for writer operations in `effect`.
+ * Fails with `LockTimeoutError` if lock acquisition times out without mutating permits or `busy_timeout`,
+ * and restores the prior `busy_timeout` before releasing the writer lock.
  */
 export const withWriterBusyTimeout = <A, E, R>(
   timeoutMs: number,
@@ -71,6 +70,149 @@ export const withWriterBusyTimeout = <A, E, R>(
     WriterBusyTimeout,
     Number.isFinite(timeoutMs) ? Math.max(0, Math.floor(timeoutMs)) : undefined,
   );
+
+interface WriterLock {
+  readonly withPermits: (
+    n: 1,
+  ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+  readonly withPermitsIfAvailable: (
+    n: 1,
+  ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<Option.Option<A>, E, R>;
+  readonly withPermitBounded: (
+    timeoutMs: number,
+    operation: string,
+  ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E | SqlError, R>;
+  readonly acquireUnbounded: (restore: typeof Effect.interruptible) => Effect.Effect<void>;
+  readonly acquireBounded: (
+    timeoutMs: number,
+    restore: typeof Effect.interruptible,
+    operation: string,
+  ) => Effect.Effect<void, SqlError>;
+  readonly release: (n: 1) => Effect.Effect<number>;
+}
+
+const writerLockTimeoutError = (timeoutMs: number, operation: string): SqlError => {
+  const message = `Timed out waiting ${timeoutMs}ms for SQLite writer lock`;
+  return new SqlError({
+    reason: new LockTimeoutError({
+      cause: new Error(message),
+      message,
+      operation,
+    }),
+  });
+};
+
+const makeWriterLock = (): WriterLock => {
+  let locked = false;
+  const waiters = new Set<() => void>();
+
+  // Waiting never sets `locked = true`; only the uninterruptible acquire loop mutates `locked`,
+  // so timeout or external fiber interruption can never leak the single writer permit.
+  const waitForUnlock: Effect.Effect<boolean> = Effect.callback<boolean>((resume) => {
+    if (!locked) {
+      resume(Effect.succeed(true));
+      return;
+    }
+    const onAvailable = () => {
+      if (locked) return;
+      waiters.delete(onAvailable);
+      resume(Effect.succeed(true));
+    };
+    waiters.add(onAvailable);
+    return Effect.sync(() => {
+      waiters.delete(onAvailable);
+    });
+  });
+
+  const releaseEffect: Effect.Effect<number> = Effect.sync(() => {
+    if (!locked) return 1;
+    locked = false;
+    if (waiters.size > 0) {
+      queueMicrotask(() => {
+        for (const waiter of Array.from(waiters)) {
+          if (locked) break;
+          waiter();
+        }
+      });
+    }
+    return 1;
+  });
+
+  const acquireUnbounded = (restore: typeof Effect.interruptible): Effect.Effect<void> => {
+    const loop: Effect.Effect<void> = Effect.suspend(() => {
+      if (!locked) {
+        locked = true;
+        return Effect.void;
+      }
+      return Effect.flatMap(restore(waitForUnlock), () => loop);
+    });
+    return loop;
+  };
+
+  const acquireBounded = (
+    timeoutMs: number,
+    restore: typeof Effect.interruptible,
+    operation: string,
+  ): Effect.Effect<void, SqlError> =>
+    Effect.withFiber((fiber) => {
+      const clampedMs = Math.max(0, Math.floor(timeoutMs));
+      const clock = fiber.getRef(Clock.Clock);
+      const deadlineNanos = clock.monotonicTimeNanosUnsafe() + BigInt(clampedMs) * 1_000_000n;
+      const loop: Effect.Effect<void, SqlError> = Effect.suspend(() => {
+        if (!locked) {
+          locked = true;
+          return Effect.void;
+        }
+        const remainingNanos = deadlineNanos - clock.monotonicTimeNanosUnsafe();
+        if (clampedMs <= 0 || remainingNanos <= 0n) {
+          return Effect.fail(writerLockTimeoutError(clampedMs, operation));
+        }
+        return Effect.flatMap(
+          restore(
+            Effect.raceFirst(
+              waitForUnlock,
+              Effect.as(Effect.sleep(Duration.nanos(remainingNanos)), false),
+            ),
+          ),
+          (available) =>
+            available ? loop : Effect.fail(writerLockTimeoutError(clampedMs, operation)),
+        );
+      });
+      return loop;
+    });
+
+  return {
+    withPermits:
+      (_n: 1) =>
+      <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.flatMap(acquireUnbounded(restore), () =>
+            restore(effect).pipe(Effect.ensuring(releaseEffect)),
+          ),
+        ),
+    withPermitsIfAvailable:
+      (_n: 1) =>
+      <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<Option.Option<A>, E, R> =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.suspend(() => {
+            if (locked) return Effect.succeedNone;
+            locked = true;
+            return restore(Effect.asSome(effect)).pipe(Effect.ensuring(releaseEffect));
+          }),
+        ),
+    withPermitBounded:
+      (timeoutMs: number, operation: string) =>
+      <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | SqlError, R> =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.flatMap(acquireBounded(timeoutMs, restore, operation), () =>
+            restore(effect).pipe(Effect.ensuring(releaseEffect)),
+          ),
+        ),
+    acquireUnbounded,
+    acquireBounded,
+    release: (_n: 1) => releaseEffect,
+  };
+};
 
 interface Acquired {
   readonly connection: "writer" | "reader";
@@ -1097,7 +1239,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
     });
   });
 
-  const semaphore = yield* Semaphore.make(1);
+  const writerLock = makeWriterLock();
   const connection = yield* makeConnection;
   // A reader that cannot start turns off the whole pool, so routing never picks a dead slot.
   const readerPool = { unavailable: false };
@@ -1115,7 +1257,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         )
       : [];
 
-  const writer = { name: "writer" as const, lock: semaphore, connection };
+  const writer = { name: "writer" as const, lock: writerLock, connection };
   let activeWriter: ConnectionOwner | undefined;
   // Callers must run route uninterruptibly and pass `claimed` a finalizer that runs `release` once.
   const route = (claimed: (release: Effect.Effect<void>) => Effect.Effect<void>) =>
@@ -1188,12 +1330,19 @@ const make = Effect.fn("makeWithDatabase")(function* (
       .executeUnprepared(`PRAGMA busy_timeout = ${originalTimeoutMs};`, [], undefined)
       .pipe(Effect.ignore);
   });
+  type RoutedTarget =
+    | {
+        readonly name: "writer";
+        readonly lock: WriterLock;
+        readonly connection: Connection;
+      }
+    | {
+        readonly name: "reader";
+        readonly lock: Semaphore.Semaphore;
+        readonly connection: Connection;
+      };
   const borrowTarget = <A, E, R>(
-    target: {
-      readonly name: Acquired["connection"];
-      readonly lock: Semaphore.Semaphore;
-      readonly connection: Connection;
-    },
+    target: RoutedTarget,
     use: (connection: Connection) => Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E | SqlError, R> =>
     Effect.withFiber((fiber) => {
@@ -1214,9 +1363,11 @@ const make = Effect.fn("makeWithDatabase")(function* (
         if (boundedBusyTimeoutMs === undefined) {
           return use(target.connection);
         }
+        const elapsedMs = Math.floor(Number(clock.monotonicTimeNanosUnsafe() - start) / 1_000_000);
+        const remainingSqliteBusyTimeoutMs = Math.max(0, boundedBusyTimeoutMs - elapsedMs);
         return Effect.uninterruptibleMask((restore) =>
           Effect.flatMap(
-            applyBoundedBusyTimeout(target.connection, boundedBusyTimeoutMs),
+            applyBoundedBusyTimeout(target.connection, remainingSqliteBusyTimeoutMs),
             (restoreBusyTimeout) =>
               restore(use(target.connection)).pipe(Effect.ensuring(restoreBusyTimeout)),
           ),
@@ -1230,8 +1381,17 @@ const make = Effect.fn("makeWithDatabase")(function* (
               }),
             )
           : useConnection;
-      if (!options.checkpointWorker || target.name !== "writer") {
+      if (target.name !== "writer") {
         return target.lock.withPermits(1)(useOwnedConnection);
+      }
+      const runWithWriterLock = <B, E2, R2>(
+        effect: Effect.Effect<B, E2, R2>,
+      ): Effect.Effect<B, E2 | SqlError, R2> =>
+        boundedBusyTimeoutMs === undefined
+          ? target.lock.withPermits(1)(effect)
+          : target.lock.withPermitBounded(boundedBusyTimeoutMs, "acquire")(effect);
+      if (!options.checkpointWorker) {
+        return runWithWriterLock(useOwnedConnection);
       }
       const writerUse = Effect.onExit(useOwnedConnection, (exit) =>
         Effect.sync(() => {
@@ -1243,7 +1403,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
       return Effect.flatMap(target.lock.withPermitsIfAvailable(1)(writerUse), (result) =>
         Option.isSome(result)
           ? Effect.succeed(result.value)
-          : target.lock.withPermits(1)(
+          : runWithWriterLock(
               Effect.andThen(
                 // Failed SQL also consumes the batch; cancellation hands off immediately.
                 Effect.suspend(() => {
@@ -1275,7 +1435,14 @@ const make = Effect.fn("makeWithDatabase")(function* (
         const owner = target.name === "writer" ? connectionOwner(fiber) : undefined;
         const boundedBusyTimeoutMs =
           target.name === "writer" ? fiber.getRef(WriterBusyTimeout) : undefined;
-        const acquire = Effect.tap((pending?.restore ?? restore)(target.lock.take(1)), () => {
+        const restoreWait = pending?.restore ?? restore;
+        const takePermit: Effect.Effect<void, SqlError> =
+          target.name === "writer"
+            ? boundedBusyTimeoutMs !== undefined
+              ? target.lock.acquireBounded(boundedBusyTimeoutMs, restoreWait, "transaction")
+              : target.lock.acquireUnbounded(restoreWait)
+            : restoreWait(target.lock.take(1)).pipe(Effect.asVoid);
+        const acquire = Effect.tap(takePermit, () => {
           if (target.name === "writer") activeWriter = owner;
           if (pending !== undefined) {
             pending.acquired = acquired(target, clock, start);
@@ -1287,15 +1454,23 @@ const make = Effect.fn("makeWithDatabase")(function* (
             scope,
             Effect.sync(() => {
               if (target.name === "writer" && activeWriter === owner) activeWriter = undefined;
-            }).pipe(Effect.andThen(target.lock.release(1))),
+            }).pipe(
+              Effect.andThen(
+                target.name === "writer" ? target.lock.release(1) : target.lock.release(1),
+              ),
+            ),
           );
           if (boundedBusyTimeoutMs === undefined) {
             return registerRelease;
           }
+          const elapsedMs = Math.floor(
+            Number(clock.monotonicTimeNanosUnsafe() - start) / 1_000_000,
+          );
+          const remainingSqliteBusyTimeoutMs = Math.max(0, boundedBusyTimeoutMs - elapsedMs);
           return Effect.andThen(
             registerRelease,
             Effect.flatMap(
-              applyBoundedBusyTimeout(target.connection, boundedBusyTimeoutMs),
+              applyBoundedBusyTimeout(target.connection, remainingSqliteBusyTimeoutMs),
               (restoreBusyTimeout) => Scope.addFinalizer(scope, restoreBusyTimeout),
             ),
           );
