@@ -4,8 +4,8 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Synchronous snapshot cleanup on child exit and process exit guarantees zero leaked temp DB copies.
 import * as NodeFS from "node:fs";
-// @effect-diagnostics-next-line nodeBuiltinImport:off - Direct read-only lstat avoids Effect FileSystem overhead and keeps symlink checks exact.
-import * as NodeFSP from "node:fs/promises";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - FileHandle type for /proc/self/fd-pinned async sweep.
+import type * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Path join for profile-local conversation DB path without requiring Path service.
 import * as NodePath from "node:path";
@@ -798,7 +798,7 @@ function isOwnerOnlyWritable(stat: NodeFS.Stats): boolean {
 
 async function canUseProcSelfFdDir(fd: number, fdStat: NodeFS.Stats): Promise<boolean> {
   try {
-    const procStat = await NodeFSP.stat(`/proc/self/fd/${fd}`);
+    const procStat = await NodeFS.promises.stat(`/proc/self/fd/${fd}`);
     return procStat.isDirectory() && procStat.dev === fdStat.dev && procStat.ino === fdStat.ino;
   } catch {
     return false;
@@ -904,7 +904,7 @@ async function preVerifyOwnedDirectoryTree(
   const entryProcPath = `/proc/self/fd/${parentFd}/${entryName}`;
   let dirHandle: NodeFSP.FileHandle | null = null;
   try {
-    dirHandle = await NodeFSP.open(
+    dirHandle = await NodeFS.promises.open(
       entryProcPath,
       NodeFS.constants.O_RDONLY | ctx.oDirectory | ctx.oNoFollow,
     );
@@ -929,15 +929,12 @@ async function preVerifyOwnedDirectoryTree(
       if (isSweepStopped(ctx)) {
         return { status: "aborted" };
       }
-      dirStream = await NodeFSP.opendir(dirProcPath);
+      if (ctx.entriesVisited >= ctx.maxEntries) {
+        ctx.scanLimitReached = true;
+        return { status: "incomplete" };
+      }
+      dirStream = await NodeFS.promises.opendir(dirProcPath);
       while (true) {
-        if (isSweepStopped(ctx)) {
-          return { status: "aborted" };
-        }
-        const dirent = await dirStream.read();
-        if (dirent === null) {
-          break;
-        }
         if (isSweepStopped(ctx)) {
           return { status: "aborted" };
         }
@@ -945,7 +942,14 @@ async function preVerifyOwnedDirectoryTree(
           ctx.scanLimitReached = true;
           return { status: "incomplete" };
         }
+        const dirent = await dirStream.read();
+        if (dirent === null) {
+          break;
+        }
         ctx.entriesVisited += 1;
+        if (isSweepStopped(ctx)) {
+          return { status: "aborted" };
+        }
 
         const childName = dirent.name;
         if (!isSafeSingleEntryName(childName)) {
@@ -956,7 +960,7 @@ async function preVerifyOwnedDirectoryTree(
         const childProcPath = `${dirProcPath}/${childName}`;
         let childStat: NodeFS.Stats;
         try {
-          childStat = await NodeFSP.lstat(childProcPath);
+          childStat = await NodeFS.promises.lstat(childProcPath);
         } catch (error) {
           if (getErrnoCode(error) !== "ENOENT") {
             complete = false;
@@ -1036,9 +1040,7 @@ async function preVerifyOwnedDirectoryTree(
       },
     };
   } catch {
-    return ctx.procSelfFdAborted || ctx.budgetExhausted
-      ? { status: "aborted" }
-      : { status: "skip" };
+    return isSweepStopped(ctx) ? { status: "aborted" } : { status: "skip" };
   } finally {
     if (dirHandle !== null) {
       try {
@@ -1051,10 +1053,8 @@ async function preVerifyOwnedDirectoryTree(
 }
 
 /**
- * Fail-closed `/proc/self/fd`-pinned async directory cleanup (`O_DIRECTORY | O_NOFOLLOW`,
- * owner-UID + `(mode & 0o022) === 0`, zero mutable-path fallback, `rmdir`-only removal).
- * Runs only after pre-verification succeeds and re-checks both cooperative budget/abort
- * state and `canUseProcSelfFd` immediately before every `unlink` and `rmdir`.
+ * Phase 2 `/proc/self/fd`-pinned deletion (`O_DIRECTORY | O_NOFOLLOW`, owner-UID, `rmdir`-only).
+ * Re-checks identity and runs synchronous `isSweepStopped(ctx)` right before every `unlink`/`rmdir`.
  */
 async function deleteVerifiedOwnedDirectoryTree(
   parentFd: number,
@@ -1069,7 +1069,7 @@ async function deleteVerifiedOwnedDirectoryTree(
   const entryProcPath = `/proc/self/fd/${parentFd}/${plan.name}`;
   let dirHandle: NodeFSP.FileHandle | null = null;
   try {
-    dirHandle = await NodeFSP.open(
+    dirHandle = await NodeFS.promises.open(
       entryProcPath,
       NodeFS.constants.O_RDONLY | ctx.oDirectory | ctx.oNoFollow,
     );
@@ -1101,11 +1101,14 @@ async function deleteVerifiedOwnedDirectoryTree(
       const childProcPath = `${dirProcPath}/${fileName}`;
       let childStat: NodeFS.Stats;
       try {
-        childStat = await NodeFSP.lstat(childProcPath);
+        childStat = await NodeFS.promises.lstat(childProcPath);
       } catch (error) {
         if (getErrnoCode(error) === "ENOENT") {
           continue;
         }
+        return false;
+      }
+      if (isSweepStopped(ctx)) {
         return false;
       }
       if (childStat.isSymbolicLink() || !childStat.isFile() || childStat.uid !== ctx.currentUid) {
@@ -1114,8 +1117,11 @@ async function deleteVerifiedOwnedDirectoryTree(
       if (!(await verifyProcSelfFdDir(dirHandle.fd, dirStat, ctx))) {
         return false;
       }
+      if (isSweepStopped(ctx)) {
+        return false;
+      }
       try {
-        await NodeFSP.unlink(childProcPath);
+        await NodeFS.promises.unlink(childProcPath);
       } catch (error) {
         if (getErrnoCode(error) !== "ENOENT") {
           return false;
@@ -1146,8 +1152,11 @@ async function deleteVerifiedOwnedDirectoryTree(
   if (!(await verifyProcSelfFdDir(parentFd, parentStat, ctx))) {
     return false;
   }
+  if (isSweepStopped(ctx)) {
+    return false;
+  }
   try {
-    await NodeFSP.rmdir(entryProcPath);
+    await NodeFS.promises.rmdir(entryProcPath);
     return true;
   } catch {
     // Gracefully ignore ENOTDIR/ENOENT/ENOTEMPTY/ELOOP/EPERM/EACCES on kernel rmdir(2).
@@ -1228,7 +1237,10 @@ export async function sweepStaleAntigravityCompactionSnapshotDirs(
     if (isSweepStopped(ctx)) {
       return removed;
     }
-    tmpHandle = await NodeFSP.open(baseDir, NodeFS.constants.O_RDONLY | oDirectory | oNoFollow);
+    tmpHandle = await NodeFS.promises.open(
+      baseDir,
+      NodeFS.constants.O_RDONLY | oDirectory | oNoFollow,
+    );
     if (isSweepStopped(ctx)) {
       return removed;
     }
@@ -1247,7 +1259,7 @@ export async function sweepStaleAntigravityCompactionSnapshotDirs(
       if (isSweepStopped(ctx)) {
         return removed;
       }
-      tmpDirStream = await NodeFSP.opendir(`/proc/self/fd/${tmpHandle.fd}`);
+      tmpDirStream = await NodeFS.promises.opendir(`/proc/self/fd/${tmpHandle.fd}`);
       while (true) {
         if (
           isSweepStopped(ctx) ||
@@ -1334,8 +1346,9 @@ export async function sweepStaleAntigravityCompactionSnapshotDirs(
       return removed;
     }
 
-    // Phase 2: Delete only verified pools, re-checking cooperative budget and /proc/self/fd
-    // identity immediately before every unlink and rmdir.
+    // Phase 2: Delete only fully-pre-verified pools while within budget and /proc/self/fd
+    // identity remains valid. Each unlink/rmdir re-verifies identity and runs a synchronous
+    // deadline check immediately before issuing the OS call.
     for (const poolPlan of verifiedPools) {
       if (isSweepStopped(ctx)) {
         break;
@@ -2150,7 +2163,7 @@ export function readAntigravityCompactions(input: {
     lockKey,
     Effect.gen(function* () {
       const stat = yield* Effect.tryPromise({
-        try: () => NodeFSP.lstat(dbPath),
+        try: () => NodeFS.promises.lstat(dbPath),
         catch: (cause) => {
           const code =
             typeof cause === "object" && cause !== null && "code" in cause
