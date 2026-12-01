@@ -262,6 +262,98 @@ describe("AntigravityCompactionReader", () => {
   );
 
   it.effect(
+    "rejects empty non-null error_details blobs/strings and pins watermark below RUNNING rows even when error_details is non-null",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(db);
+          const meta1 = makeStepMetadata({
+            createdSec: 1_795_903_000,
+            completedSec: 1_795_903_010,
+            uncachedInput: 1_000,
+            cachedInput: 200_000,
+          });
+          const meta2 = makeStepMetadata({
+            createdSec: 1_795_903_100,
+            completedSec: 1_795_903_120,
+            uncachedInput: 2_000,
+            cachedInput: 210_000,
+          });
+          const meta3 = makeStepMetadata({
+            createdSec: 1_795_903_200,
+            completedSec: 1_795_903_220,
+            uncachedInput: 3_000,
+            cachedInput: 220_000,
+          });
+
+          const insert = db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata, error_details) VALUES (?, 23, ?, ?, ?)",
+          );
+          // Step 1: DONE with empty non-null Uint8Array(0) error_details -> MUST NOT qualify
+          insert.run(1, 3, meta1, new Uint8Array(0));
+          // Step 2: RUNNING with non-null error_details -> MUST still pin watermark at 1
+          insert.run(2, 2, meta2, new Uint8Array([0x0a, 0x01, 0x01]));
+          // Step 3: DONE with strict SQL NULL error_details -> qualifies on scan 1
+          insert.run(3, 3, meta3, null);
+
+          const scan1 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(scan1.state, "ok");
+          if (scan1.state !== "ok") return;
+          assert.deepEqual(
+            scan1.compactions.map((c) => c.stepIndex),
+            [3],
+          );
+          assert.equal(scan1.nextTerminalStepIndex, 1);
+
+          // Track emitted nativeItemIds as reconciler/adapter consumers do.
+          const emittedNativeIds = new Set(scan1.compactions.map((c) => c.nativeItemId));
+
+          // Step 2 now finishes cleanly (DONE + error_details IS NULL)
+          db.prepare("UPDATE steps SET status = 3, error_details = NULL WHERE idx = 2").run();
+
+          const scan2 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: scan1.nextTerminalStepIndex,
+          });
+          assert.equal(scan2.state, "ok");
+          if (scan2.state !== "ok") return;
+          const newlyEmittedOnScan2 = scan2.compactions.filter(
+            (c) => !emittedNativeIds.has(c.nativeItemId),
+          );
+          assert.deepEqual(
+            newlyEmittedOnScan2.map((c) => c.stepIndex),
+            [2],
+          );
+          assert.equal(scan2.nextTerminalStepIndex, 3);
+
+          // Additional strict error_details IS NULL negative controls: Buffer.alloc(0) and ""
+          insert.run(4, 3, meta1, Buffer.alloc(0));
+          insert.run(5, 5, meta1, "");
+          insert.run(6, 5, meta1, new Uint8Array(0));
+
+          const scan3 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: scan2.nextTerminalStepIndex,
+          });
+          assert.equal(scan3.state, "ok");
+          if (scan3.state !== "ok") return;
+          assert.deepEqual(scan3.compactions, []);
+          assert.equal(scan3.nextTerminalStepIndex, 6);
+        } finally {
+          db.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
     "sees uncheckpointed WAL frames under mode=ro while immutable=1 negative control misses them",
     () =>
       Effect.gen(function* () {

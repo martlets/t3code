@@ -16,6 +16,7 @@ import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as Keybindings from "./keybindings.ts";
+import * as AntigravityCompactionReconciler from "./orchestration-v2/AntigravityCompactionReconciler.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -196,4 +197,170 @@ it.effect("parks automatic pull until activation without delaying command readin
       expect(yield* Deferred.isDone(statusInterrupted)).toBe(true);
     }),
   ),
+);
+
+it.effect(
+  "parks deferred Antigravity compaction reconciliation until activation without delaying command readiness",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const activation = yield* Deferred.make<void>();
+        const prepared = yield* Deferred.make<void>();
+        const commitTrial = yield* Deferred.make<void>();
+        const deferredStarted = yield* Deferred.make<void>();
+        const deferredInterrupted = yield* Deferred.make<void>();
+        const receivedBudgetMs: Array<number | undefined> = [];
+        const cwd = "/reconcile-deferred-project";
+        const recovery = {
+          terminalizedRuns: 0,
+          stoppedSessions: 0,
+          closedRequests: 0,
+          retiredEffects: 0,
+          requeuedEffects: 0,
+        };
+        const importSummary = { importedThreadCount: 0, importedMessageCount: 0 };
+        const dependencies = Layer.mergeAll(
+          Layer.mock(ServerConfig.ServerConfig)({
+            ...(yield* ServerConfig.deriveServerPaths(cwd, undefined).pipe(
+              Effect.provide(Path.layer),
+            )),
+            baseDir: cwd,
+            logLevel: "Error",
+            traceMinLevel: "Info",
+            traceTimingEnabled: false,
+            traceBatchWindowMs: 200,
+            traceMaxBytes: 1024,
+            traceMaxFiles: 1,
+            otlpTracesUrl: undefined,
+            otlpMetricsUrl: undefined,
+            otlpLogsUrl: undefined,
+            otlpTracesExport: DEFAULT_SIGNAL_EXPORT,
+            otlpMetricsExport: DEFAULT_SIGNAL_EXPORT,
+            otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
+            otelEnvironment: OtelEnvironment.none,
+            staticDir: undefined,
+            devAllowedOrigins: [],
+            desktopBootstrapToken: undefined,
+            logWebSocketEvents: false,
+            tailscaleServeEnabled: false,
+            tailscaleServePort: 443,
+            mode: "desktop",
+            cwd,
+            host: "localhost",
+            port: 3773,
+            devUrl: undefined,
+            noBrowser: true,
+            startupPresentation: "browser",
+            autoBootstrapProjectFromCwd: false,
+          }),
+          Layer.mock(Keybindings.Keybindings)({ start: Effect.void }),
+          Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+            pendingThreadCount: Effect.succeed(0),
+            reconcileShells: Effect.succeed(importSummary),
+            importPendingTranscripts: Effect.succeed(importSummary),
+          }),
+          Layer.mock(ProviderRuntimeRecovery.ProviderRuntimeRecoveryService)({
+            recover: Effect.succeed(recovery),
+            prepareForShutdown: Effect.void,
+            reconcile: () => Effect.succeed(recovery),
+          }),
+          Layer.mock(AntigravityCompactionReconciler.AntigravityCompactionReconcilerService)({
+            reconcilePersisted: (input) => {
+              receivedBudgetMs.push(input.startupBudgetMs);
+              return Effect.succeed({
+                summary: {
+                  totalEligibleThreads: 10,
+                  scannedThreads: 2,
+                  deferredThreads: 8,
+                  updatedThreads: 2,
+                  projectedCompactions: 2,
+                  unknownThreads: 0,
+                  budgetExhausted: true,
+                  elapsedMs: 2_000,
+                },
+                continueDeferred: Deferred.succeed(deferredStarted, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(deferredInterrupted, undefined)),
+                ),
+              });
+            },
+          }),
+          Layer.mock(Orchestrator.OrchestratorV2)({ recoverDelegatedTasks: Effect.void }),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),
+          Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ start: () => Effect.void }),
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({ runOnce: Effect.never }),
+          Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({
+            publish: (event) => Effect.succeed({ ...event, sequence: 1 }),
+          }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            start: Effect.void,
+            getSettings: Effect.succeed({ ...DEFAULT_SERVER_SETTINGS, defaultAutoPull: false }),
+          }),
+          Layer.mock(ServerEnvironment.ServerEnvironment)({
+            getDescriptor: Effect.succeed({
+              environmentId: EnvironmentId.make("reconcile-deferred-environment"),
+              label: "Test environment",
+              platform: { os: "linux", arch: "x64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: true },
+            }),
+          }),
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            listShells: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            snapshot: Effect.succeed({ projects: [], updatedAt: "2026-01-01T00:00:00.000Z" }),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            countThreads: () => Effect.succeed(0),
+          }),
+          Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+          Layer.mock(ServiceLauncherClient.ServiceLauncherClient)({
+            managed: true,
+            prepareTrial: Deferred.succeed(prepared, undefined).pipe(
+              Effect.andThen(Deferred.await(commitTrial)),
+              Effect.as(undefined),
+            ),
+          }),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          Layer.mock(AnalyticsService.AnalyticsService)({ record: () => Effect.void }),
+          FileSystem.layerNoop({}),
+          Layer.mock(ServerSecretStore.ServerSecretStore)({ get: () => Effect.succeedNone }),
+          NodeCrypto.layer,
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+          Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+          Layer.mock(HttpServer.HttpServer)({
+            address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 3773),
+          }),
+          Path.layer,
+        );
+
+        yield* Effect.gen(function* () {
+          const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+          yield* startup.markHttpListening;
+
+          yield* Effect.raceFirst(Deferred.await(prepared), Deferred.await(deferredStarted));
+          expect(receivedBudgetMs).toEqual([
+            AntigravityCompactionReconciler.DEFAULT_STARTUP_RECONCILE_BUDGET_MS,
+          ]);
+          expect(yield* Deferred.isDone(activation)).toBe(false);
+          expect(yield* Deferred.isDone(deferredStarted)).toBe(false);
+          expect(yield* Deferred.isDone(prepared)).toBe(true);
+
+          yield* Deferred.succeed(commitTrial, undefined);
+          yield* Deferred.await(activation);
+          yield* Deferred.await(deferredStarted);
+          yield* startup.awaitCommandReady;
+        }).pipe(
+          Effect.provide(
+            ServerRuntimeStartup.layerWithOptions({
+              activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
+              awaitAuxiliaryParked: Effect.void,
+            }).pipe(Layer.provide(dependencies)),
+          ),
+          Effect.provideService(ServerActivation, Deferred.await(activation)),
+        );
+        expect(yield* Deferred.isDone(deferredInterrupted)).toBe(true);
+      }),
+    ),
 );

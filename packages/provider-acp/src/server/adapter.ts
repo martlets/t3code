@@ -1432,6 +1432,8 @@ interface SnapshotMessageState {
 
 /** How long a Stop waits for the agent to confirm before the user is offered Force stop. */
 const ACP_STOP_CONFIRM_TIMEOUT_MS = 10_000;
+const NATIVE_COMPACTION_READ_TIMEOUT_MS = 250;
+const NATIVE_COMPACTION_SYNC_TIMEOUT_MS = 350;
 const TOOL_UPDATE_PERSIST_EVERY = 10;
 
 // CommandOutputHub reads the last 256 KiB; retain more so its display cut stays unchanged.
@@ -4708,162 +4710,214 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               : providerThread.nativeThreadRef?.nativeId;
           if (!sessionId) return;
 
-          yield* nativeCompactionSyncPermit(sessionId).withPermit(
-            Effect.gen(function* () {
-              const rememberedMetadata = (yield* Ref.get(nativeMetadataBySessionId)).get(sessionId);
-              const baseMetadata =
-                syncInput.mode === "active_turn"
-                  ? (syncInput.context.nativeMetadata ??
-                    rememberedMetadata ??
-                    providerThread.nativeMetadata ??
-                    null)
-                  : (rememberedMetadata ?? providerThread.nativeMetadata ?? null);
-              const existingCursor = baseMetadata?.antigravityCompactionCursor;
-              const afterStepIndex = existingCursor?.lastTerminalStepIndex ?? -1;
-
-              const result = yield* flavor.readNativeCompactions!({
-                sessionId,
-                afterStepIndex,
-              });
-              const now = yield* DateTime.now;
-              const nowIso = DateTime.formatIso(now);
-
-              let emittedCount = 0;
-              let nextCursor: OrchestrationV2AntigravityCompactionCursor;
-
-              if (result.state === "ok") {
-                const rootNodeId =
+          const syncOutcome = yield* nativeCompactionSyncPermit(sessionId)
+            .withPermit(
+              Effect.gen(function* () {
+                const rememberedMetadata = (yield* Ref.get(nativeMetadataBySessionId)).get(
+                  sessionId,
+                );
+                const baseMetadata =
                   syncInput.mode === "active_turn"
-                    ? syncInput.context.input.rootNodeId
-                    : syncInput.rootNodeId;
-                let idleOrdinal =
-                  syncInput.mode === "idle_thread" ? (syncInput.startingOrdinal ?? 1) : 1;
+                    ? (syncInput.context.nativeMetadata ??
+                      rememberedMetadata ??
+                      providerThread.nativeMetadata ??
+                      null)
+                    : (rememberedMetadata ?? providerThread.nativeMetadata ?? null);
+                const existingCursor = baseMetadata?.antigravityCompactionCursor;
+                const afterStepIndex = existingCursor?.lastTerminalStepIndex ?? -1;
 
-                for (const compaction of result.compactions) {
-                  const alreadyEmittedInMemory =
-                    (yield* Ref.get(emittedNativeCompactionIndicesBySessionId))
-                      .get(sessionId)
-                      ?.has(compaction.stepIndex) === true;
-                  if (alreadyEmittedInMemory) continue;
-
-                  const turnItemId = idAllocator.derive.turnItemFromProviderItem({
-                    driver,
-                    nativeItemId: compaction.nativeItemId,
+                const readResultOption = yield* flavor.readNativeCompactions!({
+                  sessionId,
+                  afterStepIndex,
+                }).pipe(
+                  Effect.timeoutOption(NATIVE_COMPACTION_READ_TIMEOUT_MS),
+                  Effect.catchCauseIf(
+                    (cause) => !Cause.hasInterruptsOnly(cause),
+                    (cause) =>
+                      Effect.logWarning("Failed to read native compactions on turn path", {
+                        sessionId,
+                        mode: syncInput.mode,
+                        cause: Cause.pretty(cause),
+                      }).pipe(
+                        Effect.as(
+                          Option.some({
+                            state: "unknown" as const,
+                            reason: "read-failed",
+                          }),
+                        ),
+                      ),
+                  ),
+                );
+                if (Option.isNone(readResultOption)) {
+                  yield* Effect.logWarning("Timed out reading native compactions on turn path", {
+                    sessionId,
+                    mode: syncInput.mode,
+                    timeoutMs: NATIVE_COMPACTION_READ_TIMEOUT_MS,
                   });
-                  if (options.hasPersistedTurnItem !== undefined) {
-                    const alreadyPersisted = yield* options.hasPersistedTurnItem({
-                      threadId,
-                      itemId: turnItemId,
+                }
+                const result = Option.isSome(readResultOption)
+                  ? readResultOption.value
+                  : ({ state: "unknown", reason: "read-timeout" } as const);
+                const now = yield* DateTime.now;
+                const nowIso = DateTime.formatIso(now);
+
+                let emittedCount = 0;
+                let nextCursor: OrchestrationV2AntigravityCompactionCursor;
+
+                if (result.state === "ok") {
+                  const rootNodeId =
+                    syncInput.mode === "active_turn"
+                      ? syncInput.context.input.rootNodeId
+                      : syncInput.rootNodeId;
+                  let idleOrdinal =
+                    syncInput.mode === "idle_thread" ? (syncInput.startingOrdinal ?? 1) : 1;
+
+                  for (const compaction of result.compactions) {
+                    const alreadyEmittedInMemory =
+                      (yield* Ref.get(emittedNativeCompactionIndicesBySessionId))
+                        .get(sessionId)
+                        ?.has(compaction.stepIndex) === true;
+                    if (alreadyEmittedInMemory) continue;
+
+                    const turnItemId = idAllocator.derive.turnItemFromProviderItem({
+                      driver,
+                      nativeItemId: compaction.nativeItemId,
                     });
-                    if (alreadyPersisted) {
-                      yield* recordEmittedNativeCompactionIndex(sessionId, compaction.stepIndex);
-                      continue;
+                    if (options.hasPersistedTurnItem !== undefined) {
+                      const alreadyPersisted = yield* options.hasPersistedTurnItem({
+                        threadId,
+                        itemId: turnItemId,
+                      });
+                      if (alreadyPersisted) {
+                        yield* recordEmittedNativeCompactionIndex(sessionId, compaction.stepIndex);
+                        continue;
+                      }
                     }
+
+                    const ordinal =
+                      syncInput.mode === "active_turn"
+                        ? yield* resolveItemOrdinal(syncInput.context, compaction.nativeItemId)
+                        : idleOrdinal++;
+
+                    yield* emitProviderEvent({
+                      type: "turn_item.updated",
+                      driver,
+                      turnItem: {
+                        id: turnItemId,
+                        threadId,
+                        runId:
+                          syncInput.mode === "active_turn" ? syncInput.context.input.runId : null,
+                        nodeId: rootNodeId,
+                        providerThreadId: providerThread.id,
+                        providerTurnId:
+                          syncInput.mode === "active_turn"
+                            ? syncInput.context.providerTurnId
+                            : null,
+                        nativeItemRef: {
+                          driver,
+                          nativeId: compaction.nativeItemId,
+                          strength: "strong",
+                        },
+                        parentItemId: null,
+                        ordinal,
+                        type: "compaction",
+                        driver,
+                        status: "completed",
+                        title: "Context compacted",
+                        startedAt: compaction.startedAt,
+                        completedAt: compaction.completedAt,
+                        updatedAt: now,
+                        ...(compaction.beforeTokenCount === undefined
+                          ? {}
+                          : { beforeTokenCount: compaction.beforeTokenCount }),
+                      },
+                    });
+                    yield* recordEmittedNativeCompactionIndex(sessionId, compaction.stepIndex);
+                    emittedCount += 1;
                   }
 
-                  const ordinal =
-                    syncInput.mode === "active_turn"
-                      ? yield* resolveItemOrdinal(syncInput.context, compaction.nativeItemId)
-                      : idleOrdinal++;
-
-                  yield* emitProviderEvent({
-                    type: "turn_item.updated",
-                    driver,
-                    turnItem: {
-                      id: turnItemId,
-                      threadId,
-                      runId:
-                        syncInput.mode === "active_turn" ? syncInput.context.input.runId : null,
-                      nodeId: rootNodeId,
-                      providerThreadId: providerThread.id,
-                      providerTurnId:
-                        syncInput.mode === "active_turn" ? syncInput.context.providerTurnId : null,
-                      nativeItemRef: {
-                        driver,
-                        nativeId: compaction.nativeItemId,
-                        strength: "strong",
-                      },
-                      parentItemId: null,
-                      ordinal,
-                      type: "compaction",
-                      driver,
-                      status: "completed",
-                      title: "Context compacted",
-                      startedAt: compaction.startedAt,
-                      completedAt: compaction.completedAt,
-                      updatedAt: now,
-                      ...(compaction.beforeTokenCount === undefined
-                        ? {}
-                        : { beforeTokenCount: compaction.beforeTokenCount }),
-                    },
-                  });
-                  yield* recordEmittedNativeCompactionIndex(sessionId, compaction.stepIndex);
-                  emittedCount += 1;
+                  nextCursor = {
+                    lastTerminalStepIndex: Math.max(afterStepIndex, result.nextTerminalStepIndex),
+                    coverageState: "verified",
+                    lastCheckedAt: nowIso,
+                  };
+                } else {
+                  nextCursor = {
+                    lastTerminalStepIndex: afterStepIndex,
+                    coverageState: "unknown",
+                    lastCheckedAt: nowIso,
+                    reason: result.reason,
+                  };
                 }
 
-                nextCursor = {
-                  lastTerminalStepIndex: Math.max(afterStepIndex, result.nextTerminalStepIndex),
-                  coverageState: "verified",
-                  lastCheckedAt: nowIso,
+                const nextMetadata: OrchestrationV2ProviderThreadNativeMetadata = {
+                  ...baseMetadata,
+                  antigravityCompactionCursor: nextCursor,
                 };
-              } else {
-                nextCursor = {
-                  lastTerminalStepIndex: afterStepIndex,
-                  coverageState: "unknown",
-                  lastCheckedAt: nowIso,
-                  reason: result.reason,
-                };
-              }
-
-              const nextMetadata: OrchestrationV2ProviderThreadNativeMetadata = {
-                ...baseMetadata,
-                antigravityCompactionCursor: nextCursor,
-              };
-              yield* Ref.update(nativeMetadataBySessionId, (current) =>
-                new Map(current).set(sessionId, nextMetadata),
-              );
-              if (syncInput.mode === "active_turn") {
-                syncInput.context.nativeMetadata = nextMetadata;
-              }
-
-              const shouldEmitThreadUpdate =
-                syncInput.mode === "idle_thread" || syncInput.emitProviderThreadUpdate !== false;
-              if (shouldEmitThreadUpdate) {
-                const knownProviderThread =
-                  (yield* Ref.get(providerThreadByNativeSessionId)).get(sessionId) ??
-                  providerThread;
-                const updatedProviderThread: OrchestrationV2ProviderThread = {
-                  ...knownProviderThread,
-                  providerSessionId: input.providerSessionId,
-                  contextUsage:
-                    syncInput.mode === "active_turn"
-                      ? syncInput.context.contextUsage
-                      : ((yield* Ref.get(contextUsageBySessionId)).get(sessionId) ??
-                        knownProviderThread.contextUsage ??
-                        null),
-                  nativeMetadata: nextMetadata,
-                  updatedAt: now,
-                };
-                yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                  new Map(current).set(sessionId, updatedProviderThread),
+                yield* Ref.update(nativeMetadataBySessionId, (current) =>
+                  new Map(current).set(sessionId, nextMetadata),
                 );
-                if (
-                  emittedCount > 0 ||
-                  existingCursor === undefined ||
-                  existingCursor.coverageState !== nextCursor.coverageState ||
-                  existingCursor.lastTerminalStepIndex !== nextCursor.lastTerminalStepIndex ||
-                  existingCursor.reason !== nextCursor.reason ||
-                  syncInput.mode === "active_turn"
-                ) {
-                  yield* emitProviderEvent({
-                    type: "provider_thread.updated",
-                    driver,
-                    providerThread: updatedProviderThread,
-                  });
+                if (syncInput.mode === "active_turn") {
+                  syncInput.context.nativeMetadata = nextMetadata;
                 }
-              }
-            }),
-          );
+
+                const shouldEmitThreadUpdate =
+                  syncInput.mode === "idle_thread" || syncInput.emitProviderThreadUpdate !== false;
+                if (shouldEmitThreadUpdate) {
+                  const knownProviderThread =
+                    (yield* Ref.get(providerThreadByNativeSessionId)).get(sessionId) ??
+                    providerThread;
+                  const updatedProviderThread: OrchestrationV2ProviderThread = {
+                    ...knownProviderThread,
+                    providerSessionId: input.providerSessionId,
+                    contextUsage:
+                      syncInput.mode === "active_turn"
+                        ? syncInput.context.contextUsage
+                        : ((yield* Ref.get(contextUsageBySessionId)).get(sessionId) ??
+                          knownProviderThread.contextUsage ??
+                          null),
+                    nativeMetadata: nextMetadata,
+                    updatedAt: now,
+                  };
+                  yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+                    new Map(current).set(sessionId, updatedProviderThread),
+                  );
+                  if (
+                    emittedCount > 0 ||
+                    existingCursor === undefined ||
+                    existingCursor.coverageState !== nextCursor.coverageState ||
+                    existingCursor.lastTerminalStepIndex !== nextCursor.lastTerminalStepIndex ||
+                    existingCursor.reason !== nextCursor.reason ||
+                    syncInput.mode === "active_turn"
+                  ) {
+                    yield* emitProviderEvent({
+                      type: "provider_thread.updated",
+                      driver,
+                      providerThread: updatedProviderThread,
+                    });
+                  }
+                }
+              }),
+            )
+            .pipe(
+              Effect.timeoutOption(NATIVE_COMPACTION_SYNC_TIMEOUT_MS),
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning("Failed to sync native compactions on turn path", {
+                    sessionId,
+                    mode: syncInput.mode,
+                    cause: Cause.pretty(cause),
+                  }).pipe(Effect.as(Option.some(undefined))),
+              ),
+            );
+          if (Option.isNone(syncOutcome)) {
+            yield* Effect.logWarning("Timed out syncing native compactions on turn path", {
+              sessionId,
+              mode: syncInput.mode,
+              timeoutMs: NATIVE_COMPACTION_SYNC_TIMEOUT_MS,
+            });
+          }
         });
 
         const handleSessionUpdate = Effect.fnUntraced(function* (

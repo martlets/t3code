@@ -20,9 +20,9 @@ const STEP_TYPE_CHECKPOINT = 23;
 
 /**
  * Exact `CortexStepStatus` classification for `CHECKPOINT` steps:
- * - `3` (DONE) and `5` (CLEARED — superseded prior checkpoint that still completed) with `error_details IS NULL` -> completed compaction.
- * - `4` (INVALID), `6` (CANCELED), `7` (ERROR), `12` (INTERRUPTED), or `error_details IS NOT NULL` -> terminal non-compaction (watermark advances past it).
- * - `0` (UNSPECIFIED), `1` (PENDING), `2` (RUNNING), or unknown -> non-terminal (watermark MUST stay strictly below it).
+ * - `0` (UNSPECIFIED), `1` (PENDING), `2` (RUNNING), or unknown -> non-terminal regardless of `error_details` (watermark MUST stay strictly below it).
+ * - `3` (DONE) and `5` (CLEARED — superseded prior checkpoint that still completed) with strict SQL `error_details IS NULL` -> completed compaction.
+ * - `4` (INVALID), `6` (CANCELED), `7` (ERROR), `12` (INTERRUPTED), or terminal status (`3`/`5`) with `error_details IS NOT NULL` (including empty non-null blobs) -> terminal non-compaction (watermark advances past it).
  */
 const STATUS_DONE = 3;
 const STATUS_INVALID = 4;
@@ -32,6 +32,15 @@ const STATUS_ERROR = 7;
 const STATUS_INTERRUPTED = 12;
 
 const COMPACTION_PAGE_ROWS = 128;
+
+const yieldToEventLoop: Effect.Effect<void> = Effect.callback<void>((resume) => {
+  const handle = setImmediate(() => {
+    resume(Effect.void);
+  });
+  return Effect.sync(() => {
+    clearImmediate(handle);
+  });
+});
 
 const NativeSessionUuidSchema = Schema.String.check(Schema.isUUID(4));
 const isNativeSessionId = Schema.is(NativeSessionUuidSchema);
@@ -284,28 +293,29 @@ const readCheckpointRowsFromFile = Effect.fn("AntigravityCompactionReader.readCh
                 });
               }
 
-              const hasErrorDetails =
-                row.error_details !== null &&
-                row.error_details !== undefined &&
-                (!(row.error_details instanceof Uint8Array) || row.error_details.byteLength > 0);
-
-              const isCompleted =
-                (status === STATUS_DONE || status === STATUS_CLEARED) && !hasErrorDetails;
-              const isTerminalNonCompaction =
-                hasErrorDetails ||
+              const isTerminalStatus =
+                status === STATUS_DONE ||
                 status === STATUS_INVALID ||
+                status === STATUS_CLEARED ||
                 status === STATUS_CANCELED ||
                 status === STATUS_ERROR ||
                 status === STATUS_INTERRUPTED;
 
-              if (!isCompleted && !isTerminalNonCompaction) {
+              if (!isTerminalStatus) {
                 // Non-terminal (UNSPECIFIED=0, PENDING=1, RUNNING=2, or unknown status):
-                // hold the watermark strictly below this idx so it will be re-inspected once settled.
+                // unconditionally hold the watermark strictly below this idx — regardless of
+                // whether error_details is null or non-null — so it will be re-inspected once
+                // settled into a terminal status.
                 if (idx < minNonTerminalIdx) {
                   minNonTerminalIdx = idx;
                 }
                 continue;
               }
+
+              // Strict SQL `error_details IS NULL` semantics: empty non-null blobs
+              // (Uint8Array(0), Buffer.alloc(0), "") MUST be rejected as non-null.
+              const isCompleted =
+                (status === STATUS_DONE || status === STATUS_CLEARED) && row.error_details === null;
 
               if (idx < minNonTerminalIdx && idx > highestTerminalBelowNonTerminal) {
                 highestTerminalBelowNonTerminal = idx;
@@ -347,7 +357,7 @@ const readCheckpointRowsFromFile = Effect.fn("AntigravityCompactionReader.readCh
               return yield* new AntigravityCompactionReaderFailure({ reason: "corrupt-step-row" });
             }
             cursorIdx = lastIdx;
-            yield* Effect.yieldNow;
+            yield* yieldToEventLoop;
           }
 
           return {

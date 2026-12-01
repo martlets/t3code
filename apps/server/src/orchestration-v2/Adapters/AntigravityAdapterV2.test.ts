@@ -31,6 +31,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
@@ -1585,6 +1586,218 @@ describe("AntigravityAdapterV2 native compaction telemetry", () => {
         );
 
         db.close();
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.live(
+    "bounds and fail-softs turn-path compaction reads when the reader throws a defect or stalls past timeout",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-ag-compaction-failsoft-",
+        });
+        const pathService = yield* Path.Path;
+        const crypto = yield* Crypto.Crypto;
+        const host = yield* ProviderHost.ProviderHost;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* pathService.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const nativeUuid = "22222222-3333-4444-8555-666666666666";
+        const instanceId = ProviderInstanceId.make("antigravity-compaction-failsoft");
+
+        let readMode: "defect" | "hang" = "defect";
+        const baseFlavor = makeAntigravityAcpAdapterFlavor({
+          instanceId,
+          crypto,
+          fileSystem,
+          path: pathService,
+          host,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: (input) =>
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { T3_ACP_ANTIGRAVITY: "1" },
+              },
+            }).pipe(
+              Effect.provideService(Crypto.Crypto, crypto),
+              Effect.map((runtime) => ({
+                ...runtime,
+                start: () =>
+                  runtime.start().pipe(
+                    Effect.map((started) => ({
+                      ...started,
+                      sessionId: nativeUuid,
+                    })),
+                  ),
+                loadSession: () =>
+                  runtime.start().pipe(
+                    Effect.map((started) => ({
+                      ...started,
+                      sessionId: nativeUuid,
+                    })),
+                  ),
+                prompt: () =>
+                  Effect.succeed({ stopReason: "end_turn" } as EffectAcpSchema.PromptResponse),
+              })),
+            ),
+          withProcess: (_stop, task) => task,
+          // @effect-diagnostics-next-line effectSucceedWithVoid:off
+          defaultModel: Effect.succeed(undefined),
+        });
+
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            ...baseFlavor,
+            readNativeCompactions: () =>
+              readMode === "defect"
+                ? Effect.die(new Error("simulated native reader defect"))
+                : Effect.never,
+          },
+        });
+
+        const threadId = ThreadId.make("thread-ag-failsoft");
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-ag-failsoft"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const baseAppThread = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadId,
+          projectId: ProjectId.make("project-ag-failsoft"),
+          title: "Antigravity failsoft",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: workspace,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+
+        // Turn 1: reader throws a defect -> turn still completes and degrades cursor to unknown/read-failed.
+        yield* session.startTurn({
+          appThread: baseAppThread,
+          threadId,
+          runId: RunId.make("run-ag-failsoft-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("attempt-ag-failsoft-1"),
+          rootNodeId: NodeId.make("node-ag-failsoft-1"),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg-ag-failsoft-1"),
+            text: "turn 1",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        const turn1Events = Array.from(
+          yield* session.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const turn1Terminal = turn1Events.find((e) => e.type === "turn.terminal");
+        assert.isDefined(turn1Terminal);
+        if (turn1Terminal?.type === "turn.terminal") {
+          assert.equal(turn1Terminal.status, "completed");
+        }
+        const defectCursor = [...turn1Events]
+          .reverse()
+          .find(
+            (e) =>
+              e.type === "provider_thread.updated" &&
+              e.providerThread.nativeMetadata?.antigravityCompactionCursor?.coverageState ===
+                "unknown",
+          );
+        assert.isDefined(defectCursor);
+        if (defectCursor?.type === "provider_thread.updated") {
+          assert.equal(
+            defectCursor.providerThread.nativeMetadata?.antigravityCompactionCursor?.reason,
+            "read-failed",
+          );
+        }
+
+        // Turn 2: reader hangs indefinitely -> bounded timeout allows turn to complete cleanly.
+        readMode = "hang";
+        const startedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
+        yield* session.startTurn({
+          appThread: baseAppThread,
+          threadId,
+          runId: RunId.make("run-ag-failsoft-2"),
+          runOrdinal: 2,
+          providerTurnOrdinal: 2,
+          attemptId: RunAttemptId.make("attempt-ag-failsoft-2"),
+          rootNodeId: NodeId.make("node-ag-failsoft-2"),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg-ag-failsoft-2"),
+            text: "turn 2",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        const turn2Events = Array.from(
+          yield* session.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const turn2ElapsedMs = DateTime.toEpochMillis(yield* DateTime.now) - startedAtMs;
+        assert.isBelow(turn2ElapsedMs, 3_000);
+        const turn2Terminal = turn2Events.find((e) => e.type === "turn.terminal");
+        assert.isDefined(turn2Terminal);
+        if (turn2Terminal?.type === "turn.terminal") {
+          assert.equal(turn2Terminal.status, "completed");
+        }
+        const timeoutCursor = [...turn2Events]
+          .reverse()
+          .find(
+            (e) =>
+              e.type === "provider_thread.updated" &&
+              e.providerThread.nativeMetadata?.antigravityCompactionCursor?.reason ===
+                "read-timeout",
+          );
+        assert.isDefined(timeoutCursor);
       }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });

@@ -10,18 +10,23 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
-import * as Layer from "effect/Layer";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
-import { readAntigravityCompactions } from "../provider/acp/AntigravityCompactionReader.ts";
+import {
+  type AntigravityCompactionReadResult,
+  readAntigravityCompactions,
+} from "../provider/acp/AntigravityCompactionReader.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -30,11 +35,40 @@ const decodeProviderThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ProviderThreadJson),
 );
 
+export const DEFAULT_STARTUP_RECONCILE_BUDGET_MS = 2_000;
+const PER_THREAD_READ_TIMEOUT_MS = 500;
+
+const yieldToEventLoop: Effect.Effect<void> = Effect.callback<void>((resume) => {
+  const handle = setImmediate(() => {
+    resume(Effect.void);
+  });
+  return Effect.sync(() => {
+    clearImmediate(handle);
+  });
+});
+
 export interface AntigravityCompactionReconciliationSummary {
+  readonly totalEligibleThreads: number;
   readonly scannedThreads: number;
+  readonly deferredThreads: number;
   readonly updatedThreads: number;
   readonly projectedCompactions: number;
   readonly unknownThreads: number;
+  readonly budgetExhausted: boolean;
+  readonly elapsedMs: number;
+}
+
+export interface AntigravityCompactionReconciliationResult {
+  readonly summary: AntigravityCompactionReconciliationSummary;
+  readonly continueDeferred: Effect.Effect<AntigravityCompactionReconciliationSummary> | null;
+}
+
+interface ReconcilePersistedAntigravityCompactionsInput {
+  readonly stateDir: string;
+  readonly startupBudgetMs?: number;
+  readonly nowMs?: () => number;
+  readonly yieldBetweenThreads?: Effect.Effect<void>;
+  readonly readCompactions?: typeof readAntigravityCompactions;
 }
 
 interface RootAntigravityThreadRow {
@@ -45,13 +79,19 @@ interface RootAntigravityThreadRow {
 
 export const reconcilePersistedAntigravityCompactions = Effect.fn(
   "AntigravityCompactionReconciler.reconcilePersistedAntigravityCompactions",
-)(function* (input: { readonly stateDir: string }) {
+)(function* (input: ReconcilePersistedAntigravityCompactionsInput) {
   const sql = yield* SqlClient.SqlClient;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const crypto = yield* Crypto.Crypto;
   const path = yield* Path.Path;
+
+  const nowMs = input.nowMs ?? (() => performance.now());
+  const yieldBetweenThreads = input.yieldBetweenThreads ?? yieldToEventLoop;
+  const readCompactions = input.readCompactions ?? readAntigravityCompactions;
+  const startupBudgetMs = input.startupBudgetMs ?? DEFAULT_STARTUP_RECONCILE_BUDGET_MS;
+  const foregroundStartMs = nowMs();
 
   const rows = yield* sql.unsafe<RootAntigravityThreadRow>(
     `SELECT
@@ -70,188 +110,273 @@ export const reconcilePersistedAntigravityCompactions = Effect.fn(
      WHERE COALESCE(pt.driver, pt.provider) = 'antigravity'
        AND pt.owner_node_id IS NULL
        AND t.deleted_at IS NULL
-       AND t.archived_at IS NULL`,
+       AND t.archived_at IS NULL
+     ORDER BY t.updated_at DESC, pt.thread_id ASC`,
   );
 
   const profileDirectoryCache = new Map<string, string>();
-  let updatedThreads = 0;
-  let projectedCompactions = 0;
-  let unknownThreads = 0;
 
-  for (const row of rows) {
-    yield* Effect.gen(function* () {
-      const providerThread = yield* decodeProviderThread(row.payload_json);
-      if (providerThread.ownerNodeId !== null) return;
-      const sessionId = providerThread.nativeThreadRef?.nativeId;
-      if (!sessionId) return;
+  const reconcileBatch = Effect.fn("AntigravityCompactionReconciler.reconcileBatch")(function* (
+    batchRows: ReadonlyArray<RootAntigravityThreadRow>,
+    budgetMs: number,
+    batchStartMs: number,
+  ): Effect.fn.Return<{
+    readonly summary: AntigravityCompactionReconciliationSummary;
+    readonly nextIndex: number;
+  }> {
+    let scannedThreads = 0;
+    let updatedThreads = 0;
+    let projectedCompactions = 0;
+    let unknownThreads = 0;
+    let budgetExhausted = false;
+    let nextIndex = 0;
 
-      const instanceKey = String(providerThread.providerInstanceId);
-      let profileDirectory = profileDirectoryCache.get(instanceKey);
-      if (profileDirectory === undefined) {
-        const dirs = yield* resolveAntigravityInstanceDirectories(
-          input.stateDir,
-          providerThread.providerInstanceId,
-        ).pipe(
-          Effect.provideService(Crypto.Crypto, crypto),
-          Effect.provideService(Path.Path, path),
-        );
-        profileDirectory = dirs.profile;
-        profileDirectoryCache.set(instanceKey, profileDirectory);
+    for (let index = 0; index < batchRows.length; index += 1) {
+      if (Number.isFinite(budgetMs) && nowMs() - batchStartMs >= budgetMs) {
+        budgetExhausted = true;
+        nextIndex = index;
+        break;
       }
 
-      const existingCursor = providerThread.nativeMetadata?.antigravityCompactionCursor;
-      const afterStepIndex = existingCursor?.lastTerminalStepIndex ?? -1;
-      const readResult = yield* readAntigravityCompactions({
-        profileDirectory,
-        sessionId,
-        afterStepIndex,
-      });
+      const row = batchRows[index]!;
+      yield* Effect.gen(function* () {
+        const providerThread = yield* decodeProviderThread(row.payload_json);
+        if (providerThread.ownerNodeId !== null) return;
+        const sessionId = providerThread.nativeThreadRef?.nativeId;
+        if (!sessionId) return;
 
-      const threadId = ThreadId.make(row.thread_id);
-      const now = yield* DateTime.now;
-      const nowIso = DateTime.formatIso(now);
-      const rootNodeId =
-        typeof row.latest_root_node_id === "string" && row.latest_root_node_id.endsWith(":root")
-          ? NodeId.make(row.latest_root_node_id)
-          : NodeId.make(`node:thread:${encodeURIComponent(threadId)}:root`);
-
-      const commandId = CommandId.make(
-        `command:antigravity-compaction-reconcile:${threadId}:${nowIso}`,
-      );
-      const events: Array<OrchestrationV2DomainEvent> = [];
-      let nextCursor: OrchestrationV2AntigravityCompactionCursor;
-
-      if (readResult.state === "ok") {
-        let nextOrdinal: number | undefined;
-        for (const compaction of readResult.compactions) {
-          const itemId = ids.derive.turnItemFromProviderItem({
-            driver: ANTIGRAVITY_DRIVER,
-            nativeItemId: compaction.nativeItemId,
-          });
-          const existingItem = yield* projections.getTurnItem({ threadId, itemId });
-          if (existingItem !== null && existingItem.status === "completed") {
-            continue;
-          }
-          if (nextOrdinal === undefined) {
-            nextOrdinal = yield* projections.getNextTurnItemOrdinal(threadId);
-          }
-          const turnItem: OrchestrationV2TurnItem = {
-            id: itemId,
-            threadId,
-            runId: null,
-            nodeId: rootNodeId,
-            providerThreadId: providerThread.id,
-            providerTurnId: null,
-            nativeItemRef: {
-              driver: ANTIGRAVITY_DRIVER,
-              nativeId: compaction.nativeItemId,
-              strength: "strong",
-            },
-            parentItemId: null,
-            ordinal: nextOrdinal++,
-            type: "compaction",
-            driver: ANTIGRAVITY_DRIVER,
-            status: "completed",
-            title: "Context compacted",
-            startedAt: compaction.startedAt,
-            completedAt: compaction.completedAt,
-            updatedAt: now,
-            ...(compaction.beforeTokenCount === undefined
-              ? {}
-              : { beforeTokenCount: compaction.beforeTokenCount }),
-          };
-          events.push({
-            id: yield* ids.allocate.event({ threadId, commandId }),
-            type: "turn-item.updated",
-            threadId,
-            nodeId: rootNodeId,
-            providerInstanceId: providerThread.providerInstanceId,
-            occurredAt: now,
-            payload: turnItem,
-          });
-          projectedCompactions += 1;
+        const instanceKey = String(providerThread.providerInstanceId);
+        let profileDirectory = profileDirectoryCache.get(instanceKey);
+        if (profileDirectory === undefined) {
+          const dirs = yield* resolveAntigravityInstanceDirectories(
+            input.stateDir,
+            providerThread.providerInstanceId,
+          ).pipe(
+            Effect.provideService(Crypto.Crypto, crypto),
+            Effect.provideService(Path.Path, path),
+          );
+          profileDirectory = dirs.profile;
+          profileDirectoryCache.set(instanceKey, profileDirectory);
         }
-        nextCursor = {
-          lastTerminalStepIndex: Math.max(afterStepIndex, readResult.nextTerminalStepIndex),
-          coverageState: "verified",
-          lastCheckedAt: nowIso,
+
+        const existingCursor = providerThread.nativeMetadata?.antigravityCompactionCursor;
+        const afterStepIndex = existingCursor?.lastTerminalStepIndex ?? -1;
+        const readTimeoutMs = Number.isFinite(budgetMs)
+          ? Math.min(
+              PER_THREAD_READ_TIMEOUT_MS,
+              Math.max(1, Math.ceil(budgetMs - (nowMs() - batchStartMs))),
+            )
+          : PER_THREAD_READ_TIMEOUT_MS;
+
+        const readResultOption = yield* readCompactions({
+          profileDirectory,
+          sessionId,
+          afterStepIndex,
+        }).pipe(
+          Effect.timeoutOption(readTimeoutMs),
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning(
+                "Failed to read Antigravity compactions during persisted reconciliation",
+                {
+                  threadId: row.thread_id,
+                  sessionId,
+                  cause: Cause.pretty(cause),
+                },
+              ).pipe(
+                Effect.as(
+                  Option.some<AntigravityCompactionReadResult>({
+                    state: "unknown",
+                    reason: "read-failed",
+                  }),
+                ),
+              ),
+          ),
+        );
+        const readResult: AntigravityCompactionReadResult = Option.isSome(readResultOption)
+          ? readResultOption.value
+          : { state: "unknown", reason: "read-timeout" };
+
+        const threadId = ThreadId.make(row.thread_id);
+        const now = yield* DateTime.now;
+        const nowIso = DateTime.formatIso(now);
+        const rootNodeId =
+          typeof row.latest_root_node_id === "string" && row.latest_root_node_id.endsWith(":root")
+            ? NodeId.make(row.latest_root_node_id)
+            : NodeId.make(`node:thread:${encodeURIComponent(threadId)}:root`);
+
+        const commandUuid = yield* crypto.randomUUIDv4();
+        const commandId = CommandId.make(
+          `command:antigravity-compaction-reconcile:${threadId}:${commandUuid}`,
+        );
+        const events: Array<OrchestrationV2DomainEvent> = [];
+        let nextCursor: OrchestrationV2AntigravityCompactionCursor;
+
+        if (readResult.state === "ok") {
+          let nextOrdinal: number | undefined;
+          for (const compaction of readResult.compactions) {
+            const itemId = ids.derive.turnItemFromProviderItem({
+              driver: ANTIGRAVITY_DRIVER,
+              nativeItemId: compaction.nativeItemId,
+            });
+            const existingItem = yield* projections.getTurnItem({ threadId, itemId });
+            if (existingItem !== null && existingItem.status === "completed") {
+              continue;
+            }
+            if (nextOrdinal === undefined) {
+              nextOrdinal = yield* projections.getNextTurnItemOrdinal(threadId);
+            }
+            const turnItem: OrchestrationV2TurnItem = {
+              id: itemId,
+              threadId,
+              runId: null,
+              nodeId: rootNodeId,
+              providerThreadId: providerThread.id,
+              providerTurnId: null,
+              nativeItemRef: {
+                driver: ANTIGRAVITY_DRIVER,
+                nativeId: compaction.nativeItemId,
+                strength: "strong",
+              },
+              parentItemId: null,
+              ordinal: nextOrdinal++,
+              type: "compaction",
+              driver: ANTIGRAVITY_DRIVER,
+              status: "completed",
+              title: "Context compacted",
+              startedAt: compaction.startedAt,
+              completedAt: compaction.completedAt,
+              updatedAt: now,
+              ...(compaction.beforeTokenCount === undefined
+                ? {}
+                : { beforeTokenCount: compaction.beforeTokenCount }),
+            };
+            events.push({
+              id: yield* ids.allocate.event({ threadId, commandId }),
+              type: "turn-item.updated",
+              threadId,
+              nodeId: rootNodeId,
+              providerInstanceId: providerThread.providerInstanceId,
+              occurredAt: now,
+              payload: turnItem,
+            });
+            projectedCompactions += 1;
+          }
+          nextCursor = {
+            lastTerminalStepIndex: Math.max(afterStepIndex, readResult.nextTerminalStepIndex),
+            coverageState: "verified",
+            lastCheckedAt: nowIso,
+          };
+        } else {
+          unknownThreads += 1;
+          nextCursor = {
+            lastTerminalStepIndex: afterStepIndex,
+            coverageState: "unknown",
+            lastCheckedAt: nowIso,
+            reason: readResult.reason,
+          };
+        }
+
+        const cursorChanged =
+          existingCursor === undefined ||
+          existingCursor.lastTerminalStepIndex !== nextCursor.lastTerminalStepIndex ||
+          existingCursor.coverageState !== nextCursor.coverageState ||
+          existingCursor.reason !== nextCursor.reason;
+
+        if (events.length === 0 && !cursorChanged) {
+          return;
+        }
+
+        const updatedProviderThread: OrchestrationV2ProviderThread = {
+          ...providerThread,
+          nativeMetadata: {
+            ...providerThread.nativeMetadata,
+            antigravityCompactionCursor: nextCursor,
+          },
+          updatedAt: now,
         };
-      } else {
-        unknownThreads += 1;
-        nextCursor = {
-          lastTerminalStepIndex: afterStepIndex,
-          coverageState: "unknown",
-          lastCheckedAt: nowIso,
-          reason: readResult.reason,
-        };
+        events.push({
+          id: yield* ids.allocate.event({ threadId, commandId }),
+          type: "provider-thread.updated",
+          threadId,
+          providerInstanceId: providerThread.providerInstanceId,
+          occurredAt: now,
+          payload: updatedProviderThread,
+        });
+
+        yield* eventSink.commitCommand({
+          commandId,
+          threadId,
+          commandType: "provider-runtime.reconcile",
+          acceptedAt: now,
+          events,
+          effects: [],
+        });
+        updatedThreads += 1;
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Failed to reconcile persisted Antigravity compactions for thread", {
+            threadId: row.thread_id,
+            error,
+          }),
+        ),
+        Effect.catchDefect((defect) =>
+          Effect.logWarning("Defect reconciling persisted Antigravity compactions for thread", {
+            threadId: row.thread_id,
+            defect,
+          }),
+        ),
+      );
+
+      scannedThreads += 1;
+      nextIndex = index + 1;
+
+      if (index + 1 < batchRows.length) {
+        yield* yieldBetweenThreads;
       }
+    }
 
-      const cursorChanged =
-        existingCursor === undefined ||
-        existingCursor.lastTerminalStepIndex !== nextCursor.lastTerminalStepIndex ||
-        existingCursor.coverageState !== nextCursor.coverageState ||
-        existingCursor.reason !== nextCursor.reason;
+    const deferredThreads = batchRows.length - nextIndex;
+    return {
+      nextIndex,
+      summary: {
+        totalEligibleThreads: batchRows.length,
+        scannedThreads,
+        deferredThreads,
+        updatedThreads,
+        projectedCompactions,
+        unknownThreads,
+        budgetExhausted,
+        elapsedMs: Math.max(0, Math.round(nowMs() - batchStartMs)),
+      },
+    };
+  });
 
-      if (events.length === 0 && !cursorChanged) {
-        return;
-      }
+  const foreground = yield* reconcileBatch(rows, startupBudgetMs, foregroundStartMs);
+  const remainingRows = foreground.nextIndex < rows.length ? rows.slice(foreground.nextIndex) : [];
 
-      const updatedProviderThread: OrchestrationV2ProviderThread = {
-        ...providerThread,
-        nativeMetadata: {
-          ...providerThread.nativeMetadata,
-          antigravityCompactionCursor: nextCursor,
-        },
-        updatedAt: now,
-      };
-      events.push({
-        id: yield* ids.allocate.event({ threadId, commandId }),
-        type: "provider-thread.updated",
-        threadId,
-        providerInstanceId: providerThread.providerInstanceId,
-        occurredAt: now,
-        payload: updatedProviderThread,
-      });
-
-      yield* eventSink.commitCommand({
-        commandId,
-        threadId,
-        commandType: "provider-runtime.reconcile",
-        acceptedAt: now,
-        events,
-        effects: [],
-      });
-      updatedThreads += 1;
-    }).pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("Failed to reconcile persisted Antigravity compactions for thread", {
-          threadId: row.thread_id,
-          error,
-        }),
-      ),
-      Effect.catchDefect((defect) =>
-        Effect.logWarning("Defect reconciling persisted Antigravity compactions for thread", {
-          threadId: row.thread_id,
-          defect,
-        }),
-      ),
-    );
-  }
+  const continueDeferred: Effect.Effect<AntigravityCompactionReconciliationSummary> | null =
+    remainingRows.length === 0
+      ? null
+      : Effect.suspend(() =>
+          reconcileBatch(remainingRows, Number.POSITIVE_INFINITY, nowMs()).pipe(
+            Effect.map((result) => result.summary),
+          ),
+        );
 
   return {
-    scannedThreads: rows.length,
-    updatedThreads,
-    projectedCompactions,
-    unknownThreads,
-  } satisfies AntigravityCompactionReconciliationSummary;
+    summary: foreground.summary,
+    continueDeferred,
+  } satisfies AntigravityCompactionReconciliationResult;
 });
 
 export class AntigravityCompactionReconcilerService extends Context.Service<
   AntigravityCompactionReconcilerService,
   {
-    readonly reconcilePersisted: (input: {
-      readonly stateDir: string;
-    }) => Effect.Effect<AntigravityCompactionReconciliationSummary, SqlError.SqlError>;
+    readonly reconcilePersisted: (
+      input: ReconcilePersistedAntigravityCompactionsInput,
+    ) => Effect.Effect<AntigravityCompactionReconciliationResult, SqlError.SqlError>;
   }
 >()("t3/orchestration-v2/AntigravityCompactionReconciler/AntigravityCompactionReconcilerService") {}
 
@@ -266,7 +391,7 @@ export const layer = Layer.effect(
     const path = yield* Path.Path;
     const reconcilePersisted = Effect.fn(
       "AntigravityCompactionReconcilerService.reconcilePersisted",
-    )((input: { readonly stateDir: string }) =>
+    )((input: ReconcilePersistedAntigravityCompactionsInput) =>
       reconcilePersistedAntigravityCompactions(input).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
         Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),

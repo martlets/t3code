@@ -569,25 +569,50 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     });
     yield* Effect.logInfo("V2 orchestration recovery completed", recovery);
     if (Option.isSome(antigravityCompactionReconciler)) {
-      yield* runStartupPhase(
+      const deferredReconciliation = yield* runStartupPhase(
         "orchestration-v2.antigravity-compactions.reconcile",
         antigravityCompactionReconciler.value
-          .reconcilePersisted({ stateDir: serverConfig.stateDir })
+          .reconcilePersisted({
+            stateDir: serverConfig.stateDir,
+            startupBudgetMs: AntigravityCompactionReconciler.DEFAULT_STARTUP_RECONCILE_BUDGET_MS,
+          })
           .pipe(
-            Effect.tap((summary) =>
-              summary.scannedThreads === 0
+            Effect.tap(({ summary }) =>
+              summary.totalEligibleThreads === 0
                 ? Effect.void
                 : Effect.logInfo("Reconciled Antigravity native compactions on startup", summary),
             ),
+            Effect.map((result) => result.continueDeferred),
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) =>
                 Effect.logWarning("Failed to reconcile Antigravity native compactions on startup", {
                   cause: Cause.pretty(cause),
-                }),
+                }).pipe(Effect.as(null)),
             ),
           ),
       );
+      if (deferredReconciliation !== null) {
+        yield* runStartupPhase(
+          "orchestration-v2.antigravity-compactions.reconcile.deferred",
+          deferredReconciliation.pipe(
+            Effect.tap((summary) =>
+              Effect.logInfo(
+                "Reconciled deferred Antigravity native compactions after activation",
+                summary,
+              ),
+            ),
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning(
+                  "Failed to reconcile deferred Antigravity native compactions after activation",
+                  { cause: Cause.pretty(cause) },
+                ),
+            ),
+          ),
+        ).pipe(forkParked);
+      }
     }
     // Runs after activation: the status check fetches every enabled project's
     // remote, and awaiting it here held command readiness for that long.

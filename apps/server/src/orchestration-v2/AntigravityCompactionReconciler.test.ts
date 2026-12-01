@@ -32,6 +32,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import { reconcilePersistedAntigravityCompactions } from "./AntigravityCompactionReconciler.ts";
+import { readAntigravityCompactions } from "../provider/acp/AntigravityCompactionReader.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -475,8 +476,13 @@ describe("AntigravityCompactionReconciler", () => {
         );
 
         // First reconciliation pass
-        const first = yield* reconcilePersistedAntigravityCompactions({ stateDir });
+        const firstRun = yield* reconcilePersistedAntigravityCompactions({ stateDir });
+        assert.isNull(firstRun.continueDeferred);
+        const first = firstRun.summary;
+        assert.equal(first.totalEligibleThreads, 2);
         assert.equal(first.scannedThreads, 2); // active + missing (archived, subagent, codex excluded)
+        assert.equal(first.deferredThreads, 0);
+        assert.isFalse(first.budgetExhausted);
         assert.equal(first.updatedThreads, 2);
         assert.equal(first.projectedCompactions, 1); // step 40 only (step 10 already persisted!)
         assert.equal(first.unknownThreads, 1); // missingUuid DB not found
@@ -546,11 +552,332 @@ describe("AntigravityCompactionReconciler", () => {
         assert.equal(step10AfterIngest!.ordinal, originalOrdinal);
 
         // Second reconciliation pass: must be completely idempotent (0 updates, 0 projected)
-        const second = yield* reconcilePersistedAntigravityCompactions({ stateDir });
+        const secondRun = yield* reconcilePersistedAntigravityCompactions({ stateDir });
+        assert.isNull(secondRun.continueDeferred);
+        const second = secondRun.summary;
+        assert.equal(second.totalEligibleThreads, 2);
         assert.equal(second.scannedThreads, 2);
+        assert.equal(second.deferredThreads, 0);
+        assert.isFalse(second.budgetExhausted);
         assert.equal(second.updatedThreads, 0);
         assert.equal(second.projectedCompactions, 0);
         assert.equal(second.unknownThreads, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "pins cursor before RUNNING step with non-null error_details, skips empty non-null error_details, and catches step 2 on next pass without duplicating step 3",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const crypto = yield* Crypto.Crypto;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const sql = yield* SqlClient.SqlClient;
+
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-reconcile-3step-" });
+        const agInstanceId = ProviderInstanceId.make("antigravity");
+        const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+          Effect.provideService(Crypto.Crypto, crypto),
+          Effect.provideService(Path.Path, path),
+        );
+        const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(convDir, { recursive: true });
+
+        const sessionUuid = "11111111-2222-4333-8444-555555555555";
+        const dbPath = path.join(convDir, `${sessionUuid}.db`);
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(`
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE steps (
+              idx INTEGER PRIMARY KEY,
+              step_type INTEGER NOT NULL,
+              status INTEGER NOT NULL,
+              metadata BLOB,
+              error_details BLOB
+            );
+            CREATE INDEX idx_steps_step_type ON steps(step_type);
+          `);
+          const insert = db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata, error_details) VALUES (?, 23, ?, ?, ?)",
+          );
+          insert.run(
+            1,
+            3,
+            encodeCheckpointMetadata({
+              startedMs: 1_770_000_000_000,
+              completedMs: 1_770_000_001_000,
+            }),
+            new Uint8Array(0),
+          );
+          insert.run(
+            2,
+            2,
+            encodeCheckpointMetadata({
+              startedMs: 1_770_000_010_000,
+              completedMs: 1_770_000_011_000,
+            }),
+            new Uint8Array([0x0a, 0x01]),
+          );
+          insert.run(
+            3,
+            3,
+            encodeCheckpointMetadata({
+              startedMs: 1_770_000_020_000,
+              completedMs: 1_770_000_021_000,
+              uncachedInput: 1_000,
+              cachedInput: 300_000,
+            }),
+            null,
+          );
+        } finally {
+          db.close();
+        }
+
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-ag-3step");
+        const ptId = ProviderThreadId.make("pt-ag-3step");
+        const cmdId = CommandId.make("cmd-seed-3step");
+        yield* eventSink.commitCommand({
+          commandId: cmdId,
+          threadId,
+          commandType: "thread.create",
+          acceptedAt: now,
+          events: [
+            {
+              id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+              type: "thread.created",
+              threadId,
+              occurredAt: now,
+              payload: makeAppThread({
+                id: threadId,
+                providerInstanceId: agInstanceId,
+                activeProviderThreadId: ptId,
+                now,
+              }),
+            },
+            {
+              id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+              type: "provider-thread.updated",
+              threadId,
+              providerInstanceId: agInstanceId,
+              occurredAt: now,
+              payload: makeProviderThread({
+                id: ptId,
+                appThreadId: threadId,
+                providerInstanceId: agInstanceId,
+                driver: ANTIGRAVITY_DRIVER,
+                nativeId: sessionUuid,
+                now,
+              }),
+            },
+          ],
+          effects: [],
+        });
+
+        // Pass 1: projects Step 3 ONLY, pins cursor at 1 (before RUNNING Step 2).
+        const pass1 = yield* reconcilePersistedAntigravityCompactions({ stateDir });
+        assert.equal(pass1.summary.projectedCompactions, 1);
+        assert.equal(pass1.summary.updatedThreads, 1);
+
+        const step1Id = ids.derive.turnItemFromProviderItem({
+          driver: ANTIGRAVITY_DRIVER,
+          nativeItemId: `${sessionUuid}:checkpoint:1`,
+        });
+        const step2Id = ids.derive.turnItemFromProviderItem({
+          driver: ANTIGRAVITY_DRIVER,
+          nativeItemId: `${sessionUuid}:checkpoint:2`,
+        });
+        const step3Id = ids.derive.turnItemFromProviderItem({
+          driver: ANTIGRAVITY_DRIVER,
+          nativeItemId: `${sessionUuid}:checkpoint:3`,
+        });
+        assert.isNull(yield* projections.getTurnItem({ threadId, itemId: step1Id }));
+        assert.isNull(yield* projections.getTurnItem({ threadId, itemId: step2Id }));
+        const step3Pass1 = yield* projections.getTurnItem({ threadId, itemId: step3Id });
+        assert.isNotNull(step3Pass1);
+        const ptPass1Rows = yield* sql.unsafe<{ readonly last_idx: number | null }>(
+          "SELECT json_extract(payload_json, '$.nativeMetadata.antigravityCompactionCursor.lastTerminalStepIndex') AS last_idx FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ?",
+          [ptId],
+        );
+        assert.equal(ptPass1Rows[0]?.last_idx, 1);
+
+        // Step 2 completes cleanly (DONE + error_details = NULL)
+        const db2 = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db2.prepare("UPDATE steps SET status = 3, error_details = NULL WHERE idx = 2").run();
+        } finally {
+          db2.close();
+        }
+
+        // Pass 2: projects Step 2 ONLY, does NOT duplicate Step 3, advances cursor to 3.
+        const pass2 = yield* reconcilePersistedAntigravityCompactions({ stateDir });
+        assert.equal(pass2.summary.projectedCompactions, 1);
+        assert.equal(pass2.summary.updatedThreads, 1);
+        assert.isNotNull(yield* projections.getTurnItem({ threadId, itemId: step2Id }));
+        const step3Pass2 = yield* projections.getTurnItem({ threadId, itemId: step3Id });
+        assert.equal(step3Pass2?.ordinal, step3Pass1!.ordinal);
+        const ptPass2Rows = yield* sql.unsafe<{ readonly last_idx: number | null }>(
+          "SELECT json_extract(payload_json, '$.nativeMetadata.antigravityCompactionCursor.lastTerminalStepIndex') AS last_idx FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ?",
+          [ptId],
+        );
+        assert.equal(ptPass2Rows[0]?.last_idx, 3);
+
+        // Pass 3: completely idempotent.
+        const pass3 = yield* reconcilePersistedAntigravityCompactions({ stateDir });
+        assert.equal(pass3.summary.projectedCompactions, 0);
+        assert.equal(pass3.summary.updatedThreads, 0);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "caps startup reconciliation with wall-clock budget, yields to the event loop between threads, and defers remaining threads without dropping them",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const crypto = yield* Crypto.Crypto;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const sql = yield* SqlClient.SqlClient;
+
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-reconcile-budget-" });
+        const agInstanceId = ProviderInstanceId.make("antigravity");
+        const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, agInstanceId).pipe(
+          Effect.provideService(Crypto.Crypto, crypto),
+          Effect.provideService(Path.Path, path),
+        );
+        const convDir = path.join(dirs.profile, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(convDir, { recursive: true });
+
+        const uuids = [
+          "10000000-0000-4000-8000-000000000001",
+          "10000000-0000-4000-8000-000000000002",
+          "10000000-0000-4000-8000-000000000003",
+          "10000000-0000-4000-8000-000000000004",
+          "10000000-0000-4000-8000-000000000005",
+        ] as const;
+
+        const now = yield* DateTime.now;
+        for (let i = 0; i < uuids.length; i += 1) {
+          const uuid = uuids[i]!;
+          populateSyntheticConversationDb(path.join(convDir, `${uuid}.db`), [
+            {
+              idx: 10 + i,
+              status: 3,
+              startedMs: 1_770_000_000_000 + i * 1_000,
+              completedMs: 1_770_000_005_000 + i * 1_000,
+              uncachedInput: 1_000,
+              cachedInput: 200_000 + i * 1_000,
+            },
+          ]);
+          const threadId = ThreadId.make(`thread-ag-budget-${i + 1}`);
+          const ptId = ProviderThreadId.make(`pt-ag-budget-${i + 1}`);
+          const cmdId = CommandId.make(`cmd-seed-budget-${i + 1}`);
+          yield* eventSink.commitCommand({
+            commandId: cmdId,
+            threadId,
+            commandType: "thread.create",
+            acceptedAt: now,
+            events: [
+              {
+                id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeAppThread({
+                  id: threadId,
+                  providerInstanceId: agInstanceId,
+                  activeProviderThreadId: ptId,
+                  now,
+                }),
+              },
+              {
+                id: yield* ids.allocate.event({ threadId, commandId: cmdId }),
+                type: "provider-thread.updated",
+                threadId,
+                providerInstanceId: agInstanceId,
+                occurredAt: now,
+                payload: makeProviderThread({
+                  id: ptId,
+                  appThreadId: threadId,
+                  providerInstanceId: agInstanceId,
+                  driver: ANTIGRAVITY_DRIVER,
+                  nativeId: uuid,
+                  now,
+                }),
+              },
+            ],
+            effects: [],
+          });
+        }
+
+        // Simulate each thread read consuming 1,000 ms under a 2,000 ms startup budget.
+        let fakeClockMs = 0;
+        let yieldCount = 0;
+        let eventLoopInterleaved = false;
+        const foregroundRun = yield* reconcilePersistedAntigravityCompactions({
+          stateDir,
+          startupBudgetMs: 2_000,
+          nowMs: () => fakeClockMs,
+          yieldBetweenThreads: Effect.callback<void>((resume) => {
+            yieldCount += 1;
+            const handle = setImmediate(() => {
+              eventLoopInterleaved = true;
+              resume(Effect.void);
+            });
+            return Effect.sync(() => {
+              clearImmediate(handle);
+            });
+          }),
+          readCompactions: (readInput) =>
+            Effect.suspend(() => {
+              fakeClockMs += 1_000;
+              return readAntigravityCompactions(readInput);
+            }),
+        });
+
+        assert.equal(foregroundRun.summary.totalEligibleThreads, 5);
+        assert.equal(foregroundRun.summary.scannedThreads, 2);
+        assert.equal(foregroundRun.summary.deferredThreads, 3);
+        assert.equal(foregroundRun.summary.updatedThreads, 2);
+        assert.equal(foregroundRun.summary.projectedCompactions, 2);
+        assert.isTrue(foregroundRun.summary.budgetExhausted);
+        assert.equal(foregroundRun.summary.elapsedMs, 2_000);
+        assert.equal(yieldCount, 2);
+        assert.isTrue(eventLoopInterleaved);
+        assert.isNotNull(foregroundRun.continueDeferred);
+
+        // Run the deferred background continuation: all 3 remaining threads MUST complete.
+        const deferredSummary = yield* foregroundRun.continueDeferred!;
+        assert.equal(deferredSummary.totalEligibleThreads, 3);
+        assert.equal(deferredSummary.scannedThreads, 3);
+        assert.equal(deferredSummary.deferredThreads, 0);
+        assert.equal(deferredSummary.updatedThreads, 3);
+        assert.equal(deferredSummary.projectedCompactions, 3);
+        assert.isFalse(deferredSummary.budgetExhausted);
+        // Yields between thread 0->1 and 1->2 in the 3-thread deferred batch (2 + 2 = 4 total)
+        assert.equal(yieldCount, 4);
+
+        // Verify all 5 threads now have their compaction projected and cursor verified.
+        for (let i = 0; i < uuids.length; i += 1) {
+          const threadId = ThreadId.make(`thread-ag-budget-${i + 1}`);
+          const ptId = ProviderThreadId.make(`pt-ag-budget-${i + 1}`);
+          const itemId = ids.derive.turnItemFromProviderItem({
+            driver: ANTIGRAVITY_DRIVER,
+            nativeItemId: `${uuids[i]!}:checkpoint:${10 + i}`,
+          });
+          assert.isNotNull(yield* projections.getTurnItem({ threadId, itemId }));
+          const ptRows = yield* sql.unsafe<{ readonly coverage: string | null }>(
+            "SELECT json_extract(payload_json, '$.nativeMetadata.antigravityCompactionCursor.coverageState') AS coverage FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ?",
+            [ptId],
+          );
+          assert.equal(ptRows[0]?.coverage, "verified");
+        }
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 });
