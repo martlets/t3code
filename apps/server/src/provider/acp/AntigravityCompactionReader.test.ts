@@ -2976,7 +2976,7 @@ describe("AntigravityCompactionReader", () => {
   );
 
   it.live(
-    "refuses TOCTOU replacement symlinks and regular files at final rmdirSync and preserves nested symlinks",
+    "refuses TOCTOU replacement symlinks and regular files at final fd-pinned rmdir and preserves nested symlinks",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -3062,6 +3062,199 @@ describe("AntigravityCompactionReader", () => {
         // Nested symlink and its target remain completely intact.
         assert.isTrue(NodeFS.lstatSync(nestedSymlinkPath).isSymbolicLink());
         assert.equal(NodeFS.readFileSync(nestedSentinel, "utf8"), "intact");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "fails closed with zero path-based fallback when /proc/self/fd pinning is unavailable",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-failclosed-",
+        });
+        const deadPid = 999_993;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        const staleDir = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-failclosed01`);
+        const nestedFile = NodePath.join(staleDir, "req-1", "session.db");
+        NodeFS.mkdirSync(NodePath.dirname(nestedFile), { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(nestedFile, "must-remain-intact");
+
+        // 1. /proc/self/fd unavailable on tmpDir itself -> return immediately, zero deletions.
+        const removedOnBaseFailure = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            canUseProcSelfFd: () => false,
+          }),
+        );
+        assert.deepEqual(removedOnBaseFailure, []);
+        assert.isTrue(NodeFS.existsSync(staleDir));
+        assert.equal(NodeFS.readFileSync(nestedFile, "utf8"), "must-remain-intact");
+
+        // 2. /proc/self/fd succeeds on baseDir but fails on the candidate pool dir -> skip cleanly,
+        //    zero fallback to path-based traversal or deletion.
+        let procCheckCalls = 0;
+        const removedOnDirFailure = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            canUseProcSelfFd: () => {
+              procCheckCalls += 1;
+              return procCheckCalls === 1;
+            },
+          }),
+        );
+        assert.isAtLeast(procCheckCalls, 2);
+        assert.deepEqual(removedOnDirFailure, []);
+        assert.isTrue(NodeFS.existsSync(staleDir));
+        assert.equal(NodeFS.readFileSync(nestedFile, "utf8"), "must-remain-intact");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "refuses group-writable (0o770) and world-writable (0o777) pool dirs and child subdirs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-mode-",
+        });
+        const deadPid = 999_994;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        const worldWritablePool = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-mode777`);
+        const worldWritableFile = NodePath.join(worldWritablePool, "session.db");
+        NodeFS.mkdirSync(worldWritablePool, { mode: 0o700 });
+        NodeFS.writeFileSync(worldWritableFile, "keep-777");
+        NodeFS.chmodSync(worldWritablePool, 0o777);
+        assert.notEqual(NodeFS.statSync(worldWritablePool).mode & 0o022, 0);
+
+        const groupWritablePool = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-mode770`);
+        const groupWritableFile = NodePath.join(groupWritablePool, "session.db");
+        NodeFS.mkdirSync(groupWritablePool, { mode: 0o700 });
+        NodeFS.writeFileSync(groupWritableFile, "keep-770");
+        NodeFS.chmodSync(groupWritablePool, 0o770);
+        assert.notEqual(NodeFS.statSync(groupWritablePool).mode & 0o022, 0);
+
+        const badChildPool = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-child777`);
+        const badChildSubdir = NodePath.join(badChildPool, "req-1");
+        const badChildFile = NodePath.join(badChildSubdir, "session.db");
+        NodeFS.mkdirSync(badChildSubdir, { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(badChildFile, "keep-child-777");
+        NodeFS.chmodSync(badChildSubdir, 0o777);
+        assert.notEqual(NodeFS.statSync(badChildSubdir).mode & 0o022, 0);
+
+        const cleanPrivatePool = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-mode700`);
+        NodeFS.mkdirSync(NodePath.join(cleanPrivatePool, "req-1"), {
+          recursive: true,
+          mode: 0o700,
+        });
+        NodeFS.writeFileSync(NodePath.join(cleanPrivatePool, "req-1", "session.db"), "remove-me");
+
+        try {
+          const removed = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead),
+          );
+          assert.deepEqual(removed, [cleanPrivatePool]);
+          assert.isFalse(NodeFS.existsSync(cleanPrivatePool));
+
+          assert.isTrue(NodeFS.existsSync(worldWritablePool));
+          assert.equal(NodeFS.readFileSync(worldWritableFile, "utf8"), "keep-777");
+
+          assert.isTrue(NodeFS.existsSync(groupWritablePool));
+          assert.equal(NodeFS.readFileSync(groupWritableFile, "utf8"), "keep-770");
+
+          assert.isTrue(NodeFS.existsSync(badChildPool));
+          assert.isTrue(NodeFS.existsSync(badChildSubdir));
+          assert.equal(NodeFS.readFileSync(badChildFile, "utf8"), "keep-child-777");
+        } finally {
+          for (const dir of [worldWritablePool, groupWritablePool, badChildSubdir]) {
+            if (NodeFS.existsSync(dir)) {
+              NodeFS.chmodSync(dir, 0o700);
+            }
+          }
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "enforces strict maxDirs, maxEntries, and budgetMs sweep caps cleanly without throwing",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const deadPid = 999_995;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        // 1. maxDirs cap: 5 empty stale pool dirs with maxDirs=2 removes exactly 2 and leaves 3.
+        const maxDirsBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-maxdirs-",
+        });
+        const maxDirsPools = Array.from({ length: 5 }, (_, idx) => {
+          const dir = NodePath.join(maxDirsBase, `t3-ag-wal-pool-${deadPid}-dir${idx}`);
+          NodeFS.mkdirSync(dir, { mode: 0o700 });
+          return dir;
+        });
+        const removedMaxDirs = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(maxDirsBase, alwaysDead, {
+            maxDirs: 2,
+          }),
+        );
+        assert.equal(removedMaxDirs.length, 2);
+        const remainingMaxDirs = maxDirsPools.filter((dir) => NodeFS.existsSync(dir));
+        assert.equal(remainingMaxDirs.length, 3);
+
+        // 2. maxEntries cap: 1 stale pool dir containing 6 files with maxEntries=3 stops early
+        //    after visiting at most 3 entries (1 pool dir + 2 files), leaving >= 4 files and the dir intact.
+        const maxEntriesBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-maxentries-",
+        });
+        const heavyPool = NodePath.join(maxEntriesBase, `t3-ag-wal-pool-${deadPid}-heavy`);
+        NodeFS.mkdirSync(heavyPool, { mode: 0o700 });
+        const heavyFiles = Array.from({ length: 6 }, (_, idx) => {
+          const filePath = NodePath.join(heavyPool, `file-${idx}.db`);
+          NodeFS.writeFileSync(filePath, `payload-${idx}`);
+          return filePath;
+        });
+        const removedMaxEntries = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(maxEntriesBase, alwaysDead, {
+            maxEntries: 3,
+          }),
+        );
+        assert.deepEqual(removedMaxEntries, []);
+        assert.isTrue(NodeFS.existsSync(heavyPool));
+        const remainingHeavyFiles = heavyFiles.filter((filePath) => NodeFS.existsSync(filePath));
+        assert.equal(remainingHeavyFiles.length, 4);
+
+        // 3. budgetMs cap:
+        //    a) budgetMs=0 exits immediately with zero removals.
+        const budgetBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-budget-",
+        });
+        const budgetPools = Array.from({ length: 4 }, (_, idx) => {
+          const dir = NodePath.join(budgetBase, `t3-ag-wal-pool-${deadPid}-budget${idx}`);
+          NodeFS.mkdirSync(dir, { mode: 0o700 });
+          return dir;
+        });
+        const removedZeroBudget = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(budgetBase, alwaysDead, {
+            budgetMs: 0,
+          }),
+        );
+        assert.deepEqual(removedZeroBudget, []);
+        assert.equal(budgetPools.filter((dir) => NodeFS.existsSync(dir)).length, 4);
+
+        //    b) Deterministic clock advancing past budgetMs after the 1st pool dir stops cleanly
+        //       with exactly 1 removal and 3 remaining dirs intact.
+        let fakeNowMs = 0;
+        const removedTimedBudget = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(budgetBase, alwaysDead, {
+            budgetMs: 10,
+            nowMs: () => fakeNowMs,
+            beforeFinalRmdir: () => {
+              fakeNowMs = 25;
+            },
+          }),
+        );
+        assert.equal(removedTimedBudget.length, 1);
+        assert.equal(budgetPools.filter((dir) => NodeFS.existsSync(dir)).length, 3);
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });

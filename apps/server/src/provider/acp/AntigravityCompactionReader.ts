@@ -777,6 +777,9 @@ const terminationDrainWaiters = new Set<() => void>();
 const trackedSnapshotDirs = new Set<string>();
 const STALE_POOL_SNAPSHOT_DIR_PATTERN = /^t3-ag-wal-pool-([1-9]\d*)-.+$/;
 const MAX_STALE_POOL_SWEEP_DEPTH = 2;
+const MAX_STALE_POOL_SWEEP_DIRS = 64;
+const MAX_STALE_POOL_SWEEP_ENTRIES = 512;
+const MAX_STALE_POOL_SWEEP_BUDGET_MS = 100;
 let poolSnapshotRoot: string | null = null;
 let nextWorkerRequestId = 1;
 let processExitCleanupInstalled = false;
@@ -788,80 +791,109 @@ function getErrnoCode(error: unknown): unknown {
     : undefined;
 }
 
-function isOwnedByCurrentUid(stat: NodeFS.Stats): boolean {
-  return typeof process.getuid !== "function" || stat.uid === process.getuid();
+function isOwnerOnlyWritable(stat: NodeFS.Stats): boolean {
+  return (stat.mode & 0o022) === 0;
 }
 
-function isSameDirectoryInode(dirPath: string, expected: NodeFS.Stats): boolean {
+async function canUseProcSelfFdDir(fd: number, fdStat: NodeFS.Stats): Promise<boolean> {
   try {
-    const current = NodeFS.lstatSync(dirPath);
-    return (
-      !current.isSymbolicLink() &&
-      current.isDirectory() &&
-      current.dev === expected.dev &&
-      current.ino === expected.ino
-    );
-  } catch {
-    return false;
-  }
-}
-
-function canUseProcSelfFdDir(procDirPath: string, fdStat: NodeFS.Stats): boolean {
-  try {
-    const procStat = NodeFS.statSync(procDirPath);
+    const procStat = await NodeFSP.stat(`/proc/self/fd/${fd}`);
     return procStat.isDirectory() && procStat.dev === fdStat.dev && procStat.ino === fdStat.ino;
   } catch {
     return false;
   }
 }
 
-/**
- * Directory-only cleanup via `O_DIRECTORY | O_NOFOLLOW`, fd-pinned child removal,
- * and kernel-atomic `rmdirSync` (never `rmSync`).
- */
-function removeOwnedDirectoryTreeOnly(
-  dirPath: string,
-  depth: number,
-  beforeFinalRmdir?: (dirPath: string) => void,
-): boolean {
-  if (depth > MAX_STALE_POOL_SWEEP_DEPTH) {
-    return false;
-  }
-  const oDirectory = NodeFS.constants.O_DIRECTORY;
-  const oNoFollow = NodeFS.constants.O_NOFOLLOW;
-  if (typeof oDirectory !== "number" || typeof oNoFollow !== "number") {
-    return false;
-  }
+interface StalePoolSweepContext {
+  readonly currentUid: number;
+  readonly oDirectory: number;
+  readonly oNoFollow: number;
+  readonly canUseProcSelfFd: (fd: number, fdStat: NodeFS.Stats) => boolean | Promise<boolean>;
+  readonly beforeFinalRmdir?: (dirPath: string) => void | Promise<void>;
+  readonly maxDepth: number;
+  readonly maxDirs: number;
+  readonly maxEntries: number;
+  readonly deadlineMs: number;
+  readonly nowMs: () => number;
+  dirsVisited: number;
+  entriesVisited: number;
+  exhausted: boolean;
+}
 
-  let dirFd: number | null = null;
+function isSweepBudgetExhausted(ctx: StalePoolSweepContext): boolean {
+  if (ctx.exhausted) {
+    return true;
+  }
+  if (ctx.nowMs() >= ctx.deadlineMs) {
+    ctx.exhausted = true;
+    return true;
+  }
+  return false;
+}
+
+function isSafeSingleEntryName(name: string): boolean {
+  return (
+    name.length > 0 && name !== "." && name !== ".." && !name.includes("/") && !name.includes("\\")
+  );
+}
+
+/**
+ * Fail-closed `/proc/self/fd`-pinned async directory cleanup (`O_DIRECTORY | O_NOFOLLOW`,
+ * owner-UID + `(mode & 0o022) === 0`, zero mutable-path fallback, `rmdir`-only removal).
+ */
+async function removeOwnedDirectoryTreeOnly(
+  parentFd: number,
+  entryName: string,
+  logicalPath: string,
+  depth: number,
+  ctx: StalePoolSweepContext,
+): Promise<boolean> {
+  if (!isSafeSingleEntryName(entryName) || depth > ctx.maxDepth) {
+    return false;
+  }
+  if (isSweepBudgetExhausted(ctx) || ctx.dirsVisited >= ctx.maxDirs) {
+    ctx.exhausted = true;
+    return false;
+  }
+  ctx.dirsVisited += 1;
+
+  const entryProcPath = `/proc/self/fd/${parentFd}/${entryName}`;
+  let dirHandle: NodeFSP.FileHandle | null = null;
   let allChildrenCleared = true;
   try {
-    dirFd = NodeFS.openSync(dirPath, NodeFS.constants.O_RDONLY | oDirectory | oNoFollow);
-    const fdStat = NodeFS.fstatSync(dirFd);
-    if (!fdStat.isDirectory() || !isOwnedByCurrentUid(fdStat)) {
+    dirHandle = await NodeFSP.open(
+      entryProcPath,
+      NodeFS.constants.O_RDONLY | ctx.oDirectory | ctx.oNoFollow,
+    );
+    const dirStat = await dirHandle.stat();
+    if (
+      !dirStat.isDirectory() ||
+      dirStat.uid !== ctx.currentUid ||
+      !isOwnerOnlyWritable(dirStat) ||
+      !(await ctx.canUseProcSelfFd(dirHandle.fd, dirStat))
+    ) {
       return false;
     }
 
-    const procDirPath = `/proc/self/fd/${dirFd}`;
-    const useProcFd = canUseProcSelfFdDir(procDirPath, fdStat);
-    const workDir = useProcFd ? procDirPath : dirPath;
-    if (!useProcFd && !isSameDirectoryInode(dirPath, fdStat)) {
-      return false;
-    }
+    const dirProcPath = `/proc/self/fd/${dirHandle.fd}`;
+    const childNames = await NodeFSP.readdir(dirProcPath);
+    for (const childName of childNames) {
+      if (isSweepBudgetExhausted(ctx) || ctx.entriesVisited >= ctx.maxEntries) {
+        ctx.exhausted = true;
+        allChildrenCleared = false;
+        break;
+      }
+      ctx.entriesVisited += 1;
 
-    const childNames = NodeFS.readdirSync(workDir);
-    for (const name of childNames) {
-      if (name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
+      if (!isSafeSingleEntryName(childName)) {
         allChildrenCleared = false;
         continue;
       }
-      if (!useProcFd && !isSameDirectoryInode(dirPath, fdStat)) {
-        return false;
-      }
-      const entryPath = useProcFd ? `${workDir}/${name}` : NodePath.join(dirPath, name);
-      let entryStat: NodeFS.Stats;
+
+      const childProcPath = `${dirProcPath}/${childName}`;
+      let childStat: NodeFS.Stats;
       try {
-        entryStat = NodeFS.lstatSync(entryPath);
+        childStat = await NodeFSP.lstat(childProcPath);
       } catch (error) {
         if (getErrnoCode(error) !== "ENOENT") {
           allChildrenCleared = false;
@@ -869,33 +901,40 @@ function removeOwnedDirectoryTreeOnly(
         continue;
       }
 
-      if (entryStat.isSymbolicLink()) {
+      if (childStat.isSymbolicLink()) {
         // Never follow or unlink symlinks inside a candidate directory.
         allChildrenCleared = false;
         continue;
       }
 
-      if (entryStat.isDirectory()) {
-        if (depth >= MAX_STALE_POOL_SWEEP_DEPTH) {
+      if (childStat.isDirectory()) {
+        if (depth >= ctx.maxDepth) {
           allChildrenCleared = false;
           continue;
         }
-        if (!removeOwnedDirectoryTreeOnly(entryPath, depth + 1)) {
+        const childCleared = await removeOwnedDirectoryTreeOnly(
+          dirHandle.fd,
+          childName,
+          NodePath.join(logicalPath, childName),
+          depth + 1,
+          ctx,
+        );
+        if (!childCleared) {
           allChildrenCleared = false;
+        }
+        if (ctx.exhausted) {
+          break;
         }
         continue;
       }
 
-      if (entryStat.isFile()) {
-        if (!isOwnedByCurrentUid(entryStat)) {
+      if (childStat.isFile()) {
+        if (childStat.uid !== ctx.currentUid) {
           allChildrenCleared = false;
           continue;
         }
-        if (!useProcFd && !isSameDirectoryInode(dirPath, fdStat)) {
-          return false;
-        }
         try {
-          NodeFS.unlinkSync(entryPath);
+          await NodeFSP.unlink(childProcPath);
         } catch (error) {
           if (getErrnoCode(error) !== "ENOENT") {
             allChildrenCleared = false;
@@ -910,26 +949,26 @@ function removeOwnedDirectoryTreeOnly(
   } catch {
     return false;
   } finally {
-    if (dirFd !== null) {
+    if (dirHandle !== null) {
       try {
-        NodeFS.closeSync(dirFd);
+        await dirHandle.close();
       } catch {
         // ignore close failure
       }
     }
   }
 
-  if (!allChildrenCleared) {
+  if (!allChildrenCleared || ctx.exhausted) {
     return false;
   }
-  if (depth === 0 && beforeFinalRmdir !== undefined) {
-    beforeFinalRmdir(dirPath);
+  if (depth === 0 && ctx.beforeFinalRmdir !== undefined) {
+    await ctx.beforeFinalRmdir(logicalPath);
   }
   try {
-    NodeFS.rmdirSync(dirPath);
+    await NodeFSP.rmdir(entryProcPath);
     return true;
   } catch {
-    // Kernel rmdir(2) atomically refuses replacement symlinks/files with ENOTDIR.
+    // Gracefully ignore ENOTDIR/ENOENT/ENOTEMPTY/ELOOP/EPERM/EACCES on kernel rmdir(2).
     return false;
   }
 }
@@ -950,40 +989,109 @@ export async function sweepStaleAntigravityCompactionSnapshotDirs(
   baseDir: string = NodeOS.tmpdir(),
   isPidDead: (pid: number) => boolean = isPidDeadEsrch,
   options?: {
-    readonly beforeFinalRmdir?: (dirPath: string) => void;
+    readonly beforeFinalRmdir?: (dirPath: string) => void | Promise<void>;
+    readonly canUseProcSelfFd?: (fd: number, fdStat: NodeFS.Stats) => boolean | Promise<boolean>;
+    readonly maxDepth?: number;
+    readonly maxDirs?: number;
+    readonly maxEntries?: number;
+    readonly budgetMs?: number;
+    readonly nowMs?: () => number;
   },
 ): Promise<ReadonlyArray<string>> {
   const removed: Array<string> = [];
-  let entries: ReadonlyArray<string>;
-  try {
-    entries = await NodeFSP.readdir(baseDir);
-  } catch {
+  const oDirectory = NodeFS.constants.O_DIRECTORY;
+  const oNoFollow = NodeFS.constants.O_NOFOLLOW;
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (typeof oDirectory !== "number" || typeof oNoFollow !== "number" || currentUid === null) {
     return removed;
   }
 
-  for (const entry of entries) {
-    const match = STALE_POOL_SNAPSHOT_DIR_PATTERN.exec(entry);
-    if (match === null) {
-      continue;
+  const maxDepth = Math.max(0, options?.maxDepth ?? MAX_STALE_POOL_SWEEP_DEPTH);
+  const maxDirs = Math.max(0, options?.maxDirs ?? MAX_STALE_POOL_SWEEP_DIRS);
+  const maxEntries = Math.max(0, options?.maxEntries ?? MAX_STALE_POOL_SWEEP_ENTRIES);
+  const budgetMs = Math.max(0, options?.budgetMs ?? MAX_STALE_POOL_SWEEP_BUDGET_MS);
+  const nowMs = options?.nowMs ?? (() => performance.now());
+  const canUseProcSelfFd = options?.canUseProcSelfFd ?? canUseProcSelfFdDir;
+
+  if (maxDirs === 0 || maxEntries === 0 || budgetMs === 0) {
+    return removed;
+  }
+
+  const ctx: StalePoolSweepContext = {
+    currentUid,
+    oDirectory,
+    oNoFollow,
+    canUseProcSelfFd,
+    ...(options?.beforeFinalRmdir !== undefined
+      ? { beforeFinalRmdir: options.beforeFinalRmdir }
+      : {}),
+    maxDepth,
+    maxDirs,
+    maxEntries,
+    deadlineMs: nowMs() + budgetMs,
+    nowMs,
+    dirsVisited: 0,
+    entriesVisited: 0,
+    exhausted: false,
+  };
+
+  let tmpHandle: NodeFSP.FileHandle | null = null;
+  try {
+    tmpHandle = await NodeFSP.open(baseDir, NodeFS.constants.O_RDONLY | oDirectory | oNoFollow);
+    const tmpStat = await tmpHandle.stat();
+    if (!tmpStat.isDirectory() || !(await canUseProcSelfFd(tmpHandle.fd, tmpStat))) {
+      return removed;
     }
-    const pid = Number(match[1]);
-    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) {
-      continue;
+
+    const entries = await NodeFSP.readdir(`/proc/self/fd/${tmpHandle.fd}`);
+    for (const entry of entries) {
+      const match = STALE_POOL_SNAPSHOT_DIR_PATTERN.exec(entry);
+      if (match === null || !isSafeSingleEntryName(entry)) {
+        continue;
+      }
+      if (
+        isSweepBudgetExhausted(ctx) ||
+        ctx.dirsVisited >= ctx.maxDirs ||
+        ctx.entriesVisited >= ctx.maxEntries
+      ) {
+        ctx.exhausted = true;
+        break;
+      }
+      const pid = Number(match[1]);
+      if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) {
+        continue;
+      }
+      let dead = false;
+      try {
+        dead = isPidDead(pid);
+      } catch {
+        dead = false;
+      }
+      if (!dead) {
+        continue;
+      }
+
+      ctx.entriesVisited += 1;
+      const candidatePath = NodePath.join(baseDir, entry);
+      if (await removeOwnedDirectoryTreeOnly(tmpHandle.fd, entry, candidatePath, 0, ctx)) {
+        removed.push(candidatePath);
+      }
+      if (ctx.exhausted) {
+        break;
+      }
     }
-    let dead = false;
-    try {
-      dead = isPidDead(pid);
-    } catch {
-      dead = false;
-    }
-    if (!dead) {
-      continue;
-    }
-    const candidatePath = NodePath.join(baseDir, entry);
-    if (removeOwnedDirectoryTreeOnly(candidatePath, 0, options?.beforeFinalRmdir)) {
-      removed.push(candidatePath);
+  } catch {
+    return removed;
+  } finally {
+    if (tmpHandle !== null) {
+      try {
+        await tmpHandle.close();
+      } catch {
+        // ignore close failure
+      }
     }
   }
+
   return removed;
 }
 
