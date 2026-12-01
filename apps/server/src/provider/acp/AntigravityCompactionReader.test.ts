@@ -4041,4 +4041,296 @@ describe("AntigravityCompactionReader", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
+
+  it.effect(
+    "stops all further Phase 2 deletions across later pools on non-ENOENT reopen/stat errors or mode changes while allowing benign ENOENT",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const deadPid = 999_989;
+        const alwaysDead = (pid: number) => pid === deadPid;
+        const statKey = (stat: NodeFS.Stats) => `${stat.dev}:${stat.ino}`;
+
+        const createTwoPoolFixture = (prefix: string) =>
+          Effect.gen(function* () {
+            const baseDir = yield* fs.makeTempDirectoryScoped({ prefix });
+            const poolAlpha = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-alpha`);
+            const poolBeta = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-beta`);
+            for (const pool of [poolAlpha, poolBeta]) {
+              NodeFS.mkdirSync(NodePath.join(pool, "req-1"), { recursive: true, mode: 0o700 });
+              NodeFS.writeFileSync(NodePath.join(pool, "sibling.txt"), "original-sibling");
+              NodeFS.writeFileSync(NodePath.join(pool, "req-1", "session.db"), "original-nested");
+            }
+            const poolByKey = new Map<string, string>([
+              [statKey(NodeFS.statSync(poolAlpha)), poolAlpha],
+              [statKey(NodeFS.statSync(poolBeta)), poolBeta],
+            ]);
+            return { baseDir, poolAlpha, poolBeta, poolByKey };
+          });
+
+        const assertBothPoolsIntact = (poolAlpha: string, poolBeta: string) => {
+          for (const pool of [poolAlpha, poolBeta]) {
+            assert.equal(
+              NodeFS.readFileSync(NodePath.join(pool, "sibling.txt"), "utf8"),
+              "original-sibling",
+            );
+            assert.equal(
+              NodeFS.readFileSync(NodePath.join(pool, "req-1", "session.db"), "utf8"),
+              "original-nested",
+            );
+          }
+        };
+
+        const origOpen = NodeFS.promises.open.bind(NodeFS.promises);
+        const openSpy = vi.spyOn(NodeFS.promises, "open");
+        const unlinkSpy = vi.spyOn(NodeFS.promises, "unlink");
+        const rmdirSpy = vi.spyOn(NodeFS.promises, "rmdir");
+
+        try {
+          // Case A & B: EACCES and EPERM on the first Phase 2 reopen MUST abort the sweep with
+          //             0 unlink and 0 rmdir across BOTH Pool 1 and Pool 2.
+          for (const errorCode of ["EACCES", "EPERM"] as const) {
+            unlinkSpy.mockClear();
+            rmdirSpy.mockClear();
+            const { baseDir, poolAlpha, poolBeta } = yield* createTwoPoolFixture(
+              `t3-ag-stale-sweep-phase2-${errorCode.toLowerCase()}-`,
+            );
+
+            let inPhase2 = false;
+            let injected = false;
+            openSpy.mockImplementation(((pathArg, flags, mode) => {
+              if (inPhase2 && !injected && String(pathArg).startsWith("/proc/self/fd/")) {
+                injected = true;
+                return Promise.reject(
+                  Object.assign(
+                    new Error(
+                      `${errorCode}: injected Phase 2 reopen error for '${String(pathArg)}'`,
+                    ),
+                    { code: errorCode },
+                  ),
+                );
+              }
+              return origOpen(pathArg, flags, mode);
+            }) as typeof NodeFS.promises.open);
+
+            const removed = yield* Effect.promise(() =>
+              sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+                beforePhase2: () => {
+                  inPhase2 = true;
+                },
+              }),
+            );
+
+            assert.isTrue(injected, `expected ${errorCode} injection on first Phase 2 reopen`);
+            assert.deepEqual(removed, []);
+            assert.equal(unlinkSpy.mock.calls.length, 0);
+            assert.equal(rmdirSpy.mock.calls.length, 0);
+            assertBothPoolsIntact(poolAlpha, poolBeta);
+          }
+
+          // Case B2: Nested subdirectory EACCES on Phase 2 reopen MUST abort the sweep with 0
+          //          unlink and 0 rmdir on Pool 1's sibling files AND subsequent Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureB2 = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-nested-eacces-");
+          let inPhase2B2 = false;
+          let injectedNestedEacces = false;
+          openSpy.mockImplementation(((pathArg, flags, mode) => {
+            if (inPhase2B2 && !injectedNestedEacces && String(pathArg).endsWith("/req-1")) {
+              injectedNestedEacces = true;
+              return Promise.reject(
+                Object.assign(
+                  new Error(
+                    `EACCES: injected nested Phase 2 reopen error for '${String(pathArg)}'`,
+                  ),
+                  { code: "EACCES" },
+                ),
+              );
+            }
+            return origOpen(pathArg, flags, mode);
+          }) as typeof NodeFS.promises.open);
+
+          const removedB2 = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(fixtureB2.baseDir, alwaysDead, {
+              beforePhase2: () => {
+                inPhase2B2 = true;
+              },
+            }),
+          );
+          assert.isTrue(injectedNestedEacces);
+          assert.deepEqual(removedB2, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assertBothPoolsIntact(fixtureB2.poolAlpha, fixtureB2.poolBeta);
+
+          // Case C: dirHandle.stat({ bigint: true }) throwing on Phase 2 reopen MUST close the
+          //         handle in finally and abort all further deletions across Pool 1 and Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureC = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-stat-err-");
+          let inPhase2C = false;
+          let injectedStatErr = false;
+          let handleClosedC = false;
+          openSpy.mockImplementation((async (pathArg, flags, mode) => {
+            const handle = await origOpen(pathArg, flags, mode);
+            if (inPhase2C && !injectedStatErr && String(pathArg).startsWith("/proc/self/fd/")) {
+              injectedStatErr = true;
+              const origClose = handle.close.bind(handle);
+              handle.close = async () => {
+                handleClosedC = true;
+                return origClose();
+              };
+              handle.stat = (() =>
+                Promise.reject(
+                  Object.assign(new Error("EIO: injected Phase 2 stat error"), { code: "EIO" }),
+                )) as typeof handle.stat;
+            }
+            return handle;
+          }) as typeof NodeFS.promises.open);
+
+          const removedC = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(fixtureC.baseDir, alwaysDead, {
+              beforePhase2: () => {
+                inPhase2C = true;
+              },
+            }),
+          );
+          assert.isTrue(injectedStatErr);
+          assert.isTrue(handleClosedC);
+          assert.deepEqual(removedC, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assertBothPoolsIntact(fixtureC.poolAlpha, fixtureC.poolBeta);
+
+          // Case C2: Owner UID mismatch on Phase 2 reopen MUST close the handle in finally and
+          //          abort all further deletions across Pool 1 and Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureC2 = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-uid-mismatch-");
+          let inPhase2C2 = false;
+          let injectedUidMismatch = false;
+          let handleClosedC2 = false;
+          openSpy.mockImplementation((async (pathArg, flags, mode) => {
+            const handle = await origOpen(pathArg, flags, mode);
+            if (
+              inPhase2C2 &&
+              !injectedUidMismatch &&
+              String(pathArg).startsWith("/proc/self/fd/")
+            ) {
+              injectedUidMismatch = true;
+              const origClose = handle.close.bind(handle);
+              const origStat = handle.stat.bind(handle);
+              handle.close = async () => {
+                handleClosedC2 = true;
+                return origClose();
+              };
+              handle.stat = (async (opts?: NodeFS.StatOptions) => {
+                const realStat = await origStat(opts as { bigint: true });
+                return new Proxy(realStat, {
+                  get(target, prop, receiver) {
+                    if (prop === "uid") {
+                      return typeof target.uid === "bigint" ? target.uid + 1n : target.uid + 1;
+                    }
+                    const value = Reflect.get(target, prop, receiver);
+                    return typeof value === "function" ? value.bind(target) : value;
+                  },
+                });
+              }) as typeof handle.stat;
+            }
+            return handle;
+          }) as typeof NodeFS.promises.open);
+
+          const removedC2 = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(fixtureC2.baseDir, alwaysDead, {
+              beforePhase2: () => {
+                inPhase2C2 = true;
+              },
+            }),
+          );
+          assert.isTrue(injectedUidMismatch);
+          assert.isTrue(handleClosedC2);
+          assert.deepEqual(removedC2, []);
+          assert.equal(unlinkSpy.mock.calls.length, 0);
+          assert.equal(rmdirSpy.mock.calls.length, 0);
+          assertBothPoolsIntact(fixtureC2.poolAlpha, fixtureC2.poolBeta);
+
+          // Restore openSpy for real kernel tests below.
+          openSpy.mockImplementation(((pathArg, flags, mode) =>
+            origOpen(pathArg, flags, mode)) as typeof NodeFS.promises.open);
+
+          // Case D: Mode change (chmod 0o777) on Pool 1 between Phase 1 and Phase 2 MUST abort
+          //         all further deletions across BOTH Pool 1 and Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureD = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-chmod-");
+          let firstPoolPathD: string | null = null;
+          let chmodAppliedD = false;
+          try {
+            const removedD = yield* Effect.promise(() =>
+              sweepStaleAntigravityCompactionSnapshotDirs(fixtureD.baseDir, alwaysDead, {
+                canUseProcSelfFd: (_fd, fdStat) => {
+                  const matched = fixtureD.poolByKey.get(statKey(fdStat));
+                  if (matched !== undefined && firstPoolPathD === null) {
+                    firstPoolPathD = matched;
+                  }
+                  return true;
+                },
+                beforePhase2: () => {
+                  assert.isNotNull(firstPoolPathD);
+                  NodeFS.chmodSync(firstPoolPathD, 0o777);
+                  assert.notEqual(NodeFS.statSync(firstPoolPathD).mode & 0o022, 0);
+                  chmodAppliedD = true;
+                },
+              }),
+            );
+            assert.isTrue(chmodAppliedD);
+            assert.deepEqual(removedD, []);
+            assert.equal(unlinkSpy.mock.calls.length, 0);
+            assert.equal(rmdirSpy.mock.calls.length, 0);
+            assertBothPoolsIntact(fixtureD.poolAlpha, fixtureD.poolBeta);
+          } finally {
+            if (firstPoolPathD !== null && NodeFS.existsSync(firstPoolPathD)) {
+              NodeFS.chmodSync(firstPoolPathD, 0o700);
+            }
+          }
+
+          // Case E: Benign ENOENT on Pool 1 Phase 2 reopen (Pool 1 already vanished) skips only
+          //         Pool 1 and still cleans verified Pool 2.
+          unlinkSpy.mockClear();
+          rmdirSpy.mockClear();
+          const fixtureE = yield* createTwoPoolFixture("t3-ag-stale-sweep-phase2-enoent-");
+          let firstPoolPathE: string | null = null;
+          let removedFirstPoolE = false;
+          const removedE = yield* Effect.promise(() =>
+            sweepStaleAntigravityCompactionSnapshotDirs(fixtureE.baseDir, alwaysDead, {
+              canUseProcSelfFd: (_fd, fdStat) => {
+                const matched = fixtureE.poolByKey.get(statKey(fdStat));
+                if (matched !== undefined && firstPoolPathE === null) {
+                  firstPoolPathE = matched;
+                }
+                return true;
+              },
+              beforePhase2: () => {
+                assert.isNotNull(firstPoolPathE);
+                NodeFS.rmSync(firstPoolPathE, { recursive: true, force: true });
+                removedFirstPoolE = true;
+              },
+            }),
+          );
+          assert.isTrue(removedFirstPoolE);
+          assert.isNotNull(firstPoolPathE);
+          const secondPoolPathE =
+            firstPoolPathE === fixtureE.poolAlpha ? fixtureE.poolBeta : fixtureE.poolAlpha;
+          assert.deepEqual(removedE, [secondPoolPathE]);
+          assert.isFalse(NodeFS.existsSync(firstPoolPathE));
+          assert.isFalse(NodeFS.existsSync(secondPoolPathE));
+          assert.equal(unlinkSpy.mock.calls.length, 2);
+          assert.equal(rmdirSpy.mock.calls.length, 2);
+        } finally {
+          openSpy.mockRestore();
+          unlinkSpy.mockRestore();
+          rmdirSpy.mockRestore();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
 });

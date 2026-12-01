@@ -1083,10 +1083,8 @@ async function preVerifyOwnedDirectoryTree(
 }
 
 /**
- * Phase 2 `/proc/self/fd`-pinned deletion (`O_DIRECTORY | O_NOFOLLOW`, owner-UID, `rmdir`-only).
- * Pins Phase 1 `(dev, ino)` directory identity on reopen (stopping all further deletions on
- * mismatch), re-checks `/proc/self/fd` identity, and runs synchronous `isSweepStopped(ctx)` right
- * before every `unlink`/`rmdir`.
+ * Phase 2 `/proc/self/fd`-pinned deletion: aborts all further deletions on any non-`ENOENT` reopen
+ * error, stat failure, or `(dev, ino)`/owner/mode mismatch, and checks deadline right before OS ops.
  */
 async function deleteVerifiedOwnedDirectoryTree(
   parentHandle: NodeFSP.FileHandle,
@@ -1107,8 +1105,7 @@ async function deleteVerifiedOwnedDirectoryTree(
         NodeFS.constants.O_RDONLY | ctx.oDirectory | ctx.oNoFollow,
       );
     } catch (error) {
-      const code = getErrnoCode(error);
-      if (code === "ELOOP" || code === "ENOTDIR") {
+      if (getErrnoCode(error) !== "ENOENT") {
         ctx.identityMismatchAborted = true;
       }
       return false;
@@ -1116,16 +1113,21 @@ async function deleteVerifiedOwnedDirectoryTree(
     if (isSweepStopped(ctx)) {
       return false;
     }
-    const dirStat = await dirHandle.stat({ bigint: true });
-    if (dirStat.dev !== plan.dev || dirStat.ino !== plan.ino) {
+    let dirStat: NodeFS.BigIntStats;
+    try {
+      dirStat = await dirHandle.stat({ bigint: true });
+    } catch {
       ctx.identityMismatchAborted = true;
       return false;
     }
     if (
       !dirStat.isDirectory() ||
       dirStat.uid !== ctx.currentUidBigInt ||
-      !isOwnerOnlyWritable(dirStat)
+      !isOwnerOnlyWritable(dirStat) ||
+      dirStat.dev !== plan.dev ||
+      dirStat.ino !== plan.ino
     ) {
+      ctx.identityMismatchAborted = true;
       return false;
     }
     if (!(await verifyProcSelfFdDir(dirHandle, dirStat, ctx))) {
@@ -1417,10 +1419,9 @@ export async function sweepStaleAntigravityCompactionSnapshotDirs(
       }
     }
 
-    // Phase 2: Delete only fully-pre-verified pools while within budget, Phase 1 (dev, ino)
-    // directory identity matches on reopen, and /proc/self/fd identity remains valid. Each
-    // unlink/rmdir re-verifies identity and runs a synchronous deadline check immediately
-    // before issuing the OS call.
+    // Phase 2: Delete fully-pre-verified pools while within budget; any non-ENOENT reopen error,
+    // stat failure, or (dev, ino)/owner/mode/proc-fd mismatch aborts all further deletions. Each
+    // unlink/rmdir runs a synchronous deadline check immediately before the OS call.
     for (const poolPlan of verifiedPools) {
       if (isSweepStopped(ctx)) {
         break;
