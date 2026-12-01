@@ -1039,6 +1039,15 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
 );
 export type OrchestrationV2PendingBackgroundTask = typeof OrchestrationV2PendingBackgroundTask.Type;
 
+export const OrchestrationV2AntigravityCompactionCursor = Schema.Struct({
+  lastTerminalStepIndex: Schema.Int,
+  coverageState: Schema.Literals(["verified", "unknown"]),
+  lastCheckedAt: IsoDateTime,
+  reason: Schema.optional(Schema.String),
+});
+export type OrchestrationV2AntigravityCompactionCursor =
+  typeof OrchestrationV2AntigravityCompactionCursor.Type;
+
 export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   modelSelection: Schema.optional(ModelSelection),
   title: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -1048,6 +1057,7 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   claudeAttachmentBudget: Schema.optional(
     Schema.Struct({ bytesUsed: NonNegativeInt, pagesUsed: NonNegativeInt }),
   ),
+  antigravityCompactionCursor: Schema.optional(OrchestrationV2AntigravityCompactionCursor),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;

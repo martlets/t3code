@@ -34,6 +34,8 @@ import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import * as Option from "effect/Option";
+import * as AntigravityCompactionReconciler from "./orchestration-v2/AntigravityCompactionReconciler.ts";
 import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
@@ -445,6 +447,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const keybindings = yield* Keybindings.Keybindings;
   const legacyV1ThreadImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const providerRuntimeRecovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+  const antigravityCompactionReconciler = yield* Effect.serviceOption(
+    AntigravityCompactionReconciler.AntigravityCompactionReconcilerService,
+  );
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
@@ -563,6 +568,27 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       ).pipe(Effect.map((targets): AutoBootstrapWelcomeTargets => targets)),
     });
     yield* Effect.logInfo("V2 orchestration recovery completed", recovery);
+    if (Option.isSome(antigravityCompactionReconciler)) {
+      yield* runStartupPhase(
+        "orchestration-v2.antigravity-compactions.reconcile",
+        antigravityCompactionReconciler.value
+          .reconcilePersisted({ stateDir: serverConfig.stateDir })
+          .pipe(
+            Effect.tap((summary) =>
+              summary.scannedThreads === 0
+                ? Effect.void
+                : Effect.logInfo("Reconciled Antigravity native compactions on startup", summary),
+            ),
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning("Failed to reconcile Antigravity native compactions on startup", {
+                  cause: Cause.pretty(cause),
+                }),
+            ),
+          ),
+      );
+    }
     // Runs after activation: the status check fetches every enabled project's
     // remote, and awaiting it here held command readiness for that long.
     yield* runStartupPhase(

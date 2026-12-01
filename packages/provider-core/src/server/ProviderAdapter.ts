@@ -606,6 +606,12 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly compactThread?: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** Passive reconciliation for provider-native automatic compactions without starting a turn. */
+  readonly reconcileNativeCompactions?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly rootNodeId: NodeId;
+    readonly startingOrdinal?: number;
+  }) => Effect.Effect<void>;
   readonly steerTurn: (
     input: ProviderAdapterV2SteerInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

@@ -1,3 +1,4 @@
+import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -1035,5 +1036,555 @@ describe("AntigravityAdapterV2 subagent reads", () => {
       assert.deepEqual(read("call_denied"), failed);
       assert.deepEqual(read("call_unseen"), failed);
     }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+});
+
+function encodeVarintTest(value: number): Array<number> {
+  const out: Array<number> = [];
+  let n = BigInt(value);
+  while (n >= 0x80n) {
+    out.push(Number((n & 0x7fn) | 0x80n));
+    n >>= 7n;
+  }
+  out.push(Number(n));
+  return out;
+}
+
+function encodeTagLenBytesTest(field: number, payload: ReadonlyArray<number>): Array<number> {
+  return [...encodeVarintTest((field << 3) | 2), ...encodeVarintTest(payload.length), ...payload];
+}
+
+function encodeTimestampProtoTest(ms: number): Array<number> {
+  const seconds = Math.floor(ms / 1000);
+  const nanos = (ms % 1000) * 1_000_000;
+  return [
+    ...encodeVarintTest((1 << 3) | 0),
+    ...encodeVarintTest(seconds),
+    ...(nanos > 0 ? [...encodeVarintTest((2 << 3) | 0), ...encodeVarintTest(nanos)] : []),
+  ];
+}
+
+function encodeCheckpointMetadataTest(input: {
+  readonly startedMs: number;
+  readonly completedMs: number;
+  readonly uncachedInput?: number;
+  readonly cachedInput?: number;
+}): Uint8Array {
+  const bytes: Array<number> = [
+    ...encodeTagLenBytesTest(1, encodeTimestampProtoTest(input.startedMs)),
+    ...encodeTagLenBytesTest(32, encodeTimestampProtoTest(input.startedMs)),
+    ...encodeTagLenBytesTest(8, encodeTimestampProtoTest(input.completedMs)),
+  ];
+  const usage: Array<number> = [];
+  if (input.uncachedInput !== undefined) {
+    usage.push(...encodeVarintTest((2 << 3) | 0), ...encodeVarintTest(input.uncachedInput));
+  }
+  if (input.cachedInput !== undefined) {
+    usage.push(...encodeVarintTest((5 << 3) | 0), ...encodeVarintTest(input.cachedInput));
+  }
+  if (usage.length > 0) {
+    bytes.push(...encodeTagLenBytesTest(9, usage));
+  }
+  return Uint8Array.from(bytes);
+}
+
+function createSyntheticAntigravityDb(dbPath: string): NodeSqlite.DatabaseSync {
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE steps (
+      idx INTEGER PRIMARY KEY,
+      step_type INTEGER NOT NULL,
+      status INTEGER NOT NULL,
+      metadata BLOB,
+      error_details BLOB
+    );
+    CREATE INDEX idx_steps_step_type ON steps(step_type);
+  `);
+  return db;
+}
+
+describe("AntigravityAdapterV2 native compaction telemetry", () => {
+  it.effect("keeps supportsCompaction false and exposes no compactThread method", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const crypto = yield* Crypto.Crypto;
+      const pathService = yield* Path.Path;
+      const mockAgentPath = yield* pathService.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("antigravity-compaction-caps");
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) =>
+          makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1" },
+            },
+          }).pipe(Effect.provideService(Crypto.Crypto, crypto)),
+        withProcess: (_stop, task) => task,
+        // @effect-diagnostics-next-line effectSucceedWithVoid:off
+        defaultModel: Effect.succeed(undefined),
+      });
+      assert.strictEqual(flavor.supportsCompaction, false);
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId: ThreadId.make("thread-ag-caps"),
+        providerSessionId: ProviderSessionId.make("provider-session-ag-caps"),
+        modelSelection: { instanceId, model: "gemini-test-low" },
+        runtimePolicy,
+      });
+      assert.isUndefined(session.compactThread);
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.effect(
+    "emits strong root compactions on usage drop, failed turns, and idle reconcile without duplicates or subagent leakage",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const profileDirectory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-ag-compaction-profile-",
+        });
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-ag-compaction-ws-",
+        });
+        const pathService = yield* Path.Path;
+        const nativeUuid = "affd9fb3-94f8-42fd-b222-c5bb49c54bab";
+        const convDir = pathService.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(convDir, { recursive: true });
+        const db = createSyntheticAntigravityDb(pathService.join(convDir, `${nativeUuid}.db`));
+
+        const persistedItemIds = new Set<string>();
+        let promptCallCount = 0;
+        let sessionUpdateHandler:
+          | Parameters<AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]>[0]
+          | undefined;
+
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const crypto = yield* Crypto.Crypto;
+        const mockAgentPath = yield* pathService.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const makeStubRuntime = (
+          input: Parameters<Parameters<typeof makeAntigravityAdapterV2>[0]["makeRuntime"]>[0],
+        ) =>
+          makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1" },
+            },
+          }).pipe(
+            Effect.provideService(Crypto.Crypto, crypto),
+            Effect.map((runtime): RuntimeService => ({
+              ...runtime,
+              start: () =>
+                runtime.start().pipe(
+                  Effect.map((started) => ({
+                    ...started,
+                    sessionId: nativeUuid,
+                  })),
+                ),
+              loadSession: () =>
+                runtime.start().pipe(
+                  Effect.map((started) => ({
+                    ...started,
+                    sessionId: nativeUuid,
+                  })),
+                ),
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  sessionUpdateHandler = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: () =>
+                Effect.gen(function* () {
+                  promptCallCount += 1;
+                  if (promptCallCount === 1) {
+                    if (sessionUpdateHandler) {
+                      yield* sessionUpdateHandler({
+                        sessionId: nativeUuid,
+                        update: {
+                          sessionUpdate: "usage_update",
+                          used: 500_000,
+                          size: 1_000_000,
+                        } as unknown as EffectAcpSchema.SessionUpdate,
+                      });
+                    }
+                    db.prepare(
+                      "INSERT INTO steps (idx, step_type, status, metadata, error_details) VALUES (?, 23, 3, ?, NULL)",
+                    ).run(
+                      12,
+                      encodeCheckpointMetadataTest({
+                        startedMs: 1_770_000_000_000,
+                        completedMs: 1_770_000_004_000,
+                        uncachedInput: 100_000,
+                        cachedInput: 400_000,
+                      }),
+                    );
+                    if (sessionUpdateHandler) {
+                      yield* sessionUpdateHandler({
+                        sessionId: nativeUuid,
+                        update: {
+                          sessionUpdate: "usage_update",
+                          used: 120_000,
+                          size: 1_000_000,
+                        } as unknown as EffectAcpSchema.SessionUpdate,
+                      });
+                    }
+                    return { stopReason: "end_turn" } as EffectAcpSchema.PromptResponse;
+                  }
+                  db.prepare(
+                    "INSERT INTO steps (idx, step_type, status, metadata, error_details) VALUES (?, 23, 5, ?, NULL)",
+                  ).run(
+                    45,
+                    encodeCheckpointMetadataTest({
+                      startedMs: 1_770_000_100_000,
+                      completedMs: 1_770_000_105_000,
+                      uncachedInput: 60_000,
+                      cachedInput: 340_000,
+                    }),
+                  );
+                  return yield* new EffectAcpErrors.AcpRequestError({
+                    method: "session/prompt",
+                    code: -32603,
+                    errorMessage: "simulated prompt failure after checkpoint",
+                  });
+                }),
+            })),
+          );
+
+        const instanceId = ProviderInstanceId.make("antigravity-compaction-e2e");
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          profileDirectory,
+          hasPersistedTurnItem: ({ itemId }) => Effect.succeed(persistedItemIds.has(itemId)),
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: makeStubRuntime,
+          withProcess: (_stop, task) => task,
+          // @effect-diagnostics-next-line effectSucceedWithVoid:off
+          defaultModel: Effect.succeed(undefined),
+        });
+
+        const threadId = ThreadId.make("thread-ag-compaction-e2e");
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-ag-compaction-e2e"),
+          modelSelection,
+          runtimePolicy,
+        });
+        let providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const rootNode1 = NodeId.make("node-ag-compaction-1");
+        yield* session.startTurn({
+          appThread: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project-ag-compaction"),
+            title: "Antigravity compaction",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: workspace,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId,
+          runId: RunId.make("run-ag-compaction-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("attempt-ag-compaction-1"),
+          rootNodeId: rootNode1,
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg-ag-compaction-1"),
+            text: "turn 1",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+
+        const turn1Events = Array.from(
+          yield* session.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const turn1Compactions = turn1Events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.equal(turn1Compactions.length, 1);
+        const c1 = turn1Compactions[0]!;
+        assert.equal(c1.nodeId, rootNode1);
+        assert.isNull(c1.parentItemId);
+        assert.equal(c1.status, "completed");
+        assert.equal(c1.beforeTokenCount, 500_000);
+        assert.equal(c1.nativeItemRef?.nativeId, `${nativeUuid}:checkpoint:12`);
+        assert.equal(c1.nativeItemRef?.strength, "strong");
+        persistedItemIds.add(c1.id);
+
+        const cursorUpdates1 = turn1Events.flatMap((event) =>
+          event.type === "provider_thread.updated" &&
+          event.providerThread.nativeMetadata?.antigravityCompactionCursor
+            ? [event.providerThread]
+            : [],
+        );
+        assert.isAbove(cursorUpdates1.length, 0);
+        providerThread = cursorUpdates1[cursorUpdates1.length - 1]!;
+        assert.equal(
+          providerThread.nativeMetadata?.antigravityCompactionCursor?.lastTerminalStepIndex,
+          12,
+        );
+        assert.equal(
+          providerThread.nativeMetadata?.antigravityCompactionCursor?.coverageState,
+          "verified",
+        );
+
+        // Turn 2: fails after step 45 commits; finalizeTurn must still reconcile step 45!
+        const rootNode2 = NodeId.make("node-ag-compaction-2");
+        yield* session.startTurn({
+          appThread: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project-ag-compaction"),
+            title: "Antigravity compaction",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: workspace,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId,
+          runId: RunId.make("run-ag-compaction-2"),
+          runOrdinal: 2,
+          providerTurnOrdinal: 2,
+          attemptId: RunAttemptId.make("attempt-ag-compaction-2"),
+          rootNodeId: rootNode2,
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg-ag-compaction-2"),
+            text: "turn 2",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        const turn2Events = Array.from(
+          yield* session.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const turn2Compactions = turn2Events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.equal(turn2Compactions.length, 1);
+        assert.equal(turn2Compactions[0]!.nativeItemRef?.nativeId, `${nativeUuid}:checkpoint:45`);
+        assert.equal(turn2Compactions[0]!.nodeId, rootNode2);
+        assert.equal(turn2Compactions[0]!.beforeTokenCount, 400_000);
+        persistedItemIds.add(turn2Compactions[0]!.id);
+
+        const cursorUpdates2 = turn2Events.flatMap((event) =>
+          event.type === "provider_thread.updated" &&
+          event.providerThread.nativeMetadata?.antigravityCompactionCursor
+            ? [event.providerThread]
+            : [],
+        );
+        providerThread = cursorUpdates2[cursorUpdates2.length - 1]!;
+        assert.equal(
+          providerThread.nativeMetadata?.antigravityCompactionCursor?.lastTerminalStepIndex,
+          45,
+        );
+
+        // Idle reconcile: insert step 70, call reconcileNativeCompactions with no active run.
+        db.prepare(
+          "INSERT INTO steps (idx, step_type, status, metadata, error_details) VALUES (?, 23, 3, ?, NULL)",
+        ).run(
+          70,
+          encodeCheckpointMetadataTest({
+            startedMs: 1_770_000_200_000,
+            completedMs: 1_770_000_203_000,
+            uncachedInput: 50_000,
+            cachedInput: 250_000,
+          }),
+        );
+        assert.isDefined(session.reconcileNativeCompactions);
+        yield* session.reconcileNativeCompactions!({
+          providerThread,
+          rootNodeId: NodeId.make(`${threadId}:root`),
+        });
+        const idleEvents = Array.from(
+          yield* session.events.pipe(
+            Stream.takeUntil(
+              (event) =>
+                event.type === "provider_thread.updated" &&
+                event.providerThread.nativeMetadata?.antigravityCompactionCursor
+                  ?.lastTerminalStepIndex === 70,
+            ),
+            Stream.runCollect,
+          ),
+        );
+        const idleCompactions = idleEvents.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.equal(idleCompactions.length, 1);
+        assert.isNull(idleCompactions[0]!.runId);
+        assert.isNull(idleCompactions[0]!.providerTurnId);
+        assert.equal(idleCompactions[0]!.nodeId, NodeId.make(`${threadId}:root`));
+        assert.equal(idleCompactions[0]!.nativeItemRef?.nativeId, `${nativeUuid}:checkpoint:70`);
+        assert.equal(idleCompactions[0]!.nativeItemRef?.strength, "strong");
+        persistedItemIds.add(idleCompactions[0]!.id);
+
+        // Reset cursor on a fresh session: hasPersistedTurnItem prevents duplicate emission while advancing cursor!
+        const freshSession = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-ag-compaction-e2e-replay"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const resetThread = {
+          ...providerThread,
+          nativeMetadata: undefined,
+        };
+        yield* freshSession.reconcileNativeCompactions!({
+          providerThread: resetThread,
+          rootNodeId: NodeId.make(`${threadId}:root`),
+        });
+        const replayEvents = Array.from(
+          yield* freshSession.events.pipe(
+            Stream.takeUntil(
+              (event) =>
+                event.type === "provider_thread.updated" &&
+                event.providerThread.nativeMetadata?.antigravityCompactionCursor
+                  ?.lastTerminalStepIndex === 70,
+            ),
+            Stream.runCollect,
+          ),
+        );
+        const replayCompactions = replayEvents.filter(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        assert.equal(replayCompactions.length, 0);
+
+        // Subagent providerThread (ownerNodeId !== null) must never emit any events, followed by
+        // missing DB which sets coverageState = "unknown" and preserves lastTerminalStepIndex.
+        const subagentThread = {
+          ...providerThread,
+          ownerNodeId: NodeId.make("subagent-node-1"),
+          nativeMetadata: undefined,
+        };
+        yield* freshSession.reconcileNativeCompactions!({
+          providerThread: subagentThread,
+          rootNodeId: NodeId.make("subagent-node-1"),
+        });
+        const missingSessionThread = {
+          ...providerThread,
+          nativeThreadRef: {
+            ...providerThread.nativeThreadRef!,
+            nativeId: "11111111-2222-4333-8444-555555555555",
+          },
+          nativeMetadata: {
+            antigravityCompactionCursor: {
+              lastTerminalStepIndex: 12,
+              lastCheckedAt: DateTime.formatIso(now),
+              coverageState: "verified" as const,
+            },
+          },
+        };
+        yield* freshSession.reconcileNativeCompactions!({
+          providerThread: missingSessionThread,
+          rootNodeId: NodeId.make(`${threadId}:root`),
+        });
+        const tailEvents = Array.from(
+          yield* freshSession.events.pipe(
+            Stream.takeUntil(
+              (event) =>
+                event.type === "provider_thread.updated" &&
+                event.providerThread.nativeMetadata?.antigravityCompactionCursor?.coverageState ===
+                  "unknown",
+            ),
+            Stream.runCollect,
+          ),
+        );
+        assert.equal(
+          tailEvents.filter((event) => event.type === "turn_item.updated").length,
+          0,
+          "subagent reconcile and missing DB must emit zero turn items",
+        );
+        const unknownUpdate = tailEvents.find(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.nativeMetadata?.antigravityCompactionCursor?.coverageState ===
+              "unknown",
+        );
+        assert.isDefined(unknownUpdate);
+        assert.equal(
+          unknownUpdate?.type === "provider_thread.updated"
+            ? unknownUpdate.providerThread.nativeMetadata?.antigravityCompactionCursor
+                ?.lastTerminalStepIndex
+            : undefined,
+          12,
+        );
+
+        db.close();
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });

@@ -1,0 +1,475 @@
+// @effect-diagnostics nodeBuiltinImport:off - Tests exercise real node:sqlite WAL/locking/immutable controls and temp fixture files.
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+
+import { fields } from "../Drivers/antigravityProtobuf.ts";
+import { readAntigravityCompactions } from "./AntigravityCompactionReader.ts";
+
+const VALID_UUID_1 = "11111111-2222-4333-8444-555555555555";
+const VALID_UUID_2 = "aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee";
+
+function protoVarint(value: number): number[] {
+  const bytes: number[] = [];
+  let n = value;
+  do {
+    const byte = n % 128;
+    n = Math.floor(n / 128);
+    bytes.push(byte + (n > 0 ? 128 : 0));
+  } while (n > 0);
+  return bytes;
+}
+
+function protoNumber(field: number, value: number): number[] {
+  return [...protoVarint(field * 8), ...protoVarint(value)];
+}
+
+function protoBytes(field: number, payload: readonly number[]): number[] {
+  return [...protoVarint(field * 8 + 2), ...protoVarint(payload.length), ...payload];
+}
+
+function protoTimestamp(epochSeconds: number, nanos = 0): number[] {
+  return [...protoNumber(1, epochSeconds), ...(nanos > 0 ? protoNumber(2, nanos) : [])];
+}
+
+function makeStepMetadata(options: {
+  readonly createdSec?: number;
+  readonly startedSec?: number;
+  readonly completedSec?: number;
+  readonly uncachedInput?: number;
+  readonly cachedInput?: number;
+}): Uint8Array {
+  const bytes: number[] = [];
+  if (options.createdSec !== undefined) {
+    bytes.push(...protoBytes(1, protoTimestamp(options.createdSec, 250_000_000)));
+  }
+  if (options.completedSec !== undefined) {
+    bytes.push(...protoBytes(8, protoTimestamp(options.completedSec, 500_000_000)));
+  }
+  if (options.uncachedInput !== undefined || options.cachedInput !== undefined) {
+    const usage: number[] = [];
+    if (options.uncachedInput !== undefined) usage.push(...protoNumber(2, options.uncachedInput));
+    if (options.cachedInput !== undefined) usage.push(...protoNumber(5, options.cachedInput));
+    bytes.push(...protoBytes(9, usage));
+  }
+  if (options.startedSec !== undefined) {
+    bytes.push(...protoBytes(32, protoTimestamp(options.startedSec, 100_000_000)));
+  }
+  return new Uint8Array(bytes);
+}
+
+const makeProfileFixture = Effect.fn("AntigravityCompactionReaderTest.makeProfileFixture")(
+  function* (sessionId: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const profileDir = yield* fs.makeTempDirectoryScoped({ prefix: "ag-compaction-reader-" });
+    const convDir = NodePath.join(profileDir, "antigravity-acp", "conversations");
+    yield* Effect.tryPromise(() => NodeFSP.mkdir(convDir, { recursive: true }));
+    const dbPath = NodePath.join(convDir, `${sessionId}.db`);
+    return { profileDir, dbPath };
+  },
+);
+
+function createStepsSchema(db: NodeSqlite.DatabaseSync): void {
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE steps (
+      idx INTEGER PRIMARY KEY,
+      step_type INTEGER NOT NULL DEFAULT 0,
+      status INTEGER NOT NULL DEFAULT 0,
+      metadata BLOB,
+      error_details BLOB,
+      step_payload BLOB
+    );
+    CREATE INDEX idx_steps_step_type ON steps(step_type);
+  `);
+}
+
+describe("antigravityProtobuf", () => {
+  it("rejects corrupt, truncated, oversized, and invalid wire protobuf payloads", () => {
+    // Truncated varint
+    assert.throws(() => fields(new Uint8Array([0x08, 0x80])));
+    // Truncated length-delimited field
+    assert.throws(() => fields(new Uint8Array([0x0a, 0x10, 0x01, 0x02])));
+    // Invalid wire type 3 (start group)
+    assert.throws(() => fields(new Uint8Array([0x0b])));
+    // Field number 0
+    assert.throws(() => fields(new Uint8Array([0x00, 0x01])));
+    // Exceeds maxBytes bound
+    assert.throws(() => fields(new Uint8Array(64), { maxBytes: 16 }));
+    // Exceeds maxFields bound
+    const repeated = new Uint8Array(40);
+    for (let i = 0; i < 40; i += 2) {
+      repeated[i] = 0x08;
+      repeated[i + 1] = 0x01;
+    }
+    assert.throws(() => fields(repeated, { maxFields: 5 }));
+  });
+});
+
+describe("AntigravityCompactionReader", () => {
+  it.effect(
+    "applies exact status matrix and excludes error_details and non-checkpoint step types",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(db);
+          const insert = db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, ?, ?, ?, ?, ?)",
+          );
+          const meta1 = makeStepMetadata({
+            createdSec: 1_795_900_000,
+            startedSec: 1_795_900_001,
+            completedSec: 1_795_900_045,
+            uncachedInput: 4_000,
+            cachedInput: 250_000,
+          });
+          const meta2 = makeStepMetadata({
+            createdSec: 1_795_901_000,
+            completedSec: 1_795_901_030,
+            uncachedInput: 3_000,
+            cachedInput: 260_000,
+          });
+          // Non-checkpoint step types must be ignored.
+          for (const [idx, stepType] of [
+            [10, 14],
+            [11, 15],
+            [12, 21],
+            [13, 38],
+            [14, 101],
+            [15, 132],
+          ] as const) {
+            insert.run(idx, stepType, 3, meta1, null, null);
+          }
+          // Completed checkpoints: status 5 (CLEARED) and status 3 (DONE).
+          insert.run(100, 23, 5, meta1, null, null);
+          insert.run(200, 23, 3, meta2, null, null);
+          // Rejected terminal checkpoints: INVALID(4), CANCELED(6), ERROR(7), INTERRUPTED(12).
+          insert.run(210, 23, 4, meta1, null, null);
+          insert.run(220, 23, 6, meta1, null, null);
+          insert.run(230, 23, 7, meta1, new Uint8Array([1, 2, 3]), null);
+          insert.run(240, 23, 12, meta1, null, null);
+          // Status 3 with non-null error_details must also be rejected!
+          insert.run(250, 23, 3, meta1, new Uint8Array([9, 9]), null);
+        } finally {
+          db.close();
+        }
+
+        const result = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(result.state, "ok");
+        if (result.state !== "ok") return;
+        assert.equal(result.compactions.length, 2);
+        assert.equal(result.nextTerminalStepIndex, 250);
+        assert.equal(result.compactions[0]!.stepIndex, 100);
+        assert.equal(result.compactions[0]!.nativeItemId, `${VALID_UUID_1}:checkpoint:100`);
+        assert.equal(result.compactions[0]!.beforeTokenCount, 254_000);
+        assert.equal(DateTime.toEpochMillis(result.compactions[0]!.startedAt), 1_795_900_001_100);
+        assert.equal(DateTime.toEpochMillis(result.compactions[0]!.completedAt), 1_795_900_045_500);
+        assert.equal(result.compactions[1]!.stepIndex, 200);
+        assert.equal(result.compactions[1]!.nativeItemId, `${VALID_UUID_1}:checkpoint:200`);
+        assert.equal(result.compactions[1]!.beforeTokenCount, 263_000);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "holds watermark strictly below RUNNING checkpoints and handles 2->3 and 3->5 transitions cleanly",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(db);
+          const meta = makeStepMetadata({
+            createdSec: 1_795_902_000,
+            completedSec: 1_795_902_040,
+            uncachedInput: 2_500,
+            cachedInput: 240_000,
+          });
+          db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, ?, ?)",
+          ).run(180, 3, meta);
+          // In-flight RUNNING checkpoint at idx = 500
+          db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, ?, ?)",
+          ).run(500, 2, null);
+
+          const scan1 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(scan1.state, "ok");
+          if (scan1.state !== "ok") return;
+          assert.deepEqual(
+            scan1.compactions.map((c) => c.stepIndex),
+            [180],
+          );
+          assert.equal(scan1.nextTerminalStepIndex, 180);
+
+          // Flip 500 from RUNNING(2) -> DONE(3)
+          db.prepare("UPDATE steps SET status = 3, metadata = ? WHERE idx = 500").run(meta);
+
+          const scan2 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: scan1.nextTerminalStepIndex,
+          });
+          assert.equal(scan2.state, "ok");
+          if (scan2.state !== "ok") return;
+          assert.deepEqual(
+            scan2.compactions.map((c) => c.stepIndex),
+            [500],
+          );
+          assert.equal(scan2.nextTerminalStepIndex, 500);
+
+          // Later Antigravity prunes payload and flips 500 from DONE(3) -> CLEARED(5)
+          db.prepare("UPDATE steps SET status = 5 WHERE idx = 500").run();
+
+          const scan3 = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: scan2.nextTerminalStepIndex,
+          });
+          assert.equal(scan3.state, "ok");
+          if (scan3.state !== "ok") return;
+          assert.equal(scan3.compactions.length, 0);
+          assert.equal(scan3.nextTerminalStepIndex, 500);
+
+          // Full replay from -1 yields identical fields with zero churn
+          const replay = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(replay.state, "ok");
+          if (replay.state !== "ok") return;
+          assert.deepEqual(replay.compactions[1], scan2.compactions[0]);
+        } finally {
+          db.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "sees uncheckpointed WAL frames under mode=ro while immutable=1 negative control misses them",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_2);
+        const writer = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          createStepsSchema(writer);
+          writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          writer.exec("PRAGMA wal_autocheckpoint = 0;");
+          // Commit a new DONE checkpoint purely into the uncheckpointed -wal file.
+          const meta = makeStepMetadata({
+            createdSec: 1_795_905_000,
+            completedSec: 1_795_905_025,
+            uncachedInput: 5_000,
+            cachedInput: 255_000,
+          });
+          writer
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (77, 23, 3, ?)")
+            .run(meta);
+
+          const walStat = yield* Effect.tryPromise(() => NodeFSP.stat(`${dbPath}-wal`));
+          assert.isAbove(walStat.size, 0, "expected uncheckpointed WAL frames");
+
+          // Negative control: immutable=1 misses the WAL frame.
+          const immutableDb = new NodeSqlite.DatabaseSync(`file:${dbPath}?immutable=1`, {
+            readOnly: true,
+          });
+          try {
+            const immutableRows = immutableDb
+              .prepare("SELECT idx FROM steps WHERE step_type = 23")
+              .all();
+            assert.equal(immutableRows.length, 0);
+          } finally {
+            immutableDb.close();
+          }
+
+          // Our reader MUST see the uncheckpointed WAL frame!
+          const result = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_2,
+            afterStepIndex: -1,
+          });
+          assert.equal(result.state, "ok");
+          if (result.state !== "ok") return;
+          assert.deepEqual(
+            result.compactions.map((c) => c.stepIndex),
+            [77],
+          );
+          assert.equal(result.compactions[0]!.beforeTokenCount, 260_000);
+        } finally {
+          writer.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "returns unknown without throwing on invalid UUID, ENOENT, missing steps table, corrupt protobuf, corrupt DB, and SQLITE_BUSY",
+    () =>
+      Effect.gen(function* () {
+        const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_1);
+
+        // 1. Invalid UUID / path traversal
+        for (const badId of [
+          "../etc/passwd",
+          "not-a-uuid",
+          "11111111-2222-1333-8444-555555555555", // v1, not v4
+          `${VALID_UUID_1}/../../secret`,
+        ]) {
+          const res = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: badId,
+            afterStepIndex: -1,
+          });
+          assert.deepEqual(res, { state: "unknown", reason: "invalid-session-uuid" });
+        }
+
+        // 2. ENOENT (DB file missing)
+        const missing = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.deepEqual(missing, { state: "unknown", reason: "db-not-found" });
+
+        // 3. Missing steps table
+        const noStepsDb = new NodeSqlite.DatabaseSync(dbPath);
+        noStepsDb.exec("CREATE TABLE other (id INTEGER PRIMARY KEY);");
+        noStepsDb.close();
+        const missingTable = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.deepEqual(missingTable, { state: "unknown", reason: "missing-steps-table" });
+
+        // 4. Corrupt protobuf metadata
+        yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
+        const corruptMetaDb = new NodeSqlite.DatabaseSync(dbPath);
+        createStepsSchema(corruptMetaDb);
+        corruptMetaDb
+          .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 23, 3, ?)")
+          .run(new Uint8Array([0x0a, 0x7f, 0x01])); // truncated length-delimited field
+        corruptMetaDb.close();
+        const corruptMeta = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.deepEqual(corruptMeta, { state: "unknown", reason: "corrupt-step-metadata" });
+
+        // 5. SQLITE_BUSY (exclusive lock in rollback journal mode)
+        yield* Effect.tryPromise(() => NodeFSP.rm(dbPath, { force: true }));
+        yield* Effect.tryPromise(() => NodeFSP.rm(`${dbPath}-wal`, { force: true }));
+        yield* Effect.tryPromise(() => NodeFSP.rm(`${dbPath}-shm`, { force: true }));
+        const locker = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          locker.exec(
+            "PRAGMA journal_mode = DELETE; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB);",
+          );
+          locker.exec("BEGIN EXCLUSIVE; INSERT INTO steps VALUES (1, 23, 3, NULL, NULL);");
+          const busy = yield* readAntigravityCompactions({
+            profileDirectory: profileDir,
+            sessionId: VALID_UUID_1,
+            afterStepIndex: -1,
+          });
+          assert.equal(busy.state, "unknown");
+          if (busy.state === "unknown") {
+            assert.equal(busy.reason, "sqlite-busy");
+          }
+        } finally {
+          locker.exec("ROLLBACK;");
+          locker.close();
+        }
+
+        // 6. Corrupt non-SQLite file
+        yield* Effect.tryPromise(() =>
+          NodeFSP.writeFile(dbPath, Buffer.from("not a sqlite file!")),
+        );
+        const corruptFile = yield* readAntigravityCompactions({
+          profileDirectory: profileDir,
+          sessionId: VALID_UUID_1,
+          afterStepIndex: -1,
+        });
+        assert.equal(corruptFile.state, "unknown");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect("scans a 200k-row synthetic DB incrementally well under latency budget", () =>
+    Effect.gen(function* () {
+      const { profileDir, dbPath } = yield* makeProfileFixture(VALID_UUID_2);
+      const db = new NodeSqlite.DatabaseSync(dbPath);
+      try {
+        createStepsSchema(db);
+        const meta = makeStepMetadata({
+          createdSec: 1_795_910_000,
+          completedSec: 1_795_910_020,
+          uncachedInput: 3_000,
+          cachedInput: 250_000,
+        });
+        db.exec(`
+          WITH RECURSIVE cnt(x) AS (
+            SELECT 1
+            UNION ALL
+            SELECT x + 1 FROM cnt WHERE x < 200000
+          )
+          INSERT INTO steps (idx, step_type, status)
+          SELECT x, CASE WHEN x % 25000 = 0 THEN 23 ELSE 14 END, 3 FROM cnt;
+        `);
+        db.prepare("UPDATE steps SET metadata = ? WHERE step_type = 23").run(meta);
+      } finally {
+        db.close();
+      }
+
+      const full = yield* readAntigravityCompactions({
+        profileDirectory: profileDir,
+        sessionId: VALID_UUID_2,
+        afterStepIndex: -1,
+      });
+      assert.equal(full.state, "ok");
+      if (full.state !== "ok") return;
+      assert.equal(full.compactions.length, 8);
+      assert.equal(full.nextTerminalStepIndex, 200_000);
+
+      // Verify incremental watermark read skips all 200k rows and emits zero duplicates
+      const incremental = yield* readAntigravityCompactions({
+        profileDirectory: profileDir,
+        sessionId: VALID_UUID_2,
+        afterStepIndex: full.nextTerminalStepIndex,
+      });
+      assert.equal(incremental.state, "ok");
+      if (incremental.state === "ok") {
+        assert.equal(incremental.compactions.length, 0);
+        assert.equal(incremental.nextTerminalStepIndex, full.nextTerminalStepIndex);
+      }
+      // Verify the indexed query plan uses idx_steps_step_type without a full table scan or temp sort
+      const verifyDb = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const planRows = verifyDb
+          .prepare(
+            "EXPLAIN QUERY PLAN SELECT idx, status, metadata, error_details FROM steps WHERE step_type = 23 AND idx > ? ORDER BY idx ASC LIMIT 128",
+          )
+          .all(full.nextTerminalStepIndex) as ReadonlyArray<{ readonly detail?: string }>;
+        const planText = planRows.map((row) => row.detail ?? "").join(" ");
+        assert.include(planText, "idx_steps_step_type");
+        assert.notInclude(planText.toUpperCase(), "USE TEMP B-TREE");
+      } finally {
+        verifyDb.close();
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+});

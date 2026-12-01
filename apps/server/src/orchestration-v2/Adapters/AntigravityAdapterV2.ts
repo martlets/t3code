@@ -25,6 +25,7 @@ import {
   type AntigravityAcpRuntimeInput,
 } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
+import { readAntigravityCompactions } from "../../provider/acp/AntigravityCompactionReader.ts";
 import {
   antigravityApprovalOptions,
   antigravitySubagentOutput,
@@ -77,9 +78,11 @@ export interface AntigravityAdapterV2Options {
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd: string,
   ) => Effect.Effect<void>;
+  readonly profileDirectory?: string;
   readonly onSessionEvent?: AcpAdapterV2Flavor["onSessionEvent"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
+  readonly hasPersistedTurnItem?: Parameters<typeof makeAcpAdapterV2>[0]["hasPersistedTurnItem"];
 }
 
 /** Native subagent tools report no child session ids. */
@@ -238,8 +241,24 @@ export function makeAntigravityAcpAdapterFlavor(
     normalizeToolCall: normalizeAntigravityToolCall,
     extractSubagentUpdate: extractAntigravitySubagentUpdate,
     supportsImagePrompts: true,
-    // ACP 1.3.0 treats /compact as ordinary model input.
+    // ACP 1.4.1 treats manual /compact as ordinary model input; automatic native compactions are projected independently via readNativeCompactions.
     supportsCompaction: false,
+    ...(options.profileDirectory === undefined
+      ? {}
+      : {
+          readNativeCompactions: ({
+            sessionId,
+            afterStepIndex,
+          }: {
+            readonly sessionId: string;
+            readonly afterStepIndex: number;
+          }) =>
+            readAntigravityCompactions({
+              profileDirectory: options.profileDirectory!,
+              sessionId,
+              afterStepIndex,
+            }),
+        }),
     requiresSignIn: isAntigravitySignInRequiredError,
   };
 }
@@ -261,5 +280,8 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     ...(options.continuationRequests === undefined
       ? {}
       : { continuationRequests: options.continuationRequests }),
+    ...(options.hasPersistedTurnItem === undefined
+      ? {}
+      : { hasPersistedTurnItem: options.hasPersistedTurnItem }),
   });
 });

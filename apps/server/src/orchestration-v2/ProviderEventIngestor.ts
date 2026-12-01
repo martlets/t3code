@@ -653,7 +653,20 @@ export const layer: Layer.Layer<
                   nodeId: input.event.message.nodeId,
                 }),
               ];
-            case "turn_item.updated":
+            case "turn_item.updated": {
+              if (
+                input.event.turnItem.type === "compaction" &&
+                input.event.turnItem.status === "completed" &&
+                input.event.turnItem.nativeItemRef?.strength === "strong"
+              ) {
+                const existing = yield* projections.getTurnItem({
+                  threadId: input.event.turnItem.threadId,
+                  itemId: input.event.turnItem.id,
+                });
+                if (existing !== null && existing.status === "completed") {
+                  return [];
+                }
+              }
               return [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
@@ -665,6 +678,7 @@ export const layer: Layer.Layer<
                   nodeId: input.event.turnItem.nodeId,
                 }),
               ];
+            }
             case "runtime_request.updated":
               return [
                 yield* makeDomainEvent(input, {
