@@ -2035,28 +2035,28 @@ export const layerWsRpc = (
             yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId });
             if (input.supervisorStartFence !== undefined) {
               const fence = input.supervisorStartFence;
-              yield* sql.withTransaction(
+              const hasUnsettledWork = yield* sql.withTransaction(
                 Effect.gen(function* () {
                   yield* verifySupervisorStartFence(sql, input.threadId, fence);
                   const records = yield* threadManagement.getThreadRecords(input.threadId, [
                     "runs",
                     "runtimeRequests",
                   ]);
-                  if (
+                  return (
                     records.runs.some(
                       (run) =>
                         run.completedAt === null ||
                         !ThreadManagementService.isTerminalRunStatus(run.status),
-                    ) ||
-                    records.runtimeRequests.some((request) => request.status === "pending")
-                  ) {
-                    return yield* new OrchestrationV2GetThreadProjectionError({
-                      threadId: input.threadId,
-                      message: "The fenced Supervisor still has unsettled work.",
-                    });
-                  }
+                    ) || records.runtimeRequests.some((request) => request.status === "pending")
+                  );
                 }),
               );
+              if (hasUnsettledWork) {
+                return yield* new OrchestrationV2GetThreadProjectionError({
+                  threadId: input.threadId,
+                  message: "The fenced Supervisor still has unsettled work.",
+                });
+              }
             }
             // Bound compatibility snapshots so pre-pagination clients cannot materialize unlimited transcripts.
             const snapshot = yield* threadManagement.getThreadSnapshotWindow(input.threadId, {
