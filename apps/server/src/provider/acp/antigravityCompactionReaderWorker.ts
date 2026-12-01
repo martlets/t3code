@@ -12,6 +12,7 @@ const MAX_READ_ATTEMPTS = 4;
 const MAX_SNAPSHOT_COPY_RETRIES = 2;
 const SQLITE_LOCK_RANGE_START = 0x40000000n;
 const SQLITE_LOCK_RANGE_END = 0x400001ffn;
+const ROLLBACK_JOURNAL_HEADER_CHECK_BYTES = 28;
 
 export interface CompactionWorkerRequest {
   readonly id: number;
@@ -159,12 +160,63 @@ function hasLinuxSqliteWriteLock(dbStat: NodeFS.BigIntStats): boolean {
   return false;
 }
 
-function hasActiveRollbackWriteLock(dbPath: string, dbStat: NodeFS.BigIntStats): boolean {
-  const journalStat = safeStatBigInt(`${dbPath}-journal`);
-  if (journalStat !== null && journalStat.size > 0n) {
-    return true;
+interface RollbackJournalState {
+  readonly active: boolean;
+  readonly stat: NodeFS.BigIntStats | null;
+}
+
+function hasActiveRollbackJournal(journalPath: string): RollbackJournalState {
+  let journalStat: NodeFS.BigIntStats;
+  try {
+    journalStat = NodeFS.statSync(journalPath, { bigint: true });
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return { active: false, stat: null };
+    }
+    return { active: true, stat: null };
   }
-  return hasLinuxSqliteWriteLock(dbStat);
+  if (journalStat.size === 0n) {
+    return { active: false, stat: journalStat };
+  }
+  const bytesToRead =
+    journalStat.size >= BigInt(ROLLBACK_JOURNAL_HEADER_CHECK_BYTES)
+      ? ROLLBACK_JOURNAL_HEADER_CHECK_BYTES
+      : Number(journalStat.size);
+  const header = Buffer.alloc(bytesToRead);
+  let fd: number | undefined;
+  try {
+    fd = NodeFS.openSync(journalPath, NodeFS.constants.O_RDONLY);
+    let totalRead = 0;
+    while (totalRead < bytesToRead) {
+      const n = NodeFS.readSync(fd, header, totalRead, bytesToRead - totalRead, totalRead);
+      if (n === 0) {
+        break;
+      }
+      totalRead += n;
+    }
+    if (totalRead === 0) {
+      return { active: false, stat: journalStat };
+    }
+    for (let index = 0; index < totalRead; index += 1) {
+      if (header[index] !== 0) {
+        return { active: true, stat: journalStat };
+      }
+    }
+    return { active: false, stat: journalStat };
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return { active: false, stat: null };
+    }
+    return { active: true, stat: journalStat };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // ignore close error on release
+      }
+    }
+  }
 }
 
 function statsChanged(before: NodeFS.BigIntStats, after: NodeFS.BigIntStats | null): boolean {
@@ -175,6 +227,19 @@ function statsChanged(before: NodeFS.BigIntStats, after: NodeFS.BigIntStats | nu
     after.ino !== before.ino ||
     after.dev !== before.dev
   );
+}
+
+function optionalStatsChanged(
+  before: NodeFS.BigIntStats | null,
+  after: NodeFS.BigIntStats | null,
+): boolean {
+  if (before === null && after === null) {
+    return false;
+  }
+  if (before === null || after === null) {
+    return true;
+  }
+  return statsChanged(before, after);
 }
 
 function queryRowsFromDatabase(
@@ -409,6 +474,7 @@ function readCheckpointRowsNoDirMutation(
 ): QueryRowsOutcome {
   const encodedPath = encodeSqliteUriPath(dbPath);
   const walPath = `${dbPath}-wal`;
+  const journalPath = `${dbPath}-journal`;
 
   for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt += 1) {
     // Let ENOENT propagate as db-not-found without invoking SQLite.
@@ -437,11 +503,10 @@ function readCheckpointRowsNoDirMutation(
       return snapshotOutcome;
     }
 
-    // No non-empty -wal (-wal missing or size === 0):
-    // Check for an active rollback-journal write/exclusive lock read-only via -journal and Linux
-    // /proc/locks instead of ever opening live dbPath with ?mode=ro (which would issue
-    // O_RDWR|O_CREAT for -wal/-shm if the DB switched from rollback-journal to WAL mode).
-    if (hasActiveRollbackWriteLock(dbPath, dbStatBefore)) {
+    // No non-empty -wal: check active rollback-journal header (SQLite hasHotJournal() semantics so
+    // idle PERSIST zeroed headers are not busy) and Linux /proc/locks instead of live ?mode=ro.
+    const journalBefore = hasActiveRollbackJournal(journalPath);
+    if (journalBefore.active || hasLinuxSqliteWriteLock(dbStatBefore)) {
       throw createSqliteBusyError();
     }
 
@@ -461,11 +526,14 @@ function readCheckpointRowsNoDirMutation(
 
     const walAfter = safeStatBigInt(walPath);
     const dbStatAfter = safeStatBigInt(dbPath);
+    const journalAfter = hasActiveRollbackJournal(journalPath);
     const walAppeared = walAfter !== null && walAfter.size > 0n;
     const dbChanged = statsChanged(dbStatBefore, dbStatAfter);
-    const lockAppeared = dbStatAfter !== null && hasActiveRollbackWriteLock(dbPath, dbStatAfter);
+    const journalChanged = optionalStatsChanged(journalBefore.stat, journalAfter.stat);
+    const lockAppeared =
+      journalAfter.active || (dbStatAfter !== null && hasLinuxSqliteWriteLock(dbStatAfter));
 
-    if (walAppeared || dbChanged || lockAppeared) {
+    if (walAppeared || dbChanged || journalChanged || lockAppeared) {
       if (attempt + 1 < MAX_READ_ATTEMPTS) {
         continue;
       }

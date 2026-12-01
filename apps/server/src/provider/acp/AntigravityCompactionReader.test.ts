@@ -2338,4 +2338,385 @@ describe("AntigravityCompactionReader", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
+
+  it.effect(
+    "reads idle PRAGMA journal_mode=PERSIST and TRUNCATE DBs while failing closed on active PERSIST writes and crashed hot journals",
+    () =>
+      Effect.gen(function* () {
+        const meta = (createdSec: number) =>
+          makeStepMetadata({
+            createdSec,
+            completedSec: createdSec + 5,
+            uncachedInput: 1_000,
+            cachedInput: 50_000,
+          });
+        const meta10 = meta(1_795_930_000);
+        const meta20 = meta(1_795_930_100);
+        const meta30 = meta(1_795_930_200);
+        const meta40 = meta(1_795_930_300);
+        const meta50 = meta(1_795_930_400);
+        const meta60 = meta(1_795_930_500);
+
+        const sha256File = (filePath: string): string =>
+          NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(filePath)).digest("hex");
+
+        const seedBaseRows = (db: NodeSqlite.DatabaseSync): void => {
+          createStepsSchema(db);
+          const insert = db.prepare(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 23, 3, ?)",
+          );
+          insert.run(10, meta10);
+          insert.run(20, meta20);
+          insert.run(30, meta30);
+        };
+
+        const tryRollbackAndClose = (db: NodeSqlite.DatabaseSync): void => {
+          try {
+            db.exec("ROLLBACK;");
+          } catch {
+            // already rolled back
+          }
+          db.close();
+        };
+
+        // 1. PRAGMA journal_mode=PERSIST: idle open/closed reads succeed with 0 mutations,
+        //    while active uncommitted transactions return sqlite-busy until COMMIT/ROLLBACK.
+        const persistUuid = "21212121-3232-4343-8484-565656565656";
+        const persistFixture = yield* makeProfileFixture(persistUuid);
+        const persistDir = NodePath.dirname(persistFixture.dbPath);
+        const persistJournalPath = `${persistFixture.dbPath}-journal`;
+
+        const persistWriter = new NodeSqlite.DatabaseSync(persistFixture.dbPath);
+        try {
+          seedBaseRows(persistWriter);
+          persistWriter.exec("PRAGMA journal_mode = PERSIST;");
+          persistWriter.exec("BEGIN EXCLUSIVE;");
+          persistWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)")
+            .run(meta40);
+          persistWriter.exec("COMMIT;");
+
+          // PERSIST leaves a non-empty zeroed-header -journal file on disk after COMMIT.
+          const openJournalStatBefore = NodeFS.statSync(persistJournalPath, { bigint: true });
+          const openDbStatBefore = NodeFS.statSync(persistFixture.dbPath, { bigint: true });
+          assert.isAbove(Number(openJournalStatBefore.size), 0);
+          const openJournalHeader = NodeFS.readFileSync(persistJournalPath).subarray(0, 28);
+          assert.isTrue(openJournalHeader.every((b) => b === 0));
+          const openDbSha = sha256File(persistFixture.dbPath);
+          const openJournalSha = sha256File(persistJournalPath);
+
+          // Writer open idle: BOTH source pool and worker must read [10, 20, 30, 40].
+          const openPoolRes = yield* readAntigravityCompactions({
+            profileDirectory: persistFixture.profileDir,
+            sessionId: persistUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(openPoolRes.state, "ok");
+          if (openPoolRes.state === "ok") {
+            assert.deepEqual(
+              openPoolRes.compactions.map((c) => c.stepIndex),
+              [10, 20, 30, 40],
+            );
+          }
+          const openWorkerRes = executeCompactionWorkerRequest({
+            id: 301,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in openWorkerRes);
+          if ("rows" in openWorkerRes) {
+            assert.deepEqual(
+              openWorkerRes.rows.map((r) => r.idx),
+              [10, 20, 30, 40],
+            );
+          }
+          assert.equal(sha256File(persistFixture.dbPath), openDbSha);
+          assert.equal(sha256File(persistJournalPath), openJournalSha);
+          assert.equal(
+            NodeFS.statSync(persistFixture.dbPath, { bigint: true }).mtimeNs,
+            openDbStatBefore.mtimeNs,
+          );
+          assert.equal(
+            NodeFS.statSync(persistJournalPath, { bigint: true }).mtimeNs,
+            openJournalStatBefore.mtimeNs,
+          );
+
+          // Active uncommitted PERSIST transaction -> BOTH readers fail closed with sqlite-busy / errcode 5.
+          persistWriter.exec("BEGIN EXCLUSIVE;");
+          persistWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (50, 23, 3, ?)")
+            .run(meta50);
+          const activeHeader = NodeFS.readFileSync(persistJournalPath).subarray(0, 28);
+          assert.isTrue(activeHeader.some((b) => b !== 0));
+
+          const activePoolRes = yield* readAntigravityCompactions({
+            profileDirectory: persistFixture.profileDir,
+            sessionId: persistUuid,
+            afterStepIndex: -1,
+          });
+          assert.deepEqual(activePoolRes, { state: "unknown", reason: "sqlite-busy" });
+
+          const activeWorkerRes = executeCompactionWorkerRequest({
+            id: 302,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("error" in activeWorkerRes);
+          if ("error" in activeWorkerRes) {
+            assert.equal(activeWorkerRes.error.errcode, 5);
+          }
+
+          // After COMMIT -> BOTH return [10, 20, 30, 40, 50].
+          persistWriter.exec("COMMIT;");
+          const committedPoolRes = yield* readAntigravityCompactions({
+            profileDirectory: persistFixture.profileDir,
+            sessionId: persistUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(committedPoolRes.state, "ok");
+          if (committedPoolRes.state === "ok") {
+            assert.deepEqual(
+              committedPoolRes.compactions.map((c) => c.stepIndex),
+              [10, 20, 30, 40, 50],
+            );
+          }
+          const committedWorkerRes = executeCompactionWorkerRequest({
+            id: 303,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in committedWorkerRes);
+          if ("rows" in committedWorkerRes) {
+            assert.deepEqual(
+              committedWorkerRes.rows.map((r) => r.idx),
+              [10, 20, 30, 40, 50],
+            );
+          }
+
+          // Active uncommitted PERSIST transaction -> busy -> after ROLLBACK -> [10, 20, 30, 40, 50].
+          persistWriter.exec("BEGIN EXCLUSIVE;");
+          persistWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (60, 23, 3, ?)")
+            .run(meta60);
+          assert.deepEqual(
+            yield* readAntigravityCompactions({
+              profileDirectory: persistFixture.profileDir,
+              sessionId: persistUuid,
+              afterStepIndex: -1,
+            }),
+            { state: "unknown", reason: "sqlite-busy" },
+          );
+          const rbBusyWorker = executeCompactionWorkerRequest({
+            id: 304,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("error" in rbBusyWorker);
+          if ("error" in rbBusyWorker) {
+            assert.equal(rbBusyWorker.error.errcode, 5);
+          }
+          persistWriter.exec("ROLLBACK;");
+
+          const afterRollbackPool = yield* readAntigravityCompactions({
+            profileDirectory: persistFixture.profileDir,
+            sessionId: persistUuid,
+            afterStepIndex: -1,
+          });
+          assert.equal(afterRollbackPool.state, "ok");
+          if (afterRollbackPool.state === "ok") {
+            assert.deepEqual(
+              afterRollbackPool.compactions.map((c) => c.stepIndex),
+              [10, 20, 30, 40, 50],
+            );
+          }
+          const afterRollbackWorker = executeCompactionWorkerRequest({
+            id: 305,
+            dbPath: persistFixture.dbPath,
+            afterStepIndex: -1,
+          });
+          assert.isTrue("rows" in afterRollbackWorker);
+          if ("rows" in afterRollbackWorker) {
+            assert.deepEqual(
+              afterRollbackWorker.rows.map((r) => r.idx),
+              [10, 20, 30, 40, 50],
+            );
+          }
+
+          // Mid-read PERSIST commit triggers clean retry via journalStat/dbStat post-read check.
+          let midReadCommitted = false;
+          const midReadWorkerRes = executeCompactionWorkerRequest(
+            {
+              id: 306,
+              dbPath: persistFixture.dbPath,
+              afterStepIndex: -1,
+            },
+            {
+              onBeforeImmutableOpen: () => {
+                if (!midReadCommitted) {
+                  midReadCommitted = true;
+                  persistWriter.exec("BEGIN EXCLUSIVE;");
+                  persistWriter
+                    .prepare(
+                      "INSERT INTO steps (idx, step_type, status, metadata) VALUES (60, 23, 3, ?)",
+                    )
+                    .run(meta60);
+                  persistWriter.exec("COMMIT;");
+                }
+              },
+            },
+          );
+          assert.isTrue(midReadCommitted);
+          assert.isTrue("rows" in midReadWorkerRes);
+          if ("rows" in midReadWorkerRes) {
+            assert.deepEqual(
+              midReadWorkerRes.rows.map((r) => r.idx),
+              [10, 20, 30, 40, 50, 60],
+            );
+          }
+        } finally {
+          tryRollbackAndClose(persistWriter);
+        }
+
+        // After writer closes cleanly in PERSIST mode, zeroed -journal stays on disk; BOTH readers
+        // must still succeed with 0 byte/mtime mutations.
+        assert.deepEqual(NodeFS.readdirSync(persistDir).sort(), [
+          `${persistUuid}.db`,
+          `${persistUuid}.db-journal`,
+        ]);
+        const closedJournalStat = NodeFS.statSync(persistJournalPath, { bigint: true });
+        const closedDbStat = NodeFS.statSync(persistFixture.dbPath, { bigint: true });
+        assert.isAbove(Number(closedJournalStat.size), 0);
+        const closedDbSha = sha256File(persistFixture.dbPath);
+        const closedJournalSha = sha256File(persistJournalPath);
+
+        const closedPoolRes = yield* readAntigravityCompactions({
+          profileDirectory: persistFixture.profileDir,
+          sessionId: persistUuid,
+          afterStepIndex: -1,
+        });
+        assert.equal(closedPoolRes.state, "ok");
+        if (closedPoolRes.state === "ok") {
+          assert.deepEqual(
+            closedPoolRes.compactions.map((c) => c.stepIndex),
+            [10, 20, 30, 40, 50, 60],
+          );
+        }
+        const closedWorkerRes = executeCompactionWorkerRequest({
+          id: 307,
+          dbPath: persistFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("rows" in closedWorkerRes);
+        if ("rows" in closedWorkerRes) {
+          assert.deepEqual(
+            closedWorkerRes.rows.map((r) => r.idx),
+            [10, 20, 30, 40, 50, 60],
+          );
+        }
+        assert.equal(sha256File(persistFixture.dbPath), closedDbSha);
+        assert.equal(sha256File(persistJournalPath), closedJournalSha);
+        assert.equal(
+          NodeFS.statSync(persistFixture.dbPath, { bigint: true }).mtimeNs,
+          closedDbStat.mtimeNs,
+        );
+        assert.equal(
+          NodeFS.statSync(persistJournalPath, { bigint: true }).mtimeNs,
+          closedJournalStat.mtimeNs,
+        );
+
+        // 2. Crashed hot journal (no writer open, no lock held, -journal has SQLite hot-journal
+        //    magic d9 d5 05 f9 20 a1 63 d7): BOTH readers MUST fail closed with sqlite-busy / errcode 5
+        //    without modifying or recovering the live DB or -journal.
+        const hotUuid = "32323232-4343-4545-8686-676767676767";
+        const hotFixture = yield* makeProfileFixture(hotUuid);
+        const hotJournalPath = `${hotFixture.dbPath}-journal`;
+        const hotSetup = new NodeSqlite.DatabaseSync(hotFixture.dbPath);
+        try {
+          seedBaseRows(hotSetup);
+          hotSetup.exec("PRAGMA journal_mode = DELETE;");
+        } finally {
+          hotSetup.close();
+        }
+        const hotJournalBytes = Buffer.alloc(512, 0);
+        Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]).copy(hotJournalBytes, 0);
+        NodeFS.writeFileSync(hotJournalPath, hotJournalBytes);
+        const hotDbSha = sha256File(hotFixture.dbPath);
+        const hotJournalSha = sha256File(hotJournalPath);
+        const hotDbMtime = NodeFS.statSync(hotFixture.dbPath, { bigint: true }).mtimeNs;
+        const hotJournalMtime = NodeFS.statSync(hotJournalPath, { bigint: true }).mtimeNs;
+
+        const hotPoolRes = yield* readAntigravityCompactions({
+          profileDirectory: hotFixture.profileDir,
+          sessionId: hotUuid,
+          afterStepIndex: -1,
+        });
+        assert.deepEqual(hotPoolRes, { state: "unknown", reason: "sqlite-busy" });
+
+        const hotWorkerRes = executeCompactionWorkerRequest({
+          id: 308,
+          dbPath: hotFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("error" in hotWorkerRes);
+        if ("error" in hotWorkerRes) {
+          assert.equal(hotWorkerRes.error.errcode, 5);
+        }
+        assert.equal(sha256File(hotFixture.dbPath), hotDbSha);
+        assert.equal(sha256File(hotJournalPath), hotJournalSha);
+        assert.equal(NodeFS.statSync(hotFixture.dbPath, { bigint: true }).mtimeNs, hotDbMtime);
+        assert.equal(NodeFS.statSync(hotJournalPath, { bigint: true }).mtimeNs, hotJournalMtime);
+
+        // 3. PRAGMA journal_mode=TRUNCATE idle after COMMIT (0-byte -journal remains on disk):
+        //    BOTH readers return [10, 20, 30, 40] with 0 byte/mtime mutations.
+        const truncUuid = "43434343-5454-4656-8787-787878787878";
+        const truncFixture = yield* makeProfileFixture(truncUuid);
+        const truncJournalPath = `${truncFixture.dbPath}-journal`;
+        const truncWriter = new NodeSqlite.DatabaseSync(truncFixture.dbPath);
+        try {
+          seedBaseRows(truncWriter);
+          truncWriter.exec("PRAGMA journal_mode = TRUNCATE;");
+          truncWriter.exec("BEGIN EXCLUSIVE;");
+          truncWriter
+            .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (40, 23, 3, ?)")
+            .run(meta40);
+          truncWriter.exec("COMMIT;");
+        } finally {
+          truncWriter.close();
+        }
+        assert.equal(NodeFS.statSync(truncJournalPath, { bigint: true }).size, 0n);
+        const truncDbSha = sha256File(truncFixture.dbPath);
+        const truncJournalMtime = NodeFS.statSync(truncJournalPath, { bigint: true }).mtimeNs;
+
+        const truncPoolRes = yield* readAntigravityCompactions({
+          profileDirectory: truncFixture.profileDir,
+          sessionId: truncUuid,
+          afterStepIndex: -1,
+        });
+        assert.equal(truncPoolRes.state, "ok");
+        if (truncPoolRes.state === "ok") {
+          assert.deepEqual(
+            truncPoolRes.compactions.map((c) => c.stepIndex),
+            [10, 20, 30, 40],
+          );
+        }
+        const truncWorkerRes = executeCompactionWorkerRequest({
+          id: 309,
+          dbPath: truncFixture.dbPath,
+          afterStepIndex: -1,
+        });
+        assert.isTrue("rows" in truncWorkerRes);
+        if ("rows" in truncWorkerRes) {
+          assert.deepEqual(
+            truncWorkerRes.rows.map((r) => r.idx),
+            [10, 20, 30, 40],
+          );
+        }
+        assert.equal(sha256File(truncFixture.dbPath), truncDbSha);
+        assert.equal(NodeFS.statSync(truncJournalPath, { bigint: true }).size, 0n);
+        assert.equal(
+          NodeFS.statSync(truncJournalPath, { bigint: true }).mtimeNs,
+          truncJournalMtime,
+        );
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
 });

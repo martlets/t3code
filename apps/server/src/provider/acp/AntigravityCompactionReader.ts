@@ -228,6 +228,7 @@ const MAX_READ_ATTEMPTS = 4;
 const MAX_SNAPSHOT_COPY_RETRIES = 2;
 const SQLITE_LOCK_RANGE_START = 0x40000000n;
 const SQLITE_LOCK_RANGE_END = 0x400001ffn;
+const ROLLBACK_JOURNAL_HEADER_CHECK_BYTES = 28;
 
 function writeReply(reply) {
   try {
@@ -335,12 +336,58 @@ function hasLinuxSqliteWriteLock(dbStat) {
   return false;
 }
 
-function hasActiveRollbackWriteLock(dbPath, dbStat) {
-  const journalStat = safeStatBigInt(dbPath + "-journal");
-  if (journalStat !== null && journalStat.size > 0n) {
-    return true;
+function hasActiveRollbackJournal(journalPath) {
+  let journalStat;
+  try {
+    journalStat = fs.statSync(journalPath, { bigint: true });
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return { active: false, stat: null };
+    }
+    return { active: true, stat: null };
   }
-  return hasLinuxSqliteWriteLock(dbStat);
+  if (journalStat.size === 0n) {
+    return { active: false, stat: journalStat };
+  }
+  const bytesToRead =
+    journalStat.size >= BigInt(ROLLBACK_JOURNAL_HEADER_CHECK_BYTES)
+      ? ROLLBACK_JOURNAL_HEADER_CHECK_BYTES
+      : Number(journalStat.size);
+  const header = Buffer.alloc(bytesToRead);
+  let fd;
+  try {
+    fd = fs.openSync(journalPath, fs.constants.O_RDONLY);
+    let totalRead = 0;
+    while (totalRead < bytesToRead) {
+      const n = fs.readSync(fd, header, totalRead, bytesToRead - totalRead, totalRead);
+      if (n === 0) {
+        break;
+      }
+      totalRead += n;
+    }
+    if (totalRead === 0) {
+      return { active: false, stat: journalStat };
+    }
+    for (let index = 0; index < totalRead; index += 1) {
+      if (header[index] !== 0) {
+        return { active: true, stat: journalStat };
+      }
+    }
+    return { active: false, stat: journalStat };
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return { active: false, stat: null };
+    }
+    return { active: true, stat: journalStat };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error on release
+      }
+    }
+  }
 }
 
 function statsChanged(before, after) {
@@ -351,6 +398,16 @@ function statsChanged(before, after) {
     after.ino !== before.ino ||
     after.dev !== before.dev
   );
+}
+
+function optionalStatsChanged(before, after) {
+  if (before === null && after === null) {
+    return false;
+  }
+  if (before === null || after === null) {
+    return true;
+  }
+  return statsChanged(before, after);
 }
 
 function queryRowsFromDatabase(db, afterStepIndex, setBusyTimeout) {
@@ -555,6 +612,7 @@ function readRowsFromWalSnapshot(dbPath, walPath, afterStepIndex, assignedSnapsh
 function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir) {
   const encodedPath = encodeSqliteUriPath(dbPath);
   const walPath = dbPath + "-wal";
+  const journalPath = dbPath + "-journal";
 
   for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt += 1) {
     const dbStatBefore = fs.statSync(dbPath, { bigint: true });
@@ -571,7 +629,8 @@ function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir) {
       return snapshotOutcome;
     }
 
-    if (hasActiveRollbackWriteLock(dbPath, dbStatBefore)) {
+    const journalBefore = hasActiveRollbackJournal(journalPath);
+    if (journalBefore.active || hasLinuxSqliteWriteLock(dbStatBefore)) {
       throw createSqliteBusyError();
     }
 
@@ -587,11 +646,14 @@ function readCheckpointRowsNoDirMutation(dbPath, afterStepIndex, snapshotDir) {
 
     const walAfter = safeStatBigInt(walPath);
     const dbStatAfter = safeStatBigInt(dbPath);
+    const journalAfter = hasActiveRollbackJournal(journalPath);
     const walAppeared = walAfter !== null && walAfter.size > 0n;
     const dbChanged = statsChanged(dbStatBefore, dbStatAfter);
-    const lockAppeared = dbStatAfter !== null && hasActiveRollbackWriteLock(dbPath, dbStatAfter);
+    const journalChanged = optionalStatsChanged(journalBefore.stat, journalAfter.stat);
+    const lockAppeared =
+      journalAfter.active || (dbStatAfter !== null && hasLinuxSqliteWriteLock(dbStatAfter));
 
-    if (walAppeared || dbChanged || lockAppeared) {
+    if (walAppeared || dbChanged || journalChanged || lockAppeared) {
       if (attempt + 1 < MAX_READ_ATTEMPTS) {
         continue;
       }
