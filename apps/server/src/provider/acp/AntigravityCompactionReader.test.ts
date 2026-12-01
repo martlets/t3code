@@ -2893,6 +2893,8 @@ describe("AntigravityCompactionReader", () => {
           const staleDeadDir = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-stale001`);
           NodeFS.mkdirSync(NodePath.join(staleDeadDir, "req-1"), { recursive: true, mode: 0o700 });
           NodeFS.writeFileSync(NodePath.join(staleDeadDir, "req-1", "session.db"), "stale");
+          NodeFS.writeFileSync(NodePath.join(staleDeadDir, "req-1", "session.db-wal"), "stale-wal");
+          NodeFS.writeFileSync(NodePath.join(staleDeadDir, "req-1", "session.db-shm"), "stale-shm");
 
           // Symlink named t3-ag-wal-pool-<deadPid>-* pointing to an external real directory:
           // MUST NOT be followed or removed!
@@ -2919,6 +2921,12 @@ describe("AntigravityCompactionReader", () => {
           const pidOneDir = NodePath.join(baseDir, "t3-ag-wal-pool-1-initpid");
           NodeFS.mkdirSync(pidOneDir, { mode: 0o700 });
 
+          // Malformed names matching prefix but invalid PID: MUST NOT be removed.
+          const malformedZeroPidDir = NodePath.join(baseDir, "t3-ag-wal-pool-0-zero");
+          const malformedAlphaPidDir = NodePath.join(baseDir, "t3-ag-wal-pool-abc-nonnum");
+          NodeFS.mkdirSync(malformedZeroPidDir, { mode: 0o700 });
+          NodeFS.mkdirSync(malformedAlphaPidDir, { mode: 0o700 });
+
           // Unrelated directory: MUST NOT be removed.
           const unrelatedDir = NodePath.join(baseDir, `other-dir-${deadPid}-keep`);
           NodeFS.mkdirSync(unrelatedDir, { mode: 0o700 });
@@ -2935,6 +2943,8 @@ describe("AntigravityCompactionReader", () => {
           assert.isTrue(NodeFS.existsSync(liveChildDir));
           assert.isTrue(NodeFS.existsSync(selfPidDir));
           assert.isTrue(NodeFS.existsSync(pidOneDir));
+          assert.isTrue(NodeFS.existsSync(malformedZeroPidDir));
+          assert.isTrue(NodeFS.existsSync(malformedAlphaPidDir));
           assert.isTrue(NodeFS.existsSync(unrelatedDir));
 
           // Verify explicit EPERM handling via process.kill: EPERM must NEVER remove the directory,
@@ -2962,6 +2972,96 @@ describe("AntigravityCompactionReader", () => {
         } finally {
           liveChild.kill("SIGKILL");
         }
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.live(
+    "refuses TOCTOU replacement symlinks and regular files at final rmdirSync and preserves nested symlinks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ag-stale-sweep-toctou-",
+        });
+        const deadPid = 999_992;
+        const alwaysDead = (pid: number) => pid === deadPid;
+
+        // 1. Race case A: real stale directory is replaced by a symlink (pointing to an empty
+        // protected directory) immediately before the final rmdirSync. Kernel rmdir(2) MUST reject
+        // it with ENOTDIR and NEVER unlink the replacement symlink or its target.
+        const protectedEmptyTarget = NodePath.join(baseDir, "protected-empty-target");
+        NodeFS.mkdirSync(protectedEmptyTarget, { mode: 0o700 });
+        const raceSymlinkPath = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-race-symlink`);
+        NodeFS.mkdirSync(NodePath.join(raceSymlinkPath, "req-1"), { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(NodePath.join(raceSymlinkPath, "req-1", "session.db"), "db");
+        NodeFS.writeFileSync(NodePath.join(raceSymlinkPath, "req-1", "session.db-wal"), "wal");
+        NodeFS.writeFileSync(NodePath.join(raceSymlinkPath, "req-1", "session.db-shm"), "shm");
+
+        // 2. Race case B: real stale directory is replaced by a regular file immediately before
+        // final rmdirSync. Kernel rmdir(2) MUST reject it with ENOTDIR and preserve the file.
+        const raceFilePath = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-race-file`);
+        NodeFS.mkdirSync(NodePath.join(raceFilePath, "req-1"), { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(NodePath.join(raceFilePath, "req-1", "session.db"), "db");
+
+        // 3. Nested symlink inside a stale directory: MUST NOT be followed or unlinked, and the
+        // non-empty parent directory MUST remain intact.
+        const nestedTargetDir = NodePath.join(baseDir, "nested-symlink-target");
+        NodeFS.mkdirSync(nestedTargetDir, { mode: 0o700 });
+        const nestedSentinel = NodePath.join(nestedTargetDir, "keep-nested.txt");
+        NodeFS.writeFileSync(nestedSentinel, "intact");
+        const dirWithNestedSymlink = NodePath.join(
+          baseDir,
+          `t3-ag-wal-pool-${deadPid}-nested-symlink`,
+        );
+        NodeFS.mkdirSync(NodePath.join(dirWithNestedSymlink, "req-1"), {
+          recursive: true,
+          mode: 0o700,
+        });
+        const nestedSymlinkPath = NodePath.join(dirWithNestedSymlink, "req-1", "escape");
+        NodeFS.symlinkSync(nestedTargetDir, nestedSymlinkPath, "dir");
+
+        // 4. Clean stale directory alongside the race fixtures: MUST still be completely removed.
+        const cleanStaleDir = NodePath.join(baseDir, `t3-ag-wal-pool-${deadPid}-clean-ok`);
+        NodeFS.mkdirSync(NodePath.join(cleanStaleDir, "req-1"), { recursive: true, mode: 0o700 });
+        NodeFS.writeFileSync(NodePath.join(cleanStaleDir, "req-1", "session.db"), "db");
+        NodeFS.writeFileSync(NodePath.join(cleanStaleDir, "req-1", "session.db-wal"), "wal");
+        NodeFS.writeFileSync(NodePath.join(cleanStaleDir, "req-1", "session.db-shm"), "shm");
+
+        const hookVisited = new Set<string>();
+        const removed = yield* Effect.promise(() =>
+          sweepStaleAntigravityCompactionSnapshotDirs(baseDir, alwaysDead, {
+            beforeFinalRmdir: (dirPath) => {
+              hookVisited.add(dirPath);
+              if (dirPath === raceSymlinkPath) {
+                NodeFS.rmdirSync(dirPath);
+                NodeFS.symlinkSync(protectedEmptyTarget, dirPath, "dir");
+              } else if (dirPath === raceFilePath) {
+                NodeFS.rmdirSync(dirPath);
+                NodeFS.writeFileSync(dirPath, "replacement-regular-file");
+              }
+            },
+          }),
+        );
+
+        assert.isTrue(hookVisited.has(raceSymlinkPath));
+        assert.isTrue(hookVisited.has(raceFilePath));
+        assert.isTrue(hookVisited.has(cleanStaleDir));
+        assert.deepEqual(removed, [cleanStaleDir]);
+
+        // Clean stale dir and all nested files are completely gone (0 leftovers).
+        assert.isFalse(NodeFS.existsSync(cleanStaleDir));
+
+        // Replacement symlink and its empty target directory were NEVER removed.
+        assert.isTrue(NodeFS.lstatSync(raceSymlinkPath).isSymbolicLink());
+        assert.isTrue(NodeFS.lstatSync(protectedEmptyTarget).isDirectory());
+
+        // Replacement regular file was NEVER removed and retains its exact content.
+        assert.isTrue(NodeFS.lstatSync(raceFilePath).isFile());
+        assert.equal(NodeFS.readFileSync(raceFilePath, "utf8"), "replacement-regular-file");
+
+        // Nested symlink and its target remain completely intact.
+        assert.isTrue(NodeFS.lstatSync(nestedSymlinkPath).isSymbolicLink());
+        assert.equal(NodeFS.readFileSync(nestedSentinel, "utf8"), "intact");
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });

@@ -776,10 +776,163 @@ const terminatingWorkers = new Set<ReaderWorker>();
 const terminationDrainWaiters = new Set<() => void>();
 const trackedSnapshotDirs = new Set<string>();
 const STALE_POOL_SNAPSHOT_DIR_PATTERN = /^t3-ag-wal-pool-([1-9]\d*)-.+$/;
+const MAX_STALE_POOL_SWEEP_DEPTH = 2;
 let poolSnapshotRoot: string | null = null;
 let nextWorkerRequestId = 1;
 let processExitCleanupInstalled = false;
 let stalePoolSnapshotSweepStarted = false;
+
+function getErrnoCode(error: unknown): unknown {
+  return typeof error === "object" && error !== null
+    ? (error as { readonly code?: unknown }).code
+    : undefined;
+}
+
+function isOwnedByCurrentUid(stat: NodeFS.Stats): boolean {
+  return typeof process.getuid !== "function" || stat.uid === process.getuid();
+}
+
+function isSameDirectoryInode(dirPath: string, expected: NodeFS.Stats): boolean {
+  try {
+    const current = NodeFS.lstatSync(dirPath);
+    return (
+      !current.isSymbolicLink() &&
+      current.isDirectory() &&
+      current.dev === expected.dev &&
+      current.ino === expected.ino
+    );
+  } catch {
+    return false;
+  }
+}
+
+function canUseProcSelfFdDir(procDirPath: string, fdStat: NodeFS.Stats): boolean {
+  try {
+    const procStat = NodeFS.statSync(procDirPath);
+    return procStat.isDirectory() && procStat.dev === fdStat.dev && procStat.ino === fdStat.ino;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Directory-only cleanup via `O_DIRECTORY | O_NOFOLLOW`, fd-pinned child removal,
+ * and kernel-atomic `rmdirSync` (never `rmSync`).
+ */
+function removeOwnedDirectoryTreeOnly(
+  dirPath: string,
+  depth: number,
+  beforeFinalRmdir?: (dirPath: string) => void,
+): boolean {
+  if (depth > MAX_STALE_POOL_SWEEP_DEPTH) {
+    return false;
+  }
+  const oDirectory = NodeFS.constants.O_DIRECTORY;
+  const oNoFollow = NodeFS.constants.O_NOFOLLOW;
+  if (typeof oDirectory !== "number" || typeof oNoFollow !== "number") {
+    return false;
+  }
+
+  let dirFd: number | null = null;
+  let allChildrenCleared = true;
+  try {
+    dirFd = NodeFS.openSync(dirPath, NodeFS.constants.O_RDONLY | oDirectory | oNoFollow);
+    const fdStat = NodeFS.fstatSync(dirFd);
+    if (!fdStat.isDirectory() || !isOwnedByCurrentUid(fdStat)) {
+      return false;
+    }
+
+    const procDirPath = `/proc/self/fd/${dirFd}`;
+    const useProcFd = canUseProcSelfFdDir(procDirPath, fdStat);
+    const workDir = useProcFd ? procDirPath : dirPath;
+    if (!useProcFd && !isSameDirectoryInode(dirPath, fdStat)) {
+      return false;
+    }
+
+    const childNames = NodeFS.readdirSync(workDir);
+    for (const name of childNames) {
+      if (name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
+        allChildrenCleared = false;
+        continue;
+      }
+      if (!useProcFd && !isSameDirectoryInode(dirPath, fdStat)) {
+        return false;
+      }
+      const entryPath = useProcFd ? `${workDir}/${name}` : NodePath.join(dirPath, name);
+      let entryStat: NodeFS.Stats;
+      try {
+        entryStat = NodeFS.lstatSync(entryPath);
+      } catch (error) {
+        if (getErrnoCode(error) !== "ENOENT") {
+          allChildrenCleared = false;
+        }
+        continue;
+      }
+
+      if (entryStat.isSymbolicLink()) {
+        // Never follow or unlink symlinks inside a candidate directory.
+        allChildrenCleared = false;
+        continue;
+      }
+
+      if (entryStat.isDirectory()) {
+        if (depth >= MAX_STALE_POOL_SWEEP_DEPTH) {
+          allChildrenCleared = false;
+          continue;
+        }
+        if (!removeOwnedDirectoryTreeOnly(entryPath, depth + 1)) {
+          allChildrenCleared = false;
+        }
+        continue;
+      }
+
+      if (entryStat.isFile()) {
+        if (!isOwnedByCurrentUid(entryStat)) {
+          allChildrenCleared = false;
+          continue;
+        }
+        if (!useProcFd && !isSameDirectoryInode(dirPath, fdStat)) {
+          return false;
+        }
+        try {
+          NodeFS.unlinkSync(entryPath);
+        } catch (error) {
+          if (getErrnoCode(error) !== "ENOENT") {
+            allChildrenCleared = false;
+          }
+        }
+        continue;
+      }
+
+      // Refuse FIFOs, sockets, device nodes, or other non-regular entries.
+      allChildrenCleared = false;
+    }
+  } catch {
+    return false;
+  } finally {
+    if (dirFd !== null) {
+      try {
+        NodeFS.closeSync(dirFd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+
+  if (!allChildrenCleared) {
+    return false;
+  }
+  if (depth === 0 && beforeFinalRmdir !== undefined) {
+    beforeFinalRmdir(dirPath);
+  }
+  try {
+    NodeFS.rmdirSync(dirPath);
+    return true;
+  } catch {
+    // Kernel rmdir(2) atomically refuses replacement symlinks/files with ENOTDIR.
+    return false;
+  }
+}
 
 function isPidDeadEsrch(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) {
@@ -789,17 +942,16 @@ function isPidDeadEsrch(pid: number): boolean {
     process.kill(pid, 0);
     return false;
   } catch (error) {
-    const code =
-      typeof error === "object" && error !== null
-        ? (error as { readonly code?: unknown }).code
-        : undefined;
-    return code === "ESRCH";
+    return getErrnoCode(error) === "ESRCH";
   }
 }
 
 export async function sweepStaleAntigravityCompactionSnapshotDirs(
   baseDir: string = NodeOS.tmpdir(),
   isPidDead: (pid: number) => boolean = isPidDeadEsrch,
+  options?: {
+    readonly beforeFinalRmdir?: (dirPath: string) => void;
+  },
 ): Promise<ReadonlyArray<string>> {
   const removed: Array<string> = [];
   let entries: ReadonlyArray<string>;
@@ -828,20 +980,8 @@ export async function sweepStaleAntigravityCompactionSnapshotDirs(
       continue;
     }
     const candidatePath = NodePath.join(baseDir, entry);
-    let stat: NodeFS.Stats;
-    try {
-      stat = await NodeFSP.lstat(candidatePath);
-    } catch {
-      continue;
-    }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      continue;
-    }
-    try {
-      await NodeFSP.rm(candidatePath, { recursive: true, force: true });
+    if (removeOwnedDirectoryTreeOnly(candidatePath, 0, options?.beforeFinalRmdir)) {
       removed.push(candidatePath);
-    } catch {
-      // Best-effort non-blocking cleanup; ignore permission or concurrent removal races.
     }
   }
   return removed;
