@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -25,6 +26,7 @@ export const SUPERVISOR_CANDIDATE_PREFIX = "supervisor-candidate:";
 
 const MEMBERS_TABLE = "orchestration_v2_supervisor_custody_members";
 const STATE_TABLE = "orchestration_v2_supervisor_custody_state";
+const ABORTED_TRANSITIONS_TABLE = "orchestration_v2_supervisor_custody_aborted_transitions";
 
 type CustodyStagePhase = "candidate" | "fenced" | "recovery";
 type CustodyMemberRole =
@@ -143,6 +145,7 @@ type DurableCustodyStateRow = {
 type DurableCustodySnapshot = {
   readonly state: DurableCustodyStateRow | null;
   readonly retiredIds: ReadonlySet<string>;
+  readonly abortedTransitionIds: ReadonlySet<string>;
   readonly enrolledCount: number;
 };
 
@@ -220,8 +223,12 @@ const readFileString = (
 ): Effect.Effect<string, PlatformError.PlatformError> =>
   options?.readFileString !== undefined
     ? options.readFileString(path)
-    : Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(path)).pipe(
-        Effect.provide(NodeFileSystem.layer),
+    : Effect.flatMap(Effect.serviceOption(FileSystem.FileSystem), (ambientFs) =>
+        Option.isSome(ambientFs)
+          ? ambientFs.value.readFileString(path)
+          : Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(path)).pipe(
+              Effect.provide(NodeFileSystem.layer),
+            ),
       );
 
 const validateStartCustody = (state: StartCustodyState): string | null => {
@@ -404,11 +411,19 @@ const ensureSupervisorCustodyTables = Effect.fnUntraced(function* (sql: SqlClien
       updated_at TEXT NOT NULL
     )
   `;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS orchestration_v2_supervisor_custody_aborted_transitions (
+      transition_id TEXT PRIMARY KEY,
+      generation INTEGER NOT NULL,
+      recorded_at TEXT NOT NULL
+    )
+  `;
 });
 
 const loadDurableCustodyReadOnly = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
   const membersExists = yield* hasTable(sql, MEMBERS_TABLE);
   const stateExists = yield* hasTable(sql, STATE_TABLE);
+  const abortedExists = yield* hasTable(sql, ABORTED_TRANSITIONS_TABLE);
 
   let enrolledCount = 0;
   const retiredIds = new Set<string>();
@@ -454,7 +469,26 @@ const loadDurableCustodyReadOnly = Effect.fnUntraced(function* (sql: SqlClient.S
     state = stateRows[0] ?? null;
   }
 
-  const snapshot: DurableCustodySnapshot = { state, retiredIds, enrolledCount };
+  const abortedTransitionIds = new Set<string>();
+  if (abortedExists) {
+    const abortedRows = yield* sql<{ readonly transition_id: string }>`
+      SELECT transition_id
+      FROM orchestration_v2_supervisor_custody_aborted_transitions
+    `;
+    for (const row of abortedRows) {
+      abortedTransitionIds.add(row.transition_id);
+    }
+  }
+  if (state?.last_abort_transition_id !== null && state?.last_abort_transition_id !== undefined) {
+    abortedTransitionIds.add(state.last_abort_transition_id);
+  }
+
+  const snapshot: DurableCustodySnapshot = {
+    state,
+    retiredIds,
+    abortedTransitionIds,
+    enrolledCount,
+  };
   return snapshot;
 });
 
@@ -554,6 +588,17 @@ const validateMonotonicCustody = (
     return "supervisor custody file attempts to activate a durably retired holder";
   }
 
+  if (
+    (fileState.stage !== undefined &&
+      durable.abortedTransitionIds.has(fileState.stage.transitionId)) ||
+    (fileState.committedTransitionId !== undefined &&
+      durable.abortedTransitionIds.has(fileState.committedTransitionId)) ||
+    (fileState.pendingBootstrap !== undefined &&
+      durable.abortedTransitionIds.has(fileState.pendingBootstrap.transitionId))
+  ) {
+    return "stale supervisor custody file replaying aborted transition";
+  }
+
   const existing = durable.state;
   if (existing === null) return null;
 
@@ -563,15 +608,6 @@ const validateMonotonicCustody = (
 
   if (existing.custody_source !== "custody-file") {
     return null;
-  }
-
-  if (
-    existing.last_abort_transition_id !== null &&
-    (fileState.stage?.transitionId === existing.last_abort_transition_id ||
-      fileState.committedTransitionId === existing.last_abort_transition_id ||
-      fileState.pendingBootstrap?.transitionId === existing.last_abort_transition_id)
-  ) {
-    return "stale supervisor custody file replaying aborted transition";
   }
 
   if (fileState.generation === existing.generation) {
@@ -695,7 +731,8 @@ const needsCustodyObservationPersistence = (
 
   if (
     state.lastAbort !== undefined &&
-    existing.last_abort_transition_id !== state.lastAbort.transitionId
+    (existing.last_abort_transition_id !== state.lastAbort.transitionId ||
+      !durable.abortedTransitionIds.has(state.lastAbort.transitionId))
   ) {
     return true;
   }
@@ -850,6 +887,41 @@ const commitDurableCustodyState = Effect.fnUntraced(function* (
       custody_source = excluded.custody_source,
       updated_at = excluded.updated_at
   `;
+
+  if (
+    existing?.last_abort_transition_id !== null &&
+    existing?.last_abort_transition_id !== undefined
+  ) {
+    yield* sql`
+      INSERT INTO orchestration_v2_supervisor_custody_aborted_transitions (
+        transition_id,
+        generation,
+        recorded_at
+      )
+      VALUES (
+        ${existing.last_abort_transition_id},
+        ${existing.generation},
+        ${now}
+      )
+      ON CONFLICT(transition_id) DO NOTHING
+    `;
+  }
+
+  if (state.lastAbort !== undefined) {
+    yield* sql`
+      INSERT INTO orchestration_v2_supervisor_custody_aborted_transitions (
+        transition_id,
+        generation,
+        recorded_at
+      )
+      VALUES (
+        ${state.lastAbort.transitionId},
+        ${state.generation},
+        ${now}
+      )
+      ON CONFLICT(transition_id) DO NOTHING
+    `;
+  }
 });
 
 const findSupervisorScopedTargets = Effect.fnUntraced(function* (
@@ -1395,6 +1467,7 @@ export const readSupervisorCustodyStatus = Effect.fn("SupervisorColdCandidate.re
       Effect.orElseSucceed((): DurableCustodySnapshot => ({
         state: null,
         retiredIds: new Set<string>(),
+        abortedTransitionIds: new Set<string>(),
         enrolledCount: 0,
       })),
     );

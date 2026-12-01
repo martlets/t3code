@@ -2197,4 +2197,305 @@ describe("SupervisorColdCandidate custody scoping", () => {
         }),
       ).pipe(Effect.provide(layerMemoryWithFs)),
   );
+
+  it.effect("keeps rejecting an aborted transition after higher generations omit lastAbort", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fs = yield* FileSystem.FileSystem;
+        const now = yield* DateTime.now;
+        const custodyPath = yield* makeTempCustodyPath;
+
+        const abortedTransitionId = "tx-gen4-aborted-replay";
+        const fenceStage = {
+          generation: 4,
+          old: ACTIVE_SUPERVISOR,
+          transitionId: abortedTransitionId,
+          phase: "fenced" as const,
+          candidate: { threadId: CANDIDATE_SUPERVISOR },
+        };
+
+        yield* fs.writeFileString(custodyPath, makeValidCustody({ stage: fenceStage }));
+        yield* withCustodyEnv(
+          custodyPath,
+          sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+        );
+
+        yield* fs.writeFileString(
+          custodyPath,
+          makeValidCustody({ lastAbort: { transitionId: abortedTransitionId } }),
+        );
+        yield* withCustodyEnv(
+          custodyPath,
+          sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+        );
+
+        // Higher generation omitting lastAbort clears current-generation last_abort_transition_id,
+        // while the durable monotonic aborted transitions table retains abortedTransitionId.
+        yield* fs.writeFileString(custodyPath, makeValidCustody({ generation: 5 }));
+        yield* withCustodyEnv(
+          custodyPath,
+          sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+        );
+
+        const stateAtGen5 = yield* sql<{
+          readonly generation: number;
+          readonly holder_thread_id: string;
+          readonly last_abort_transition_id: string | null;
+        }>`
+            SELECT generation, holder_thread_id, last_abort_transition_id
+            FROM orchestration_v2_supervisor_custody_state
+            WHERE singleton_id = 1
+          `;
+        assert.deepStrictEqual(stateAtGen5, [
+          {
+            generation: 5,
+            holder_thread_id: ACTIVE_SUPERVISOR,
+            last_abort_transition_id: null,
+          },
+        ]);
+
+        const abortedRows = yield* sql<{ readonly transition_id: string }>`
+            SELECT transition_id
+            FROM orchestration_v2_supervisor_custody_aborted_transitions
+            ORDER BY transition_id
+          `;
+        assert.deepStrictEqual(abortedRows, [{ transition_id: abortedTransitionId }]);
+
+        // Gen 6 replaying the aborted transition as committedTransitionId must be rejected as corrupt.
+        yield* fs.writeFileString(
+          custodyPath,
+          makeValidCustody({
+            generation: 6,
+            holder: {
+              threadId: CANDIDATE_SUPERVISOR,
+              provider: PROVIDER_ID,
+              model: MODEL_SELECTION.model,
+              options: MODEL_SELECTION.options,
+            },
+            previousThreadId: ACTIVE_SUPERVISOR,
+            pendingArchive: ACTIVE_SUPERVISOR,
+            committedTransitionId: abortedTransitionId,
+          }),
+        );
+        const replayStatus = yield* withCustodyEnv(custodyPath, readSupervisorCustodyStatus(sql));
+        assert.strictEqual(replayStatus.status, "corrupt");
+
+        yield* withCustodyEnv(
+          custodyPath,
+          sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+        );
+        const stateAfterReplay = yield* sql<{
+          readonly generation: number;
+          readonly holder_thread_id: string;
+        }>`
+            SELECT generation, holder_thread_id
+            FROM orchestration_v2_supervisor_custody_state
+            WHERE singleton_id = 1
+          `;
+        assert.deepStrictEqual(stateAfterReplay, [
+          { generation: 5, holder_thread_id: ACTIVE_SUPERVISOR },
+        ]);
+
+        const activeRetiredRows = yield* sql<{ readonly retired: number }>`
+            SELECT retired
+            FROM orchestration_v2_supervisor_custody_members
+            WHERE thread_id = ${ACTIVE_SUPERVISOR}
+          `;
+        assert.deepStrictEqual(activeRetiredRows, [{ retired: 0 }]);
+
+        // Replaying the aborted transition in a stage or cold-create pendingBootstrap is also rejected.
+        yield* fs.writeFileString(
+          custodyPath,
+          makeValidCustody({
+            generation: 6,
+            stage: { ...fenceStage, generation: 6 },
+          }),
+        );
+        assert.strictEqual(
+          (yield* withCustodyEnv(custodyPath, readSupervisorCustodyStatus(sql))).status,
+          "corrupt",
+        );
+
+        yield* fs.writeFileString(
+          custodyPath,
+          makeValidCustody({
+            generation: 6,
+            holder: {
+              threadId: CANDIDATE_SUPERVISOR,
+              projectId: PROJECT_ID,
+              provider: PROVIDER_ID,
+              model: MODEL_SELECTION.model,
+              options: MODEL_SELECTION.options,
+              preparation: "cold",
+            },
+            previousThreadId: ACTIVE_SUPERVISOR,
+            pendingArchive: ACTIVE_SUPERVISOR,
+            committedTransitionId: abortedTransitionId,
+            inventoryDigest: "sha256:aborted-replay",
+            pendingBootstrap: {
+              transitionId: abortedTransitionId,
+              inventoryDigest: "sha256:aborted-replay",
+              briefing: "Aborted replay seed",
+            },
+          }),
+        );
+        const coldReplayPermitted = yield* withCustodyEnv(
+          custodyPath,
+          sql.withTransaction(
+            permitsColdCandidateCreate(
+              sql,
+              makeAppThread(CANDIDATE_SUPERVISOR, now),
+              `supervisor-bootstrap-create:${abortedTransitionId}`,
+            ),
+          ),
+        );
+        assert.isFalse(coldReplayPermitted);
+      }),
+    ).pipe(Effect.provide(layerMemoryWithFs)),
+  );
+
+  it.effect(
+    "reads cold candidate create once via ambient Effect FileSystem and durably records fence, aborts, and retirements",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fs = yield* FileSystem.FileSystem;
+          const now = yield* DateTime.now;
+          const custodyPath = yield* makeTempCustodyPath;
+
+          const transitionId = "tx-gen4-cold-single-read";
+          const priorAbortId = "tx-gen4-prior-abort";
+          const nextFenceId = "tx-gen5-next-fence";
+          const discardedCandidate = ThreadId.make("supervisor-candidate:cold-discarded");
+          const extraRetired = ThreadId.make("supervisor:cold-extra-retired");
+
+          yield* fs.writeFileString(
+            custodyPath,
+            makeValidCustody({
+              stage: {
+                generation: 4,
+                old: ACTIVE_SUPERVISOR,
+                transitionId,
+                phase: "fenced",
+                candidate: { threadId: CANDIDATE_SUPERVISOR },
+              },
+            }),
+          );
+          yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(reconcileSupervisorCustodyEnrollment(sql)),
+          );
+
+          yield* fs.writeFileString(
+            custodyPath,
+            makeValidCustody({
+              generation: 5,
+              holder: {
+                threadId: CANDIDATE_SUPERVISOR,
+                projectId: PROJECT_ID,
+                provider: PROVIDER_ID,
+                model: MODEL_SELECTION.model,
+                options: MODEL_SELECTION.options,
+                preparation: "cold",
+              },
+              previousThreadId: ACTIVE_SUPERVISOR,
+              pendingArchive: ACTIVE_SUPERVISOR,
+              committedTransitionId: transitionId,
+              inventoryDigest: "sha256:cold-single-read",
+              pendingBootstrap: {
+                transitionId,
+                inventoryDigest: "sha256:cold-single-read",
+                briefing: "Cold single read seed",
+              },
+              stage: {
+                generation: 5,
+                old: CANDIDATE_SUPERVISOR,
+                transitionId: nextFenceId,
+                phase: "fenced",
+              },
+              pendingDiscard: {
+                transitionId: priorAbortId,
+                candidate: { threadId: discardedCandidate },
+              },
+              lastAbort: { transitionId: priorAbortId },
+              retiredThreadIds: [extraRetired],
+            }),
+          );
+
+          let reads = 0;
+          const countedFs: FileSystem.FileSystem = {
+            ...fs,
+            readFileString: (...args) =>
+              Effect.sync(() => {
+                reads += 1;
+              }).pipe(Effect.andThen(fs.readFileString(...args))),
+          };
+
+          const permitted = yield* withCustodyEnv(
+            custodyPath,
+            sql.withTransaction(
+              permitsColdCandidateCreate(
+                sql,
+                makeAppThread(CANDIDATE_SUPERVISOR, now),
+                `supervisor-bootstrap-create:${transitionId}`,
+              ),
+            ),
+          ).pipe(Effect.provideService(FileSystem.FileSystem, countedFs));
+
+          assert.isTrue(permitted);
+          assert.strictEqual(reads, 1);
+
+          const persistedState = yield* sql<{
+            readonly generation: number;
+            readonly stage_phase: string | null;
+            readonly stage_transition_id: string | null;
+            readonly last_abort_transition_id: string | null;
+            readonly pending_bootstrap_transition_id: string | null;
+          }>`
+            SELECT
+              generation,
+              stage_phase,
+              stage_transition_id,
+              last_abort_transition_id,
+              pending_bootstrap_transition_id
+            FROM orchestration_v2_supervisor_custody_state
+            WHERE singleton_id = 1
+          `;
+          assert.deepStrictEqual(persistedState, [
+            {
+              generation: 5,
+              stage_phase: "fenced",
+              stage_transition_id: nextFenceId,
+              last_abort_transition_id: priorAbortId,
+              pending_bootstrap_transition_id: transitionId,
+            },
+          ]);
+
+          const persistedAborts = yield* sql<{ readonly transition_id: string }>`
+            SELECT transition_id
+            FROM orchestration_v2_supervisor_custody_aborted_transitions
+            ORDER BY transition_id
+          `;
+          assert.deepStrictEqual(persistedAborts, [{ transition_id: priorAbortId }]);
+
+          const members = yield* sql<{
+            readonly thread_id: string;
+            readonly retired: number;
+          }>`
+            SELECT thread_id, retired
+            FROM orchestration_v2_supervisor_custody_members
+          `;
+          for (const id of [
+            RETIRED_SUPERVISOR,
+            ACTIVE_SUPERVISOR,
+            discardedCandidate,
+            extraRetired,
+          ]) {
+            assert.strictEqual(members.find((row) => row.thread_id === id)?.retired, 1);
+          }
+        }),
+      ).pipe(Effect.provide(layerMemoryWithFs)),
+  );
 });
