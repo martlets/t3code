@@ -427,8 +427,10 @@ export interface OrchestratorV2Shape {
     | undefined,
     SqlError.SqlError
   >;
-  readonly canSendLinkedDelegation: (
+  /** Checks the reservation and starts the send in the same writer transaction as the check. */
+  readonly dispatchLinkedDelegation: (
     reservation: LinkedDelegationReservation,
+    dispatch: () => boolean,
   ) => Effect.Effect<boolean, SqlError.SqlError>;
   /** Deletes the reservation only while it still names this launch. */
   readonly releaseLinkedDelegation: (
@@ -14236,8 +14238,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readLinkedDelegationRecord: Effect.fn("OrchestratorV2.readLinkedDelegationRecord")((input) =>
       sql.withTransaction(readLinkedDelegationRecord(sql, input)),
     ),
-    canSendLinkedDelegation: Effect.fn("OrchestratorV2.canSendLinkedDelegation")((reservation) =>
-      sql.withTransaction(canSendLinkedDelegation(sql, reservation)),
+    dispatchLinkedDelegation: Effect.fn("OrchestratorV2.dispatchLinkedDelegation")(
+      (reservation, dispatch) =>
+        sql.withTransaction(
+          canSendLinkedDelegation(sql, reservation).pipe(
+            Effect.map((allowed) => allowed && dispatch()),
+          ),
+        ),
     ),
     releaseLinkedDelegation: Effect.fn("OrchestratorV2.releaseLinkedDelegation")((reservation) =>
       releaseLinkedDelegation(sql, reservation),

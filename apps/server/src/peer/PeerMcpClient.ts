@@ -10,8 +10,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
+import { HttpClientError } from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -26,6 +28,15 @@ export interface PeerCallLimits {
   readonly interactionMode: ProviderInteractionMode;
 }
 
+export interface PeerCallOptions {
+  /** Refuse the call unless it goes through this generation of the link. */
+  readonly linkGeneration?: string | undefined;
+  /** Runs the synchronous fetch start under the caller's admission check. */
+  readonly dispatchRequest?:
+    | ((send: () => void) => Effect.Effect<void, OrchestratorMcpFailure>)
+    | undefined;
+}
+
 /**
  * Calls a linked environment's T3 MCP tools as this environment's outside
  * agent. Each call carries the calling agent's limits in `T3-Mode-Limit`, so
@@ -35,18 +46,15 @@ export class PeerMcpClient extends Context.Service<
   PeerMcpClient,
   {
     /** Calls `tool` on the peer and decodes its structured result with `success`. */
-    readonly call: <S extends Schema.Decoder<unknown>>(input: {
-      readonly environmentId: EnvironmentId;
-      readonly tool: string;
-      readonly arguments: Record<string, unknown>;
-      readonly limits: PeerCallLimits;
-      readonly success: S;
-      /**
-       * The link generation this call must go through. Linking again starts a new session there,
-       * whose keys name other work, so a call pinned to the old link is refused.
-       */
-      readonly linkGeneration?: string | undefined;
-    }) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
+    readonly call: <S extends Schema.Decoder<unknown>>(
+      input: PeerCallOptions & {
+        readonly environmentId: EnvironmentId;
+        readonly tool: string;
+        readonly arguments: Record<string, unknown>;
+        readonly limits: PeerCallLimits;
+        readonly success: S;
+      },
+    ) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
   }
 >()("t3/peer/PeerMcpClient") {}
 
@@ -97,6 +105,14 @@ const responseJson = (contentType: string | undefined, text: string) =>
         .map((line) => line.slice("data:".length).trim())
         .join("")
     : text;
+
+const isMcpFailure = Schema.is(OrchestratorMcpFailure);
+const dispatchRefusal = (error: unknown) =>
+  error instanceof HttpClientError &&
+  error.reason._tag === "TransportError" &&
+  isMcpFailure(error.reason.cause)
+    ? error.reason.cause
+    : undefined;
 
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
@@ -172,6 +188,22 @@ const make = Effect.gen(function* () {
         [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
       };
       const sessionKey = `${input.environmentId} ${resolved.url}`;
+      const fetch = yield* FetchHttpClient.Fetch;
+      const runDispatch = Effect.runPromiseWith(yield* Effect.context<never>());
+      const { dispatchRequest } = input;
+      const dispatchFetch: typeof fetch = (url, init) => {
+        if (dispatchRequest === undefined) return fetch(url, init);
+        const response = Promise.withResolvers<Response>();
+        const signal = init?.signal ?? undefined;
+        const dispatch = dispatchRequest(() => {
+          signal?.throwIfAborted();
+          response.resolve(fetch(url, init));
+        });
+        // The transaction covers starting fetch. Waiting for the peer is outside it.
+        return Promise.all([runDispatch(dispatch, { signal }), response.promise]).then(
+          ([, received]) => received,
+        );
+      };
       const callOnce = (sessionId: string) =>
         post(
           resolved.url,
@@ -183,7 +215,7 @@ const make = Effect.gen(function* () {
             params: { name: input.tool, arguments: input.arguments },
           },
           { ...limitHeader, "mcp-session-id": sessionId, "mcp-protocol-version": PROTOCOL_VERSION },
-        );
+        ).pipe(Effect.provideService(FetchHttpClient.Fetch, dispatchFetch));
       const existing = (yield* Ref.get(sessions)).get(sessionKey);
       const sessionId = existing ?? (yield* openSession(resolved.url, resolved.token, limitHeader));
       // The initialized session outlives a tool request, including a long wait or cancellation.
@@ -253,17 +285,20 @@ const make = Effect.gen(function* () {
     (effect, input) =>
       effect.pipe(
         Effect.tapError((error) =>
-          links.recordOutcome(input.environmentId, { error: error.message }),
+          dispatchRefusal(error) === undefined
+            ? links.recordOutcome(input.environmentId, { error: error.message })
+            : Effect.void,
         ),
         Effect.tap(() => links.recordOutcome(input.environmentId, { error: null })),
         // Recorded above with the transport's own message; the agent hears it plainly.
         Effect.catchTags({
-          HttpClientError: () =>
+          HttpClientError: (error) =>
             Effect.fail(
-              new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: "The linked environment stopped answering.",
-              }),
+              dispatchRefusal(error) ??
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: "The linked environment stopped answering.",
+                }),
             ),
         }),
       ),

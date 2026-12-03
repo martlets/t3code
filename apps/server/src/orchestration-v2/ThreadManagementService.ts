@@ -423,7 +423,7 @@ export interface ThreadManagementServiceShape {
   readonly getThreadAdmissionFence: Orchestrator.OrchestratorV2["Service"]["getThreadAdmissionFence"];
   readonly reserveLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["reserveLinkedDelegation"];
   readonly readLinkedDelegationRecord: Orchestrator.OrchestratorV2["Service"]["readLinkedDelegationRecord"];
-  readonly canSendLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["canSendLinkedDelegation"];
+  readonly dispatchLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["dispatchLinkedDelegation"];
   readonly releaseLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["releaseLinkedDelegation"];
   readonly noteLinkedDelegationLaunch: Orchestrator.OrchestratorV2["Service"]["noteLinkedDelegationLaunch"];
   readonly readLinkedDelegationLaunch: Orchestrator.OrchestratorV2["Service"]["readLinkedDelegationLaunch"];
@@ -1540,7 +1540,7 @@ const make = Effect.gen(function* () {
     getThreadAdmissionFence: orchestrator.getThreadAdmissionFence,
     reserveLinkedDelegation: orchestrator.reserveLinkedDelegation,
     readLinkedDelegationRecord: orchestrator.readLinkedDelegationRecord,
-    canSendLinkedDelegation: orchestrator.canSendLinkedDelegation,
+    dispatchLinkedDelegation: orchestrator.dispatchLinkedDelegation,
     releaseLinkedDelegation: orchestrator.releaseLinkedDelegation,
     noteLinkedDelegationLaunch: orchestrator.noteLinkedDelegationLaunch,
     readLinkedDelegationLaunch: orchestrator.readLinkedDelegationLaunch,

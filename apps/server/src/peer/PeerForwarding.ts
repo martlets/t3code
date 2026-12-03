@@ -36,10 +36,7 @@ const MAX_WAIT_TIMEOUT_MS = 60 * 60 * 1_000;
 
 type Scope = McpInvocationContext.McpInvocationScope;
 
-export interface CallOptions {
-  /** Refuse the call unless it goes through this generation of the link. */
-  readonly linkGeneration?: string | undefined;
-}
+export type CallOptions = PeerMcpClient.PeerCallOptions;
 
 /**
  * Runs T3 MCP tools in a linked environment for an agent here. The tool's own
@@ -160,7 +157,7 @@ const make = Effect.gen(function* () {
       arguments: args,
       limits,
       success: success as Schema.Decoder<A>,
-      linkGeneration: options?.linkGeneration,
+      ...options,
     });
   });
 

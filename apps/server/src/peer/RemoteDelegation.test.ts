@@ -38,6 +38,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -3240,9 +3241,15 @@ it.effect("a recorded retry returns its task without asking there for projects",
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect.each([true, false])(
-  "a Stop committed before the first send prevents the launch (subscriber started: %s)",
-  (subscriberStarted) =>
+it.effect.each([
+  { pauseAt: "reservation", subscriberStarted: true },
+  { pauseAt: "reservation", subscriberStarted: false },
+  { pauseAt: "address lookup", subscriberStarted: false },
+  { pauseAt: "initialize", subscriberStarted: false },
+  { pauseAt: "renewal", subscriberStarted: false },
+])(
+  "a Stop during $pauseAt prevents a launch send (subscriber started: $subscriberStarted)",
+  ({ pauseAt, subscriberStarted }) =>
     Effect.scoped(
       Effect.gen(function* () {
         const child = yield* makeBoxThread;
@@ -3252,14 +3259,42 @@ it.effect.each([true, false])(
         >([]);
         const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
         const released = yield* Queue.unbounded<string>();
-        const reserved = yield* Deferred.make<void>();
-        const resume = yield* Deferred.make<void>();
+        const paused = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const pause = () => {
+          paused.resolve();
+          return resume.promise;
+        };
         const a = yield* makeLaptop(database, offers, undefined, {
           released,
-          afterReserve: Deferred.succeed(reserved, undefined).pipe(
-            Effect.andThen(Deferred.await(resume)),
-          ),
+          ...(pauseAt === "reservation" ? { afterReserve: Effect.promise(pause) } : {}),
         });
+        let launchSends = 0;
+        let initializations = 0;
+        let held = false;
+        const fetchPeer = yield* FetchHttpClient.Fetch;
+        const fetch: typeof fetchPeer = async (url, init) => {
+          const path = new URL(String(url)).pathname;
+          const raw = init?.body;
+          const json = raw instanceof Uint8Array ? new TextDecoder().decode(raw) : raw;
+          const body = typeof json === "string" ? JSON.parse(json) : undefined;
+          if (body?.method === "initialize") initializations++;
+          if (
+            !held &&
+            ((pauseAt === "address lookup" && path === "/.well-known/t3/environment") ||
+              (body?.method === "initialize" &&
+                (pauseAt === "initialize" || (pauseAt === "renewal" && initializations === 2))))
+          ) {
+            held = true;
+            await pause();
+          }
+          if (body?.params?.name === "t3_thread_launch") {
+            launchSends++;
+            if (pauseAt === "renewal" && launchSends === 1)
+              return new Response(null, { status: 404 });
+          }
+          return fetchPeer(url, init);
+        };
         yield* linkTo(a.links, peer, "full-access");
         yield* seedParent(a);
         if (subscriberStarted) yield* a.remote.start();
@@ -3274,8 +3309,10 @@ it.effect.each([true, false])(
             target: { environmentId: box.environmentId, projectId: boxProject },
             clientRequestId: "stop-after-reservation",
           })
-          .pipe(Effect.forkScoped);
-        yield* Deferred.await(reserved);
+          .pipe(Effect.provideService(FetchHttpClient.Fetch, fetch), Effect.forkScoped);
+        yield* Effect.promise(() => paused.promise);
+        const sendsBeforeStop = pauseAt === "renewal" ? 1 : 0;
+        expect(launchSends).toBe(sendsBeforeStop);
         expect(yield* a.threads.listLinkedDelegationReservations).toHaveLength(1);
 
         yield* a.orchestrator.dispatch({
@@ -3284,11 +3321,12 @@ it.effect.each([true, false])(
           commandId: CommandId.make("command:stop:after-reservation"),
         });
         if (subscriberStarted) yield* Queue.take(released);
-        yield* Deferred.succeed(resume, undefined);
+        resume.resolve();
         const result = yield* Fiber.join(caller);
-        if (!subscriberStarted) yield* Queue.take(released);
+        expect(launchSends).toBe(sendsBeforeStop);
         expect(result.isError).toBe(true);
         expect(JSON.stringify(result.content)).toContain("stopped or has ended");
+        if (!subscriberStarted) yield* Queue.take(released);
         expect({
           launchRequests: yield* Ref.get(launchRequests),
           launched: yield* Ref.get(child.launched),

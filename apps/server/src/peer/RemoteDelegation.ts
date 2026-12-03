@@ -342,21 +342,22 @@ const make = Effect.gen(function* () {
             taskId: recordedTaskId,
           })
           .pipe(
-            Effect.catchTag("SqlError", (cause) =>
-              Effect.logWarning("remote-delegation.read-record-failed", {
-                parentThreadId: scope.thread.threadId,
-                cause,
-              }).pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new OrchestratorMcpFailure({
-                      code: "orchestration_error",
-                      message: "Unable to read the delegated task.",
-                    }),
+            Effect.catchTags({
+              SqlError: (cause) =>
+                Effect.logWarning("remote-delegation.read-record-failed", {
+                  parentThreadId: scope.thread.threadId,
+                  cause,
+                }).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: "Unable to read the delegated task.",
+                      }),
+                    ),
                   ),
                 ),
-              ),
-            ),
+            }),
           );
         if (record !== undefined) return yield* answerRecorded(record.task, record.saved);
         const projectId = yield* resolveRemoteProject(
@@ -402,11 +403,8 @@ const make = Effect.gen(function* () {
           requestNamespace: scope.requestNamespace,
           launchJson: yield* encodeLaunch(launch).pipe(Effect.orDie),
         };
-        // The parent owes the launch from before it is sent until a task here owns its thread there,
-        // or that thread is stopped, or the launch is withdrawn there, so a fence either refuses it
-        // here or counts it. start() leaves a reservation a call owns alone; a Stop withdraws it.
-        // From before its transaction until this call ends, a Stop of its run finds it here too, so
-        // a Stop that commits right after the reservation still withdraws it and nothing is sent.
+        // Track the call before reserving so Stop can find it even while the commit is returning.
+        // The parent owes the reservation until a local task owns the launch, or it is settled there.
         const admitting: Admitting = { reservation, stopped: false };
         admittingCalls.add(admitting);
         return yield* Effect.gen(function* () {
@@ -478,42 +476,47 @@ const make = Effect.gen(function* () {
             Effect.catchCause(() => resolveLater),
           );
           return yield* Effect.gen(function* () {
-            // Stop may have committed while its event is still waiting to be delivered.
-            const canSend = yield* threads.canSendLinkedDelegation(reservation).pipe(
-              Effect.tapError((cause) =>
-                Effect.logWarning("remote-delegation.check-send-failed", {
-                  parentThreadId: scope.thread.threadId,
-                  cause,
-                }).pipe(Effect.andThen(resolveLater)),
-              ),
-              Effect.mapError(
-                () =>
-                  new OrchestratorMcpFailure({
-                    code: "orchestration_error",
-                    message: "Unable to confirm the delegated task can start.",
-                  }),
-              ),
-            );
-            if (!canSend || admitting.stopped) {
-              yield* resolveLater;
-              return yield* new OrchestratorMcpFailure({
-                code: "parent_not_active",
-                message: "This run was stopped or has ended, so it cannot start delegated tasks.",
-              });
-            }
+            const stopped = new OrchestratorMcpFailure({
+              code: "parent_not_active",
+              message: "This run was stopped or has ended, so it cannot start delegated tasks.",
+            });
+            const dispatchRequest: NonNullable<PeerForwarding.CallOptions["dispatchRequest"]> = (
+              send,
+            ) =>
+              threads
+                .dispatchLinkedDelegation(reservation, () => {
+                  if (admitting.stopped) return false;
+                  send();
+                  return true;
+                })
+                .pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logWarning("remote-delegation.check-send-failed", {
+                      parentThreadId: scope.thread.threadId,
+                      cause,
+                    }),
+                  ),
+                  Effect.mapError(
+                    () =>
+                      new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: "Unable to confirm the delegated task can start.",
+                      }),
+                  ),
+                  Effect.flatMap((sent) => (sent ? Effect.void : Effect.fail(stopped))),
+                );
             const launched = yield* forwarding
-              .call(
-                scope,
-                ProjectToolkit.tools.t3_thread_launch,
-                target.environmentId,
-                launch,
-                pinned,
-              )
+              .call(scope, ProjectToolkit.tools.t3_thread_launch, target.environmentId, launch, {
+                ...pinned,
+                dispatchRequest,
+              })
               .pipe(
                 // A retry of a saved reservation may follow a launch that was accepted there, so
                 // only a withdrawal there settles it.
                 Effect.tapError((error) =>
-                  mayHaveLaunched(error) || reserved === "existing" ? resolveLater : release,
+                  error === stopped || mayHaveLaunched(error) || reserved === "existing"
+                    ? resolveLater
+                    : release,
                 ),
               );
             // The first thread this launch named is the evidence of what it owns; until a task here
