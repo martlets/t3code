@@ -1,3 +1,7 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
@@ -1358,6 +1362,40 @@ effectIt.effect.each([
       );
       expect(harness.projection().providerThreads[0]?.handoffIds).toEqual(handoffIds);
     }),
+);
+
+effectIt.effect.each([true, false])(
+  "checks STOP at the adapter boundary (configured holder: %s)",
+  (scoped) =>
+    Effect.gen(function* () {
+      const temp = yield* Effect.acquireRelease(
+        Effect.sync(() => mkdtempSync(join(tmpdir(), "t3-provider-stop-"))),
+        (directory) => Effect.sync(() => rmSync(directory, { recursive: true, force: true })),
+      );
+      const stopPath = join(temp, "STOP");
+      const harness = makeLocalCommandHarness({
+        text: "Send this previously queued input",
+        sideChat: { contextRun: "current", nativeForkFrom: "idle" },
+      });
+      const threadId = harness.projection().thread.id;
+      const actualStart = harness.startRootRun.getMockImplementation()!;
+      harness.startRootRun.mockImplementation((input) =>
+        Effect.sync(() => writeFileSync(stopPath, "")).pipe(
+          Effect.andThen(() => actualStart(input)),
+        ),
+      );
+
+      const result = yield* Effect.exit(
+        harness.start.pipe(
+          Effect.provideService(HostProcess.Environment, {
+            T3CODE_SUPERVISOR_STOP_THREAD_ID: scoped ? threadId : "supervisor:retired",
+            T3CODE_SUPERVISOR_STOP_PATH: stopPath,
+          }),
+        ),
+      );
+      expect(result._tag).toBe(scoped ? "Failure" : "Success");
+      expect(harness.startTurn).toHaveBeenCalledTimes(scoped ? 0 : 1);
+    }).pipe(Effect.scoped),
 );
 
 effectIt.effect.each([
