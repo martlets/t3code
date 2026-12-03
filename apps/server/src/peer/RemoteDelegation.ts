@@ -27,6 +27,7 @@ import type * as Tool from "effect/ai/Tool";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
+import { assertThreadAdmitsNewWork } from "../mcp/threadAccess.ts";
 import {
   resolveInteractionMode,
   resolveRuntimeMode,
@@ -213,6 +214,8 @@ const make = Effect.gen(function* () {
           message: "Delegated tasks require an active run owned by this MCP provider session.",
         });
       }
+      // The launch there happens before the record here, so a fenced parent is refused first.
+      yield* assertThreadAdmitsNewWork(threads, scope.thread.threadId);
       const parentNodeId = parentRun.rootNodeId;
       const { target } = input;
       // A worktree there would branch from a commit this checkout has and the

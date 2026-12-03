@@ -173,10 +173,6 @@ import {
   supervisorCustodyBinding,
   verifySupervisorStartFence,
 } from "./orchestration-v2/SupervisorColdCandidate.ts";
-import {
-  readThreadAdmissionFence,
-  setThreadAdmissionFence,
-} from "./orchestration-v2/ThreadAdmissionFence.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
@@ -1956,7 +1952,7 @@ export const layerWsRpc = (
         // Both run in a write transaction, so the fence and its readback are ordered against
         // every start the writer lane admits.
         [ORCHESTRATION_V2_WS_METHODS.setThreadAdmissionFence]: (input) =>
-          sql.withTransaction(setThreadAdmissionFence(sql, input)).pipe(
+          threadManagement.setThreadAdmissionFence(input).pipe(
             Effect.mapError((cause) =>
               cause._tag === "ThreadAdmissionFenceRefusedError"
                 ? new OrchestrationV2ThreadAdmissionFenceError({
@@ -1970,8 +1966,8 @@ export const layerWsRpc = (
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadAdmissionFence]: (input) =>
-          sql
-            .withTransaction(readThreadAdmissionFence(sql, input.threadId))
+          threadManagement
+            .getThreadAdmissionFence(input.threadId)
             .pipe(
               Effect.mapError(
                 (cause) =>

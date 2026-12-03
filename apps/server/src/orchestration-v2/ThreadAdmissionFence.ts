@@ -17,6 +17,17 @@ import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 const FENCES_TABLE = "orchestration_v2_thread_fences";
 
 const TERMINAL_RUN_STATUSES = ["completed", "failed", "cancelled", "interrupted", "rolled_back"];
+const TERMINAL_TASK_STATUSES = ["completed", "failed", "cancelled", "interrupted"];
+
+// Provider work a fence holds in the outbox instead of failing: it stays pending until the fence
+// clears. Interrupts, responses, rollbacks, checkpoints and cleanup are not held, so Stop and
+// completion bookkeeping keep running on a fenced thread.
+export const FENCE_HELD_EFFECT_TYPES = [
+  "provider-turn.start",
+  "provider-turn.restart",
+  "provider-turn.steer",
+  "provider-runtime.continue",
+] as const satisfies ReadonlyArray<PendingOrchestrationEffectV2["request"]["type"]>;
 
 type FenceRow = {
   readonly thread_id: string;
@@ -40,7 +51,7 @@ export class ThreadAdmissionFenceRefusedError extends Schema.TaggedError<ThreadA
   "ThreadAdmissionFenceRefusedError",
   {
     threadId: Schema.String,
-    reason: Schema.Literals(["thread-missing", "conflict", "retired", "unsettled"]),
+    reason: Schema.Literals(["thread-missing", "conflict", "retired", "unsettled", "cleared"]),
   },
 ) {}
 
@@ -52,17 +63,36 @@ const hasFencesTable = (sql: SqlClient.SqlClient) =>
     LIMIT 1
   `.pipe(Effect.map((rows) => rows.length > 0));
 
-const ensureFencesTable = (sql: SqlClient.SqlClient) => sql`
-  CREATE TABLE IF NOT EXISTS orchestration_v2_thread_fences (
-    thread_id TEXT PRIMARY KEY,
-    seat TEXT NOT NULL,
-    generation INTEGER NOT NULL,
-    fence_id TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('drain_only', 'retired')),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  )
-`;
+// The outbox creates these at startup because its claim reads the fences. A clear leaves a
+// row in orchestration_v2_thread_fence_clears, so a delayed replay of that fence's set is
+// refused instead of reinstalling it. Neither table needs a migration: older builds ignore them.
+export const ensureThreadAdmissionFenceTables = (sql: SqlClient.SqlClient) =>
+  Effect.all(
+    [
+      sql`
+        CREATE TABLE IF NOT EXISTS orchestration_v2_thread_fences (
+          thread_id TEXT PRIMARY KEY,
+          seat TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          fence_id TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('drain_only', 'retired')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+      `,
+      sql`
+        CREATE TABLE IF NOT EXISTS orchestration_v2_thread_fence_clears (
+          thread_id TEXT NOT NULL,
+          fence_id TEXT NOT NULL,
+          seat TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          cleared_at TEXT NOT NULL,
+          PRIMARY KEY (thread_id, fence_id)
+        )
+      `,
+    ],
+    { discard: true },
+  );
 
 const readFenceRow = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, threadId: string) {
   if (!(yield* hasFencesTable(sql))) return undefined;
@@ -86,19 +116,70 @@ const toFence = (row: FenceRow): OrchestrationV2ThreadAdmissionFence =>
     updatedAt: row.updated_at,
   }) as OrchestrationV2ThreadAdmissionFence;
 
-// Called inside T3's SQLite writer transaction, before it can publish any start. The targets are
-// guardSupervisorStarts' (new runs, provider turn starts and restarts, queue controls) plus
-// steers, which add input to a running turn. Other threads, including running delegated
-// children of a fenced root, are untouched.
+const refuseStart = Effect.fn("ThreadAdmissionFence.refuseStart")(function* (
+  threadId: string,
+  state: string,
+) {
+  yield* Effect.logWarning("Thread admission fence refused a start", { threadId, state });
+  return yield* new ThreadAdmissionFencedError({ threadId, state });
+});
+
+const countOutstandingTasks = (sql: SqlClient.SqlClient, threadId: string) =>
+  sql<{ readonly count: number }>`
+    SELECT COUNT(*) AS count
+    FROM orchestration_v2_projection_subagents
+    WHERE thread_id = ${threadId}
+      AND origin = 'app_owned'
+      AND (
+        NOT (${sql.in("status", TERMINAL_TASK_STATUSES)})
+        OR COALESCE(completion_delivery_state, '') IN ('pending', 'claimed')
+      )
+  `.pipe(Effect.map((rows) => rows[0]?.count ?? 0));
+
+export interface ThreadAdmissionFenceGuardOptions {
+  /** The parent of a `delegated_task.request` or `delegated_task.remote.request`. */
+  readonly delegationOwnerThreadId?: ThreadId | undefined;
+  /** The thread a `thread.archive` closes. */
+  readonly archiveThreadId?: ThreadId | undefined;
+}
+
+// Runs in T3's writer transaction. A fenced thread takes no new run, turn start, steer or queue
+// control, and owns no new work: no delegated task it requests or follows up, no first run it
+// sends to a thread without runs, no archive while it owes delegated results. Its running
+// children, their own wakes and their results are untouched.
 export const guardThreadAdmissionFences = Effect.fn("ThreadAdmissionFence.guardStarts")(function* (
   sql: SqlClient.SqlClient,
   events: ReadonlyArray<OrchestrationV2DomainEvent>,
   effects: ReadonlyArray<PendingOrchestrationEffectV2>,
   queueControlThreadId?: ThreadId,
+  options?: ThreadAdmissionFenceGuardOptions,
 ) {
+  const archiveThreadId = options?.archiveThreadId;
   const targets = new Set<string>();
+  const runThreads = new Set<string>();
+  const newTaskIds = new Map<string, Array<string>>();
+  const sentRuns = new Map<string, Set<string>>();
   for (const event of events) {
-    if (event.type === "run.created") targets.add(event.threadId);
+    if (event.type === "run.created") {
+      targets.add(event.threadId);
+      runThreads.add(event.threadId);
+    } else if (event.type === "subagent.updated" && event.payload.origin === "app_owned") {
+      const ids = newTaskIds.get(event.threadId) ?? [];
+      ids.push(event.payload.id);
+      newTaskIds.set(event.threadId, ids);
+    }
+  }
+  for (const event of events) {
+    if (
+      event.type === "message.updated" &&
+      event.payload.senderThreadId !== undefined &&
+      event.payload.senderThreadId !== event.threadId &&
+      runThreads.has(event.threadId)
+    ) {
+      const sent = sentRuns.get(event.payload.senderThreadId) ?? new Set<string>();
+      sent.add(event.threadId);
+      sentRuns.set(event.payload.senderThreadId, sent);
+    }
   }
   for (const effect of effects) {
     if (
@@ -110,25 +191,57 @@ export const guardThreadAdmissionFences = Effect.fn("ThreadAdmissionFence.guardS
     }
   }
   if (queueControlThreadId !== undefined) targets.add(queueControlThreadId);
-  if (targets.size === 0) return;
+  const owners = new Set<string>([...newTaskIds.keys(), ...sentRuns.keys()]);
+  if (archiveThreadId !== undefined) owners.add(archiveThreadId);
+  if (targets.size === 0 && owners.size === 0) return;
   if (!(yield* hasFencesTable(sql))) return;
 
   const rows = yield* sql<{ readonly thread_id: string; readonly state: string }>`
     SELECT thread_id, state
     FROM orchestration_v2_thread_fences
-    WHERE ${sql.in("thread_id", Array.from(targets))}
-    LIMIT 1
+    WHERE ${sql.in("thread_id", [...new Set([...targets, ...owners])])}
   `;
-  const fenced = rows[0];
-  if (fenced === undefined) return;
-  yield* Effect.logWarning("Thread admission fence refused a start", {
-    threadId: fenced.thread_id,
-    state: fenced.state,
-  });
-  return yield* new ThreadAdmissionFencedError({
-    threadId: fenced.thread_id,
-    state: fenced.state,
-  });
+  if (rows.length === 0) return;
+  const fences = new Map(rows.map((row) => [row.thread_id, row.state]));
+
+  for (const threadId of targets) {
+    const state = fences.get(threadId);
+    if (state !== undefined) return yield* refuseStart(threadId, state);
+  }
+  for (const [threadId, ids] of newTaskIds) {
+    const state = fences.get(threadId);
+    // A task a child's own wake records stays owed to the root and keeps retirement pending.
+    if (
+      state === undefined ||
+      (threadId !== options?.delegationOwnerThreadId && !sentRuns.has(threadId))
+    ) {
+      continue;
+    }
+    // Updates to tasks it already owns, such as a child's result, are bookkeeping.
+    const existing = yield* sql<{ readonly subagent_id: string }>`
+      SELECT subagent_id
+      FROM orchestration_v2_projection_subagents
+      WHERE ${sql.in("subagent_id", ids)}
+    `;
+    const known = new Set(existing.map((row) => row.subagent_id));
+    if (ids.some((id) => !known.has(id))) return yield* refuseStart(threadId, state);
+  }
+  for (const [senderThreadId, threadIds] of sentRuns) {
+    const state = fences.get(senderThreadId);
+    if (state === undefined) continue;
+    const started = yield* sql<{ readonly thread_id: string }>`
+      SELECT DISTINCT thread_id
+      FROM orchestration_v2_projection_runs
+      WHERE ${sql.in("thread_id", Array.from(threadIds))}
+    `;
+    if (started.length < threadIds.size) return yield* refuseStart(senderThreadId, state);
+  }
+  if (archiveThreadId !== undefined) {
+    const state = fences.get(archiveThreadId);
+    if (state !== undefined && (yield* countOutstandingTasks(sql, archiveThreadId)) > 0) {
+      return yield* refuseStart(archiveThreadId, state);
+    }
+  }
 });
 
 // The caller runs this in a write transaction, so the readback is ordered against every start.
@@ -149,18 +262,33 @@ export const readThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.read")(f
     WHERE thread_id = ${threadId}
       AND status = 'pending'
   `;
+  const effects = yield* sql<{ readonly count: number }>`
+    SELECT COUNT(*) AS count
+    FROM orchestration_v2_effect_outbox
+    WHERE thread_id = ${threadId}
+      AND status IN ('pending', 'running')
+      AND ${sql.in("effect_type", FENCE_HELD_EFFECT_TYPES)}
+  `;
   return {
     threadId,
     fence: row === undefined ? null : toFence(row),
     activeRunCount: runs[0]?.count ?? 0,
     pendingRequestCount: requests[0]?.count ?? 0,
+    unsettledEffectCount: effects[0]?.count ?? 0,
+    outstandingTaskCount: yield* countOutstandingTasks(sql, threadId),
   } satisfies OrchestrationV2ThreadAdmissionFenceReadback;
 });
 
-// drain_only -> retired is the only state change. One fence id owns a thread until it is
-// cleared, which only a drain_only fence allows. Replays with the same id and state succeed,
-// and clearing a thread with no fence is a no-op. With requireSettled, a new fence is refused
-// while the thread has a running or queued run or a pending request, checked in this transaction.
+const isSettled = (readback: OrchestrationV2ThreadAdmissionFenceReadback) =>
+  readback.activeRunCount === 0 &&
+  readback.pendingRequestCount === 0 &&
+  readback.unsettledEffectCount === 0 &&
+  readback.outstandingTaskCount === 0;
+
+// drain_only -> retired is the only change; only drain_only clears, and a cleared fence id never
+// returns. Same-owner replays and clearing no fence are no-ops. requireSettled refuses a new
+// fence while work is unsettled, read in this transaction. Retiring always requires settled
+// work, so nothing owed is stranded on a thread that never lifts.
 export const setThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.set")(function* (
   sql: SqlClient.SqlClient,
   input: OrchestrationV2SetThreadAdmissionFenceInput,
@@ -177,6 +305,7 @@ export const setThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.set")(fun
     return yield* refuse("thread-missing");
   }
 
+  yield* ensureThreadAdmissionFenceTables(sql);
   const existing = yield* readFenceRow(sql, input.threadId);
   const now = DateTime.formatIso(yield* DateTime.now);
   const sameOwner =
@@ -184,20 +313,32 @@ export const setThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.set")(fun
     existing.fence_id === input.fenceId &&
     existing.seat === input.seat &&
     existing.generation === input.generation;
+  const requireSettledWork = Effect.gen(function* () {
+    if (!isSettled(yield* readThreadAdmissionFence(sql, input.threadId))) {
+      return yield* refuse("unsettled");
+    }
+  });
 
   if (input.state === "cleared") {
     if (existing === undefined) return yield* readThreadAdmissionFence(sql, input.threadId);
     if (!sameOwner) return yield* refuse("conflict");
     if (existing.state === "retired") return yield* refuse("retired");
     yield* sql`DELETE FROM orchestration_v2_thread_fences WHERE thread_id = ${input.threadId}`;
+    yield* sql`
+      INSERT OR IGNORE INTO orchestration_v2_thread_fence_clears (
+        thread_id, fence_id, seat, generation, cleared_at
+      )
+      VALUES (${input.threadId}, ${input.fenceId}, ${input.seat}, ${input.generation}, ${now})
+    `;
   } else if (existing === undefined) {
-    if (input.requireSettled === true) {
-      const current = yield* readThreadAdmissionFence(sql, input.threadId);
-      if (current.activeRunCount > 0 || current.pendingRequestCount > 0) {
-        return yield* refuse("unsettled");
-      }
-    }
-    yield* ensureFencesTable(sql);
+    const cleared = yield* sql<{ readonly present: number }>`
+      SELECT 1 AS present
+      FROM orchestration_v2_thread_fence_clears
+      WHERE thread_id = ${input.threadId} AND fence_id = ${input.fenceId}
+      LIMIT 1
+    `;
+    if (cleared.length > 0) return yield* refuse("cleared");
+    if (input.requireSettled === true || input.state === "retired") yield* requireSettledWork;
     yield* sql`
       INSERT INTO orchestration_v2_thread_fences (
         thread_id, seat, generation, fence_id, state, created_at, updated_at
@@ -212,6 +353,7 @@ export const setThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.set")(fun
   } else if (existing.state === "retired" && input.state === "drain_only") {
     return yield* refuse("retired");
   } else if (existing.state !== input.state) {
+    yield* requireSettledWork;
     yield* sql`
       UPDATE orchestration_v2_thread_fences
       SET state = ${input.state}, updated_at = ${now}

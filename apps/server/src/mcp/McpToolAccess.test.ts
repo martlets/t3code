@@ -31,6 +31,7 @@ const backgroundThreadId = ThreadId.make("thread:background");
 const oldProviderThreadId = ThreadId.make("thread:old-provider-background");
 const archivedThreadId = ThreadId.make("thread:archived-background");
 const unknownOwnerThreadId = ThreadId.make("thread:unknown-background-owner");
+const fencedThreadId = ThreadId.make("engineer:fenced-for-handover");
 
 const backgroundShell = (threadId: ThreadId, providerInstanceId: ProviderInstanceId) => ({
   ...liveThreadShell(threadId, { activeRunId: null }),
@@ -46,6 +47,7 @@ const shells = new Map([
     liveThreadShell(planThreadId, { runtimeMode: "approval-required", interactionMode: "plan" }),
   ],
   [fullAccessThreadId, liveThreadShell(fullAccessThreadId)],
+  [fencedThreadId, liveThreadShell(fencedThreadId)],
   [endedThreadId, liveThreadShell(endedThreadId, { activeRunId: null })],
   [backgroundThreadId, backgroundShell(backgroundThreadId, ProviderInstanceId.make("codex"))],
   [oldProviderThreadId, backgroundShell(oldProviderThreadId, ProviderInstanceId.make("claude"))],
@@ -64,6 +66,31 @@ const shells = new Map([
     },
   ],
 ]);
+
+// Only the seat root fenced for handover has a fence.
+const threadFences = {
+  getThreadShell: (threadId: ThreadId) => Effect.succeed(shells.get(threadId) ?? null),
+  getThreadAdmissionFence: (threadId: ThreadId) =>
+    Effect.succeed({
+      threadId,
+      fence:
+        threadId === fencedThreadId
+          ? {
+              threadId,
+              seat: "System Engineer",
+              generation: 15,
+              fenceId: "engineer-fence:mcp",
+              state: "drain_only" as const,
+              createdAt: "2026-12-03T00:00:00.000Z",
+              updatedAt: "2026-12-03T00:00:00.000Z",
+            }
+          : null,
+      activeRunCount: 1,
+      pendingRequestCount: 0,
+      unsettledEffectCount: 0,
+      outstandingTaskCount: 0,
+    }),
+};
 
 const threadCaller = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
   environmentId: EnvironmentId.make("environment"),
@@ -309,6 +336,9 @@ it.effect.each([
   ["starts_threads", supervisedClient, {}, "approval-required/default"],
   ["starts_threads", supervisedClient, { runtimeMode: "auto" }, "runtime_mode_escalation_denied"],
   ["starts_threads", fullAccessClient, { runtimeMode: "full-access" }, "full-access/default"],
+  // A seat root fenced for handover starts nothing new; its other tools still run.
+  ["starts_threads", threadCaller(fencedThreadId), {}, "parent_not_active"],
+  ["acts_as_caller", threadCaller(fencedThreadId), {}, "ran"],
 
   ["writes_environment", fullAccess, {}, "ran"],
   ["writes_environment", supervised, {}, "capability_denied"],
@@ -318,13 +348,7 @@ it.effect.each([
 ] as const)("%s from %o with %o: %s", ([tool, scope, args, expected]) =>
   call(tool, scope, args).pipe(
     Effect.map((outcome) => expect(outcome).toBe(expected)),
-    Effect.provide(
-      probeServer(
-        Layer.mock(ThreadManagement.ThreadManagementService)({
-          getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
-        }),
-      ),
-    ),
+    Effect.provide(probeServer(Layer.mock(ThreadManagement.ThreadManagementService)(threadFences))),
   ),
 );
 
@@ -393,11 +417,7 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
   }),
 ).pipe(
   Layer.provideMerge(McpServer.McpServer.layer),
-  Layer.provideMerge(
-    Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
-    }),
-  ),
+  Layer.provideMerge(Layer.mock(ThreadManagement.ThreadManagementService)(threadFences)),
   // Stands in for the linked environment, answering with where the call went.
   Layer.provide(
     Layer.mock(PeerForwarding.PeerForwarding)({
@@ -424,6 +444,7 @@ it.effect.each([
     "interaction_mode_escalation_denied",
   ],
   ["starts_threads", plan, { environmentId: box }, "starts_threads in environment-box"],
+  ["starts_threads", threadCaller(fencedThreadId), { environmentId: box }, "parent_not_active"],
   ["writes_environment", supervised, { environmentId: box }, "capability_denied"],
   [
     "writes_environment",

@@ -1,5 +1,3 @@
-import * as SqlClient from "effect/sql/SqlClient";
-import { setThreadAdmissionFence } from "./ThreadAdmissionFence.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -3039,26 +3037,26 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
     }),
   );
 
-  it.effect("preserves a late delegated result when its parent retires", () =>
+  it.effect("keeps a late delegated result owed while its fenced parent waits to retire", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
       const now = yield* DateTime.now;
-      const threadId = ThreadId.make("thread:settled-only-restart");
-      const projectId = ProjectId.make("project:settled-only-restart");
-      const runId = RunId.make("run:settled-only-restart");
-      const rootNodeId = NodeId.make("node:settled-only-restart-root");
+      const threadId = ThreadId.make("thread:fenced-retirement-parent");
+      const projectId = ProjectId.make("project:fenced-retirement-parent");
+      const runId = RunId.make("run:fenced-retirement-parent");
+      const rootNodeId = NodeId.make("node:fenced-retirement-parent-root");
       yield* seedParentWithTerminalTask({
         threadId,
         projectId,
         runId,
         rootNodeId,
-        taskId: NodeId.make("node:settled-only-restart-settled"),
+        taskId: NodeId.make("node:fenced-retirement-parent-settled"),
         deliveryState: "delivered",
         now,
       });
       yield* eventSink.write({
-        commandId: reconcileCommandId("settled-only-restart"),
+        commandId: reconcileCommandId("fenced-retirement-parent"),
         events: [
           runEvent({
             threadId,
@@ -3077,34 +3075,67 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         projectId,
         parentRunId: runId,
         rootNodeId,
-        name: "settled-only-restart-child",
+        name: "fenced-retirement-child",
         completionWake: "settled_only",
         continuationPending: false,
         now,
       });
+      const fence = { threadId, seat: "System Engineer", generation: 1, fenceId: "retire-fixture" };
 
-      const sql = yield* SqlClient.SqlClient;
-      const fence = { threadId, seat: "System Engineer", generation: 1, fenceId: "review-fixture" };
-      const readback = yield* sql.withTransaction(
-        setThreadAdmissionFence(sql, { ...fence, state: "retired", requireSettled: true }),
-      );
-      assert.equal(readback.activeRunCount, 0);
-      yield* orchestrator.dispatch({
-        type: "thread.archive",
-        commandId: CommandId.make("command:review-archive"),
-        threadId,
-        createdBy: "user",
-        creationSource: "web",
+      // The parent's runs are settled, but it still owes its child's result.
+      for (const input of [
+        { ...fence, state: "retired" as const, requireSettled: true },
+        { ...fence, state: "drain_only" as const, requireSettled: true },
+      ]) {
+        const refused = yield* orchestrator.setThreadAdmissionFence(input).pipe(Effect.flip);
+        assert.equal(refused._tag, "ThreadAdmissionFenceRefusedError");
+        assert.equal(
+          refused._tag === "ThreadAdmissionFenceRefusedError" && refused.reason,
+          "unsettled",
+        );
+      }
+      const drained = yield* orchestrator.setThreadAdmissionFence({
+        ...fence,
+        state: "drain_only",
       });
-      yield* orchestrator.recoverDelegatedTasks;
-
-      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(drained.activeRunCount, 0);
+      assert.equal(drained.outstandingTaskCount, 1);
+      const retire = yield* orchestrator
+        .setThreadAdmissionFence({ ...fence, state: "retired" })
+        .pipe(Effect.flip);
       assert.equal(
-        projection.subagents.find((row) => row.id === child.taskId)?.completionDelivery?.state,
+        retire._tag === "ThreadAdmissionFenceRefusedError" && retire.reason,
+        "unsettled",
+      );
+      const archive = yield* orchestrator
+        .dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("command:fenced-retirement-archive"),
+          threadId,
+        })
+        .pipe(Effect.flip);
+      assert.equal(archive._tag, "OrchestratorThreadAdmissionFencedError");
+
+      // Recovery under the fence neither delivers nor drops the result.
+      yield* orchestrator.recoverDelegatedTasks;
+      const held = yield* orchestrator.getThreadProjection(threadId);
+      assert.isNull(held.thread.archivedAt);
+      assert.notEqual(
+        held.subagents.find((row) => row.id === child.taskId)?.completionDelivery?.state,
+        "disposed",
+      );
+      assert.equal((yield* orchestrator.getThreadAdmissionFence(threadId)).outstandingTaskCount, 1);
+
+      // Lifting the drain fence delivers it to the parent as before.
+      yield* orchestrator.setThreadAdmissionFence({ ...fence, state: "cleared" });
+      yield* orchestrator.recoverDelegatedTasks;
+      const delivered = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        delivered.subagents.find((row) => row.id === child.taskId)?.completionDelivery?.state,
         "claimed",
       );
       assert.deepEqual(
-        projection.runs.find((row) => row.id === runId)?.delegatedCompletion?.delivery?.taskIds,
+        delivered.runs.find((row) => row.id === runId)?.delegatedCompletion?.delivery?.taskIds,
         [child.taskId],
       );
     }),

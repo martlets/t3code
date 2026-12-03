@@ -27,6 +27,7 @@ import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes
 import {
   assertFullAccess,
   assertLiveCaller,
+  assertThreadAdmitsNewWork,
   assertTargetWithinLimits,
   type Caller,
   loadCaller,
@@ -237,6 +238,10 @@ export const startsThreads = <P, A, E, R>(
   linked: "stamped" | { readonly refused: string },
 ) => {
   const started = Effect.fn("McpToolAccess.started")(function* (caller: Caller, params: P) {
+    // Runs before the launch here and before the call goes to a linked environment.
+    if (caller.caller !== undefined) {
+      yield* assertThreadAdmitsNewWork(caller.threads, caller.caller.id);
+    }
     const requested = modes(params);
     return {
       runtimeMode: yield* resolveRuntimeMode(caller.limits.runtimeMode, requested.runtimeMode),

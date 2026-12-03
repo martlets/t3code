@@ -28,6 +28,10 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { forkParked } from "../serverActivation.ts";
+import {
+  ensureThreadAdmissionFenceTables,
+  FENCE_HELD_EFFECT_TYPES,
+} from "./ThreadAdmissionFence.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -291,6 +295,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
   EffectOutboxV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    // The claim reads thread fences, so their table must exist before the first claim.
+    yield* ensureThreadAdmissionFenceTables(sql).pipe(Effect.orDie);
     const available = yield* Queue.dropping<void>(64);
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
@@ -310,7 +316,19 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         available,
         Array.from({ length: Math.min(64, Math.max(0, Math.floor(count))) }, () => undefined),
       ).pipe(Effect.asVoid);
+    // A fenced thread's provider turn work stays pending, and so durable, until the fence
+    // clears. The claim is one statement and the fence is set in a write transaction, so a start
+    // is either claimed before the fence (and counted by its readback) or held after it.
+    const fenceHolds = (alias: string) =>
+      sql`(
+        ${sql.literal(alias)}.effect_type IN ${sql.in(FENCE_HELD_EFFECT_TYPES)}
+        AND EXISTS (
+          SELECT 1 FROM orchestration_v2_thread_fences AS fence
+          WHERE fence.thread_id = ${sql.literal(alias)}.thread_id
+        )
+      )`;
     // Retry backoff must block later effects so turns cannot race a pending rollback.
+    // Held work does not block, so Stop and completion bookkeeping still run.
     const claimableCandidatePredicate = (
       availableBefore?: string,
       excludeRestartContinuations = false,
@@ -322,6 +340,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             : sql`candidate.available_at <= ${availableBefore}`
         }
         AND candidate.status = 'pending'
+        AND NOT ${fenceHolds("candidate")}
         AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active
@@ -331,6 +350,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               OR (
                 active.status = 'pending'
                 AND active.rowid < candidate.rowid
+                AND NOT ${fenceHolds("active")}
                 AND ${
                   excludeRestartContinuations
                     ? sql`active.effect_type != 'provider-runtime.continue'`

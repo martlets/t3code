@@ -1,5 +1,7 @@
 import type {
   GuestShareId,
+  OrchestrationV2SetThreadAdmissionFenceInput,
+  OrchestrationV2ThreadAdmissionFenceReadback,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
@@ -81,6 +83,8 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -127,7 +131,12 @@ import {
 } from "./NotificationMailbox.ts";
 import { EventSinkV2, EventSinkWriteError } from "./EventSink.ts";
 import { SupervisorStartFencedError } from "./SupervisorColdCandidate.ts";
-import { ThreadAdmissionFencedError } from "./ThreadAdmissionFence.ts";
+import {
+  readThreadAdmissionFence,
+  setThreadAdmissionFence,
+  ThreadAdmissionFencedError,
+  type ThreadAdmissionFenceRefusedError,
+} from "./ThreadAdmissionFence.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -364,6 +373,20 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  /**
+   * Sets, retires or clears a seat root's admission fence in a write transaction. A clear
+   * releases provider turn work the fence held and reconsiders the thread's queue, keeping
+   * user holds.
+   */
+  readonly setThreadAdmissionFence: (
+    input: OrchestrationV2SetThreadAdmissionFenceInput,
+  ) => Effect.Effect<
+    OrchestrationV2ThreadAdmissionFenceReadback,
+    ThreadAdmissionFenceRefusedError | SqlError.SqlError
+  >;
+  readonly getThreadAdmissionFence: (
+    threadId: ThreadId,
+  ) => Effect.Effect<OrchestrationV2ThreadAdmissionFenceReadback, SqlError.SqlError>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (threadId: ThreadId, sourceRunId: RunId) => Effect.Effect<void>;
   readonly delegatedTaskResultPending: (
@@ -1017,6 +1040,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const projects = yield* ProjectStore.ProjectStoreV2;
   const projectionStore = yield* ProjectionStoreV2;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
+  const sql = yield* SqlClient.SqlClient;
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
       Partial<Pick<OrchestrationV2ThreadProjection, "turnItems">>,
@@ -2426,6 +2450,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
     ),
   );
+
+  // The clear has committed, so a failure here only delays the queue to its next trigger.
+  const releaseAfterFenceClear = Effect.fn("Orchestrator.releaseAfterFenceClear")(function* (
+    threadId: ThreadId,
+  ) {
+    yield* effectOutbox.notifyAvailable();
+    if (yield* projectionStore.canStartQueuedRun(threadId)) {
+      yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
+    }
+  });
+
+  const setThreadAdmissionFenceAndRelease: OrchestratorV2Shape["setThreadAdmissionFence"] =
+    Effect.fn("Orchestrator.setThreadAdmissionFence")(function* (input) {
+      const readback = yield* sql.withTransaction(setThreadAdmissionFence(sql, input));
+      if (input.state === "cleared" && readback.fence === null) {
+        yield* releaseAfterFenceClear(input.threadId).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to release work after a thread admission fence cleared", {
+              threadId: input.threadId,
+              cause,
+            }),
+          ),
+        );
+      }
+      return readback;
+    });
 
   const dispatchDelegatedTaskCompletionDeliveryResolution = Effect.fn(
     "Orchestrator.dispatchDelegatedTaskCompletionDeliveryResolution",
@@ -14102,6 +14152,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   return OrchestratorV2.of({
     resumeQueuedRuns,
+    setThreadAdmissionFence: setThreadAdmissionFenceAndRelease,
+    getThreadAdmissionFence: Effect.fn("OrchestratorV2.getThreadAdmissionFence")((threadId) =>
+      sql.withTransaction(readThreadAdmissionFence(sql, threadId)),
+    ),
     recoverDelegatedTasks,
     recoverDelegatedTask,
     delegatedTaskResultPending,
@@ -14306,6 +14360,7 @@ export const layer: Layer.Layer<
   | ContextHandoffServiceV2
   | EffectOutbox.EffectOutboxV2
   | EventSinkV2
+  | SqlClient.SqlClient
   | IdAllocator.IdAllocatorV2
   | ProjectStore.ProjectStoreV2
   | ProviderAdapterRegistryV2

@@ -969,6 +969,15 @@ const layerBase: Layer.Layer<
               input.commandType === "queue.resume" || input.commandType === "queued-run.start"
                 ? input.threadId
                 : undefined,
+              {
+                delegationOwnerThreadId:
+                  input.commandType === "delegated_task.request" ||
+                  input.commandType === "delegated_task.remote.request"
+                    ? input.threadId
+                    : undefined,
+                archiveThreadId:
+                  input.commandType === "thread.archive" ? input.threadId : undefined,
+              },
             );
             const storedEvents = yield* eventStore.append({
               commandId: input.commandId,

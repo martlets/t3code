@@ -133,7 +133,7 @@ describe("ThreadAdmissionFence holds work owned by a draining root", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const cwd = yield* checkpointWorkspace("fence-adv-steer");
-        const { adapter, started, steered } = yield* makeAdapter(cwd);
+        const { adapter, started } = yield* makeAdapter(cwd);
         const db = SqlitePersistence.layerMemory;
         yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -177,7 +177,6 @@ describe("ThreadAdmissionFence holds work owned by a draining root", () => {
           );
           yield* worker.drain();
           yield* Fiber.join(running);
-          const first = started[0]!;
           assert.equal(started.length, 1);
 
           yield* sql.withTransaction(
@@ -185,20 +184,73 @@ describe("ThreadAdmissionFence holds work owned by a draining root", () => {
           );
 
           const parent = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
-          const result = yield* orchestrator.dispatch({
-            type: "delegated_task.request",
-            commandId: CommandId.make("new-helper-while-draining"),
-            parentThreadId: threadId,
-            parentRunId: parent.id,
-            parentNodeId: parent.rootNodeId!,
-            task: "test task",
+          const result = yield* orchestrator
+            .dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make("new-helper-while-draining"),
+              parentThreadId: threadId,
+              parentRunId: parent.id,
+              parentNodeId: parent.rootNodeId!,
+              task: "test task",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(Effect.exit);
+          assert.equal(result._tag, "Failure", "a draining parent cannot admit a new helper");
+          assert.lengthOf(
+            (yield* orchestrator.getThreadProjection(threadId)).subagents,
+            0,
+            "the refused request recorded no task",
+          );
+
+          // A thread the draining root launches cannot take its first run from the root.
+          const launched = ThreadId.make("thread:launched-by-draining-root");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-launched"),
+            threadId: launched,
+            projectId: ProjectId.make("project:fence-adv"),
+            title: "Launched",
             modelSelection,
             runtimeMode: "full-access",
             interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
             createdBy: "agent",
             creationSource: "mcp",
-          }).pipe(Effect.exit);
-          assert.equal(result._tag, "Failure", "a draining parent cannot admit a new helper");
+          });
+          const launch = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("launch-first-message"),
+              threadId: launched,
+              senderThreadId: threadId,
+              messageId: MessageId.make("message:launch-first"),
+              text: "work for the draining root",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(Effect.flip);
+          assert.equal(launch._tag, "OrchestratorThreadAdmissionFencedError");
+          assert.lengthOf((yield* orchestrator.getThreadProjection(launched)).runs, 0);
+          // The same thread still takes a person's message.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("launch-user-message"),
+            threadId: launched,
+            messageId: MessageId.make("message:launch-user"),
+            text: "user work",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.lengthOf((yield* orchestrator.getThreadProjection(launched)).runs, 1);
         }).pipe(
           Effect.provide(
             Layer.merge(
@@ -219,20 +271,13 @@ describe("ThreadAdmissionFence holds work owned by a draining root", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const cwd = yield* checkpointWorkspace("fence-adv-steer");
-        const { adapter, started, steered } = yield* makeAdapter(cwd);
+        const { adapter, started } = yield* makeAdapter(cwd);
         const db = SqlitePersistence.layerMemory;
         yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
           const sql = yield* SqlClient.SqlClient;
           const threadId = ThreadId.make("engineer:fence-adv-epoch15");
-          const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
-            orchestrator.streamDomainEvents.pipe(
-              Stream.filter(predicate),
-              Stream.take(1),
-              Stream.runDrain,
-              Effect.forkScoped,
-            );
           yield* orchestrator.dispatch({
             type: "thread.create",
             commandId: CommandId.make("create"),
@@ -262,7 +307,22 @@ describe("ThreadAdmissionFence holds work owned by a draining root", () => {
             setThreadAdmissionFence(sql, { threadId, ...FENCE, state: "drain_only" }),
           );
           yield* worker.drain();
-          assert.equal(started.length, 0, "the provider start already in the outbox must stay held");
+          assert.equal(
+            started.length,
+            0,
+            "the provider start already in the outbox must stay held",
+          );
+          const held = yield* orchestrator.getThreadAdmissionFence(threadId);
+          assert.strictEqual(held.unsettledEffectCount, 1, "the held start stays durable");
+          const refusedSettled = yield* orchestrator
+            .setThreadAdmissionFence({ threadId, ...FENCE, state: "retired" })
+            .pipe(Effect.flip);
+          assert.instanceOf(refusedSettled, ThreadAdmissionFenceRefusedError);
+          assert.strictEqual(refusedSettled.reason, "unsettled");
+
+          yield* orchestrator.setThreadAdmissionFence({ threadId, ...FENCE, state: "cleared" });
+          yield* worker.drain();
+          assert.equal(started.length, 1, "the held start runs once the fence clears");
         }).pipe(
           Effect.provide(
             Layer.merge(
@@ -368,9 +428,7 @@ describe("ThreadAdmissionFence holds work owned by a draining root", () => {
           yield* worker.drain();
           yield* orchestrator.resumeQueuedRuns;
           assert.equal(started.length, 1, "queued work waits while the fence is set");
-          yield* sql.withTransaction(
-            setThreadAdmissionFence(sql, { threadId, ...FENCE, state: "cleared" }),
-          );
+          yield* orchestrator.setThreadAdmissionFence({ threadId, ...FENCE, state: "cleared" });
           yield* worker.drain();
           const after = yield* orchestrator.getThreadProjection(threadId);
           assert.deepStrictEqual(

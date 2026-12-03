@@ -4018,10 +4018,9 @@ export class OrchestrationV2ForceStopThreadError extends Schema.TaggedError<Orch
 }
 
 /**
- * Per-thread admission fence for a persistent seat's root. `drain_only` refuses every new run,
- * queued run, queue resume and provider turn start on that thread, including delegated
- * completion offers, while delegated children on their own threads keep running. `retired`
- * is the same refusal and never lifts.
+ * A seat root's admission fence. `drain_only` refuses new runs, turn starts, queue resumes,
+ * completion offers and new work the root would own; queued turn effects wait for the clear.
+ * Its delegated children keep running. `retired` is the same refusal and never lifts.
  */
 export const OrchestrationV2ThreadAdmissionFence = Schema.Struct({
   threadId: ThreadId,
@@ -4041,7 +4040,11 @@ export const OrchestrationV2SetThreadAdmissionFenceInput = Schema.Struct({
   fenceId: TrimmedNonEmptyString,
   /** `cleared` lifts a `drain_only` fence with the same owner; a `retired` fence never lifts. */
   state: Schema.Literals(["drain_only", "retired", "cleared"]),
-  /** Refuse a new fence while the thread has a running or queued run or a pending request. */
+  /**
+   * Refuse a new fence while the thread has unsettled work: a running or queued run, a pending
+   * request, a held or in-flight provider turn effect, or a delegated task whose result it still
+   * owes. `retired` always requires this.
+   */
   requireSettled: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SetThreadAdmissionFenceInput =
@@ -4059,6 +4062,10 @@ export const OrchestrationV2ThreadAdmissionFenceReadback = Schema.Struct({
   fence: Schema.NullOr(OrchestrationV2ThreadAdmissionFence),
   activeRunCount: NonNegativeInt,
   pendingRequestCount: NonNegativeInt,
+  /** Provider turn starts, restarts, steers and continuations on this thread that are pending or running. */
+  unsettledEffectCount: NonNegativeInt,
+  /** App-owned delegated tasks of this thread that are running or whose result is not yet delivered. */
+  outstandingTaskCount: NonNegativeInt,
 });
 export type OrchestrationV2ThreadAdmissionFenceReadback =
   typeof OrchestrationV2ThreadAdmissionFenceReadback.Type;
@@ -4068,12 +4075,12 @@ export class OrchestrationV2ThreadAdmissionFenceError extends Schema.TaggedError
   {
     threadId: ThreadId,
     /**
-     * `thread-missing`: no such live thread. `conflict`: another owner, generation or fence id
-     * holds the thread. `retired`: a retired fence cannot clear or return to drain_only.
-     * `unsettled`: requireSettled and the thread has a running or queued run or a pending request.
+     * `thread-missing`: no live thread. `conflict`: another owner holds it. `retired`: it never
+     * clears or returns to drain_only. `unsettled`: work is still owed (see the readback counts).
+     * `cleared`: this fence id was cleared, so a late replay of its set cannot reinstall it.
      */
     reason: Schema.optional(
-      Schema.Literals(["thread-missing", "conflict", "retired", "unsettled"]),
+      Schema.Literals(["thread-missing", "conflict", "retired", "unsettled", "cleared"]),
     ),
     cause: Schema.optional(Schema.Defect()),
   },

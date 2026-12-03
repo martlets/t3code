@@ -44,20 +44,44 @@ export const unavailable = () =>
     message: "The operation could not be completed.",
   });
 
+const fencedForHandover = () =>
+  new OrchestratorMcpFailure({
+    code: "parent_not_active",
+    message:
+      "This thread is fenced for a seat handover. It cannot start new threads or delegated tasks.",
+  });
+
+/**
+ * A seat root fenced for handover owns no new work. Checked before a launch has any side effect,
+ * here or in a linked environment; T3's writer lane checks the commit again.
+ */
+export const assertThreadAdmitsNewWork = (
+  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadAdmissionFence">,
+  threadId: ThreadId,
+) =>
+  threads.getThreadAdmissionFence(threadId).pipe(
+    Effect.mapError(unavailable),
+    Effect.flatMap(({ fence }) =>
+      fence === null ? Effect.void : Effect.fail(fencedForHandover()),
+    ),
+  );
+
 export const dispatchFailure = (
   error: OrchestratorV2Error | ThreadManagement.ThreadManagementProviderInstanceDisabledError,
 ) =>
   error._tag === "ThreadManagementProviderInstanceDisabledError"
     ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })
-    : (error._tag === "OrchestratorDispatchError" ||
-          error._tag === "OrchestratorCommandRejectedError") &&
-        typeof error.cause === "string" &&
-        error.cause.length > 0
-      ? new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: Array.from(error.cause).slice(0, 1000).join(""),
-        })
-      : unavailable();
+    : error._tag === "OrchestratorThreadAdmissionFencedError"
+      ? fencedForHandover()
+      : (error._tag === "OrchestratorDispatchError" ||
+            error._tag === "OrchestratorCommandRejectedError") &&
+          typeof error.cause === "string" &&
+          error.cause.length > 0
+        ? new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: Array.from(error.cause).slice(0, 1000).join(""),
+          })
+        : unavailable();
 
 export interface CallerLimits {
   readonly runtimeMode: RuntimeMode;
