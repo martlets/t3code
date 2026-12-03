@@ -144,6 +144,8 @@ interface BoxThread {
   readonly withdrawals: Ref.Ref<number>;
   /** Launch requests refused there because they were withdrawn first. */
   readonly refusedLaunches: Ref.Ref<number>;
+  /** Project listing there fails while set. */
+  readonly listingFails: Ref.Ref<boolean>;
 }
 
 const makeBoxThread = Effect.gen(function* () {
@@ -182,6 +184,7 @@ const makeBoxThread = Effect.gen(function* () {
     withdrawn: yield* Ref.make<ReadonlySet<string>>(new Set()),
     withdrawals: yield* Ref.make(0),
     refusedLaunches: yield* Ref.make(0),
+    listingFails: yield* Ref.make(false),
   } satisfies BoxThread;
 });
 
@@ -539,10 +542,16 @@ const boxToolkitLayer = (thread: BoxThread) => {
         getById: () => Effect.succeedNone,
         // More than a page, so finding the project with this repository pages.
         listPage: ({ cursor, limit }) =>
-          Effect.succeed({
-            projects: boxProjects.slice(cursor, cursor + limit),
-            nextCursor: cursor + limit < boxProjects.length ? cursor + limit : null,
-          }),
+          Ref.get(thread.listingFails).pipe(
+            Effect.flatMap((fails) =>
+              fails
+                ? Effect.die("Project listing is unavailable there.")
+                : Effect.succeed({
+                    projects: boxProjects.slice(cursor, cursor + limit),
+                    nextCursor: cursor + limit < boxProjects.length ? cursor + limit : null,
+                  }),
+            ),
+          ),
       }),
     ),
     Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
@@ -595,6 +604,8 @@ const makeLaptop = (
     readonly failReleases?: Ref.Ref<number>;
     /** Runs before each linked task is recorded here, after its launch there was accepted. */
     readonly beforeRecord?: Effect.Effect<void>;
+    /** Runs after each launch reservation's transaction commits, before the caller sees it. */
+    readonly afterReserve?: Effect.Effect<void>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -635,6 +646,10 @@ const makeLaptop = (
                   hooks.beforeRecord !== undefined
                     ? Effect.andThen(hooks.beforeRecord, threads.dispatch(command))
                     : threads.dispatch(command)) as typeof threads.dispatch,
+                reserveLinkedDelegation: (reservation, options) =>
+                  threads
+                    .reserveLinkedDelegation(reservation, options)
+                    .pipe(Effect.tap(() => hooks.afterReserve ?? Effect.void)),
                 releaseLinkedDelegation: (reservation: LinkedDelegationReservation) =>
                   Ref.modify(hooks.failReleases ?? Ref.makeUnsafe(0), (left) =>
                     left > 0 ? [true, left - 1] : [false, 0],
@@ -3111,6 +3126,182 @@ it.effect(
           lastLaunch: originalId,
           withdrawals: 0,
           stops: [],
+          owed: 0,
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+// Live: the wait times out on the real clock.
+it.live("an identical wait retry after a timeout returns the same task", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const child = yield* makeBoxThread;
+      const peer = yield* serveBox(child);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, peer, "full-access");
+      yield* seedParent(a);
+      const launchRequests = yield* Ref.make(0);
+      yield* Ref.set(
+        child.beforeAccept,
+        Ref.update(launchRequests, (count) => count + 1),
+      );
+      // The thread there keeps running, so each wait times out.
+      const input = {
+        task: "Stay running.",
+        target: { environmentId: box.environmentId, projectId: boxProject },
+        mode: "wait",
+        timeoutMs: 20,
+        clientRequestId: "wait-retry-after-timeout",
+      };
+      const first = yield* a.call("delegate_task", input);
+      expect(first.isError, JSON.stringify(first.content)).toBe(false);
+      const firstResult = first.structuredContent as { taskId: string; waitTimedOut: boolean };
+      expect(firstResult.waitTimedOut).toBe(true);
+
+      const retry = yield* a.call("delegate_task", input);
+      expect(retry.isError, JSON.stringify(retry.content)).toBe(false);
+      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+      expect({
+        result: retry.structuredContent,
+        launchRequests: yield* Ref.get(launchRequests),
+        wakes: tasks.map((task) => task.completionWake),
+      }).toEqual({
+        result: expect.objectContaining({ taskId: firstResult.taskId, waitTimedOut: true }),
+        launchRequests: 1,
+        wakes: ["always"],
+      });
+
+      // The same key with the other mode is a different request.
+      const async = yield* a.call("delegate_task", { ...input, mode: "async" });
+      expect(async.isError).toBe(true);
+      expect(JSON.stringify(async.content)).toContain("different delegated task");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a recorded retry returns its task without asking there for projects", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const child = yield* makeBoxThread;
+      const peer = yield* serveBox(child);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const lookups = yield* Ref.make(0);
+      const a = yield* makeLaptop(database, offers, undefined, {
+        beforeRemoteProjectLookup: Ref.update(lookups, (count) => count + 1),
+      });
+      yield* linkTo(a.links, peer, "full-access");
+      yield* seedParent(a);
+      const launchRequests = yield* Ref.make(0);
+      yield* Ref.set(
+        child.beforeAccept,
+        Ref.update(launchRequests, (count) => count + 1),
+      );
+      // No projectId: the first call finds the project there by this thread's repository.
+      const input = {
+        task: "Stay running.",
+        target: { environmentId: box.environmentId },
+        clientRequestId: "recorded-retry-without-listing",
+      };
+      const first = yield* a.call("delegate_task", input);
+      expect(first.isError, JSON.stringify(first.content)).toBe(false);
+      expect(yield* Ref.get(lookups)).toBe(1);
+
+      yield* Ref.set(child.listingFails, true);
+      const retry = yield* a.call("delegate_task", input);
+      expect(retry.isError, JSON.stringify(retry.content)).toBe(false);
+      expect({
+        taskId: (retry.structuredContent as { taskId: string }).taskId,
+        lookups: yield* Ref.get(lookups),
+        launchRequests: yield* Ref.get(launchRequests),
+        tasks: (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents.length,
+      }).toEqual({
+        taskId: (first.structuredContent as { taskId: string }).taskId,
+        lookups: 1,
+        launchRequests: 1,
+        tasks: 1,
+      });
+
+      // A new start still needs the lookup there, and fails without it.
+      const fresh = yield* a.call("delegate_task", {
+        ...input,
+        clientRequestId: "new-start-without-listing",
+      });
+      expect(fresh.isError).toBe(true);
+      expect(yield* Ref.get(launchRequests)).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([true, false])(
+  "a Stop committed before the first send prevents the launch (subscriber started: %s)",
+  (subscriberStarted) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const child = yield* makeBoxThread;
+        const peer = yield* serveBox(child);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const released = yield* Queue.unbounded<string>();
+        const reserved = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const a = yield* makeLaptop(database, offers, undefined, {
+          released,
+          afterReserve: Deferred.succeed(reserved, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+          ),
+        });
+        yield* linkTo(a.links, peer, "full-access");
+        yield* seedParent(a);
+        if (subscriberStarted) yield* a.remote.start();
+        const launchRequests = yield* Ref.make(0);
+        yield* Ref.set(
+          child.beforeAccept,
+          Ref.update(launchRequests, (count) => count + 1),
+        );
+        const caller = yield* a
+          .call("delegate_task", {
+            task: "Run only while the parent authorizes it.",
+            target: { environmentId: box.environmentId, projectId: boxProject },
+            clientRequestId: "stop-after-reservation",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(reserved);
+        expect(yield* a.threads.listLinkedDelegationReservations).toHaveLength(1);
+
+        yield* a.orchestrator.dispatch({
+          type: "thread.stop",
+          threadId: parentThreadId,
+          commandId: CommandId.make("command:stop:after-reservation"),
+        });
+        if (subscriberStarted) yield* Queue.take(released);
+        yield* Deferred.succeed(resume, undefined);
+        const result = yield* Fiber.join(caller);
+        if (!subscriberStarted) yield* Queue.take(released);
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result.content)).toContain("stopped or has ended");
+        expect({
+          launchRequests: yield* Ref.get(launchRequests),
+          launched: yield* Ref.get(child.launched),
+          withdrawals: yield* Ref.get(child.withdrawals),
+          stops: yield* Ref.get(child.stops),
+          tasks: (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents.length,
+          owed: (yield* a.threads.listLinkedDelegationReservations).length,
+        }).toEqual({
+          launchRequests: 0,
+          launched: null,
+          withdrawals: 1,
+          stops: [],
+          tasks: 0,
           owed: 0,
         });
       }),

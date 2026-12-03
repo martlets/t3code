@@ -371,7 +371,7 @@ export interface LinkedDelegationRecordedTask {
   readonly threadId: string | undefined;
   readonly prompt: string | undefined;
   readonly title: string | null;
-  readonly completionWake: string | undefined;
+  readonly requestedCompletionWake: string | undefined;
   readonly status: string;
 }
 
@@ -385,10 +385,10 @@ export type LinkedDelegationAdmission =
       readonly saved: LinkedDelegationReservation | undefined;
     };
 
-// The task the command recorded, read on the writer, so a task committed before this transaction
-// is always seen and one committed after it finds the reservation this transaction writes.
+// The creation event keeps the requested wake policy after a timeout updates the task.
 const readRecordedTask = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
+  commandId: string,
   threadId: string,
   taskId: string,
 ) {
@@ -406,7 +406,18 @@ const readRecordedTask = Effect.fnUntraced(function* (
       json_extract(payload_json, '$.remoteChild.threadId') AS remote_thread_id,
       json_extract(payload_json, '$.prompt') AS prompt,
       json_extract(payload_json, '$.title') AS title,
-      json_extract(payload_json, '$.completionWake') AS completion_wake
+      (
+        SELECT json_extract(event.payload_json, '$.completionWake')
+        FROM orchestration_events AS event
+        WHERE event.command_id = ${commandId}
+          AND event.aggregate_kind = 'thread'
+          AND event.stream_id = ${threadId}
+          AND event.application_event_version = 2
+          AND event.event_type = 'subagent.updated'
+          AND json_extract(event.payload_json, '$.id') = ${taskId}
+        ORDER BY event.sequence
+        LIMIT 1
+      ) AS completion_wake
     FROM orchestration_v2_projection_subagents
     WHERE subagent_id = ${taskId} AND thread_id = ${threadId}
     LIMIT 1
@@ -419,9 +430,28 @@ const readRecordedTask = Effect.fnUntraced(function* (
     threadId: row.remote_thread_id ?? undefined,
     prompt: row.prompt ?? undefined,
     title: row.title,
-    completionWake: row.completion_wake ?? undefined,
+    requestedCompletionWake: row.completion_wake ?? undefined,
     status: row.status,
   } satisfies LinkedDelegationRecordedTask;
+});
+
+/**
+ * The task a linked launch's command already recorded, with any reservation still saved for the
+ * command. Read before anything is asked there, so a recorded retry needs no peer call; a new start
+ * still goes through `reserveLinkedDelegation`, which reads the task again in its own transaction.
+ */
+export const readLinkedDelegationRecord = Effect.fn(
+  "ThreadAdmissionFence.readLinkedDelegationRecord",
+)(function* (
+  sql: SqlClient.SqlClient,
+  input: { readonly commandId: string; readonly parentThreadId: string; readonly taskId: string },
+) {
+  const task = yield* readRecordedTask(sql, input.commandId, input.parentThreadId, input.taskId);
+  if (task === undefined) return undefined;
+  const saved = (yield* hasTable(sql, RESERVATIONS_TABLE))
+    ? yield* readLinkedDelegationReservation(sql, input.commandId)
+    : undefined;
+  return { task, saved };
 });
 
 // One write transaction, ordered with fence sets, Stop and the task's record. A task the command
@@ -442,7 +472,12 @@ export const reserveLinkedDelegation = Effect.fn("ThreadAdmissionFence.reserveLi
     yield* ensureThreadAdmissionFenceTables(sql);
     const existing = yield* readLinkedDelegationReservation(sql, reservation.commandId);
     if (options.recordedTaskId !== undefined) {
-      const task = yield* readRecordedTask(sql, reservation.parentThreadId, options.recordedTaskId);
+      const task = yield* readRecordedTask(
+        sql,
+        reservation.commandId,
+        reservation.parentThreadId,
+        options.recordedTaskId,
+      );
       if (task !== undefined) return { status: "recorded", task, saved: existing };
     }
     if (existing !== undefined && !sameLinkedDelegation(existing, reservation)) {
@@ -476,6 +511,17 @@ export const reserveLinkedDelegation = Effect.fn("ThreadAdmissionFence.reserveLi
       )
     `;
     return { status: "reserved" };
+  },
+);
+
+export const canSendLinkedDelegation = Effect.fn("ThreadAdmissionFence.canSendLinkedDelegation")(
+  function* (sql: SqlClient.SqlClient, reservation: LinkedDelegationReservation) {
+    const saved = yield* readLinkedDelegationReservation(sql, reservation.commandId);
+    return (
+      saved !== undefined &&
+      sameLinkedDelegation(saved, reservation) &&
+      (yield* parentRunAdmits(sql, reservation.parentThreadId, reservation.parentRunId))
+    );
   },
 );
 

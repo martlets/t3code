@@ -132,13 +132,16 @@ import {
 import { EventSinkV2, EventSinkWriteError } from "./EventSink.ts";
 import { SupervisorStartFencedError } from "./SupervisorColdCandidate.ts";
 import {
+  canSendLinkedDelegation,
   type LinkedDelegationParentStoppedError,
   type LinkedDelegationPendingError,
   type LinkedDelegationAdmission,
+  type LinkedDelegationRecordedTask,
   type LinkedDelegationReservation,
   listLinkedDelegationReservations,
   noteLinkedDelegationLaunch,
   readLinkedDelegationLaunch,
+  readLinkedDelegationRecord,
   readThreadAdmissionFence,
   releaseLinkedDelegation,
   reserveLinkedDelegation,
@@ -411,6 +414,22 @@ export interface OrchestratorV2Shape {
     | LinkedDelegationPendingError
     | SqlError.SqlError
   >;
+  /** The task a linked launch's command recorded and any reservation it still has, or none. */
+  readonly readLinkedDelegationRecord: (input: {
+    readonly commandId: string;
+    readonly parentThreadId: ThreadId;
+    readonly taskId: string;
+  }) => Effect.Effect<
+    | {
+        readonly task: LinkedDelegationRecordedTask;
+        readonly saved: LinkedDelegationReservation | undefined;
+      }
+    | undefined,
+    SqlError.SqlError
+  >;
+  readonly canSendLinkedDelegation: (
+    reservation: LinkedDelegationReservation,
+  ) => Effect.Effect<boolean, SqlError.SqlError>;
   /** Deletes the reservation only while it still names this launch. */
   readonly releaseLinkedDelegation: (
     reservation: LinkedDelegationReservation,
@@ -14213,6 +14232,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     reserveLinkedDelegation: Effect.fn("OrchestratorV2.reserveLinkedDelegation")(
       (reservation, options) =>
         sql.withTransaction(reserveLinkedDelegation(sql, reservation, options)),
+    ),
+    readLinkedDelegationRecord: Effect.fn("OrchestratorV2.readLinkedDelegationRecord")((input) =>
+      sql.withTransaction(readLinkedDelegationRecord(sql, input)),
+    ),
+    canSendLinkedDelegation: Effect.fn("OrchestratorV2.canSendLinkedDelegation")((reservation) =>
+      sql.withTransaction(canSendLinkedDelegation(sql, reservation)),
     ),
     releaseLinkedDelegation: Effect.fn("OrchestratorV2.releaseLinkedDelegation")((reservation) =>
       releaseLinkedDelegation(sql, reservation),

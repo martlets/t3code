@@ -193,6 +193,8 @@ const makeTestRelay = Effect.fnUntraced(function* (
     setThreadAdmissionFence: unused,
     getThreadAdmissionFence: unused,
     reserveLinkedDelegation: unused,
+    readLinkedDelegationRecord: unused,
+    canSendLinkedDelegation: unused,
     releaseLinkedDelegation: unused,
     noteLinkedDelegationLaunch: unused,
     readLinkedDelegationLaunch: unused,

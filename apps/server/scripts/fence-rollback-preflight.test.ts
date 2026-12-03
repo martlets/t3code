@@ -14,6 +14,7 @@ import {
   ensureThreadAdmissionFenceTables,
   reserveLinkedDelegation,
 } from "../src/orchestration-v2/ThreadAdmissionFence.ts";
+import { runMigrations } from "../src/persistence/Migrations.ts";
 
 const script = NodePath.join(import.meta.dirname, "fence-rollback-preflight.ts");
 
@@ -40,8 +41,16 @@ const database = <E>(
     return databasePath;
   });
 
+// A reservation needs its parent's run to be the thread's active one, as the server records it.
 const reserve = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  yield* runMigrations();
+  yield* sql`
+    INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+    VALUES ('run:engineer-root', 'thread:engineer-root', 1, 'codex', 'running',
+      '2026-12-03T10:00:00Z', '{"rootNodeId":"node:engineer-root"}')
+  `;
   yield* sql.withTransaction(
     reserveLinkedDelegation(sql, {
       commandId: "command:mcp:remote-delegate:lost",
