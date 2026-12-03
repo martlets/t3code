@@ -215,9 +215,44 @@ export const ScheduledTask = Schema.Struct({
   lastRunStatus: ScheduledTaskRunStatus,
   lastRunError: Schema.NullOr(Schema.String),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  /**
+   * Moves on every settings save, toggle, project move and accepted conditional write; run
+   * bookkeeping leaves it. Never reused for a task id, even after delete and recreate. Optional
+   * so stored snapshots from older builds still decode.
+   */
+  revision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  /**
+   * An armed task (a seat wake managed by a handover runner) accepts only saves and toggles that
+   * name its current revision, and only saves whose model matches its bound thread's saved
+   * selection. Clients re-read the task and send `expectedRevision` from that read.
+   */
+  revisionRequired: Schema.optional(Schema.Boolean),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
 });
 export type ScheduledTask = typeof ScheduledTask.Type;
+
+/**
+ * What a client adds to a save or toggle of a task it read. An armed task refuses writes without
+ * the revision of the read they were built from; other tasks keep saving unconditionally.
+ */
+export function scheduledTaskWriteCondition(
+  task: Pick<ScheduledTask, "revision" | "revisionRequired"> | null | undefined,
+): { readonly expectedRevision?: number } {
+  return task?.revisionRequired === true && task.revision !== undefined
+    ? { expectedRevision: task.revision }
+    : {};
+}
+
+const ExpectedRevision = Schema.optional(
+  Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+).annotate({
+  description:
+    "Save only if the stored task still has this revision; otherwise nothing is saved. An accepted save moves the revision even when it changes nothing.",
+});
+const RequireRevision = Schema.optional(Schema.Boolean).annotate({
+  description:
+    "Arm (true) or disarm (false) the task's revision requirement. Needs expectedRevision; omitted keeps the stored value.",
+});
 
 export const ScheduledTaskListInput = Schema.Struct({});
 export type ScheduledTaskListInput = typeof ScheduledTaskListInput.Type;
@@ -233,6 +268,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
     description: "Reject the save if the task no longer exists, for edits from a client form.",
   }),
   commandId: Schema.optional(CommandId),
+  expectedRevision: ExpectedRevision,
+  requireRevision: RequireRevision,
   title: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
   enabled: Schema.Boolean,
@@ -251,6 +288,8 @@ export type ScheduledTaskUpsertInput = typeof ScheduledTaskUpsertInput.Type;
 export const ScheduledTaskSetEnabledInput = Schema.Struct({
   id: ScheduledTaskId,
   enabled: Schema.Boolean,
+  expectedRevision: ExpectedRevision,
+  requireRevision: RequireRevision,
 });
 export type ScheduledTaskSetEnabledInput = typeof ScheduledTaskSetEnabledInput.Type;
 
@@ -368,8 +407,19 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
      * `thread-admission-fenced`: the save would change the model of a wake bound to a seat root
      * fenced for handover, or bind a wake to it. Nothing was saved; retry once the wake follows
      * the successor or the fence clears.
+     * `revision-mismatch`: the task's revision is not `expectedRevision` (or the task is gone).
+     * `revision-required`: the task is armed and the call named no revision, or tried to arm
+     * without one. `model-mismatch`: an armed task's save carries a model other than its bound
+     * thread's saved selection. Nothing was saved in any case; re-read the task and retry.
      */
-    rejection: Schema.optional(Schema.Literal("thread-admission-fenced")),
+    rejection: Schema.optional(
+      Schema.Literals([
+        "thread-admission-fenced",
+        "revision-mismatch",
+        "revision-required",
+        "model-mismatch",
+      ]),
+    ),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

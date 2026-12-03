@@ -4,7 +4,9 @@ import * as Schema from "effect/Schema";
 import {
   MIN_SCHEDULED_TASK_INTERVAL_MS,
   ScheduledTaskSchedule,
+  ScheduledTaskSetEnabledInput,
   ScheduledTaskUpsertSchedule,
+  scheduledTaskWriteCondition,
 } from "./scheduledTask.ts";
 
 const decodeSchedule = Schema.decodeUnknownSync(ScheduledTaskSchedule);
@@ -56,5 +58,29 @@ describe("webhook filters", () => {
     expect(accepts([{ path: "body.label.name", op: "in", value: ["needs review"] }])).toBe(true);
     expect(accepts([{ path: "body.action", op: "equals" }])).toBe(false);
     expect(accepts([{ path: "body.action", op: "matches", value: "^opened$" }])).toBe(false);
+  });
+});
+
+describe("scheduledTaskWriteCondition", () => {
+  it("names the read revision only for an armed task", () => {
+    expect(scheduledTaskWriteCondition({ revision: 7, revisionRequired: true })).toEqual({
+      expectedRevision: 7,
+    });
+    expect(scheduledTaskWriteCondition({ revision: 7, revisionRequired: false })).toEqual({});
+    expect(scheduledTaskWriteCondition({ revision: 7 })).toEqual({});
+    expect(scheduledTaskWriteCondition({ revisionRequired: true })).toEqual({});
+    expect(scheduledTaskWriteCondition(null)).toEqual({});
+  });
+
+  it("decodes toggles with and without a condition", () => {
+    const decode = Schema.decodeUnknownSync(ScheduledTaskSetEnabledInput);
+    expect(decode({ id: "task", enabled: true })).toEqual({ id: "task", enabled: true });
+    expect(decode({ id: "task", enabled: true, expectedRevision: 3, requireRevision: true })).toEqual({
+      id: "task",
+      enabled: true,
+      expectedRevision: 3,
+      requireRevision: true,
+    });
+    expect(() => decode({ id: "task", enabled: true, expectedRevision: -1 })).toThrow();
   });
 });

@@ -39,6 +39,7 @@ import {
   MIN_SCHEDULED_TASK_INTERVAL_MS,
   ProviderInstanceId,
   resolveEnvironmentMachineKind,
+  scheduledTaskWriteCondition,
 } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
@@ -730,7 +731,10 @@ function ScheduledTaskRow({
     setBusy(true);
     const result =
       action === "toggle"
-        ? await toggle({ environmentId, input: { id: task.id, enabled: !task.enabled } })
+        ? await toggle({
+            environmentId,
+            input: { id: task.id, enabled: !task.enabled, ...scheduledTaskWriteCondition(task) },
+          })
         : action === "run"
           ? await run({ environmentId, input: { id: task.id } })
           : await remove({ environmentId, input: { id: task.id } });
@@ -1321,6 +1325,8 @@ function ScheduledTaskEditorForm({
             };
     const input: ScheduledTaskUpsertInput = {
       ...(draft.editingId ? { id: draft.editingId as ScheduledTaskId, requireExisting: true } : {}),
+      // The revision the form was opened from: a managed wake saved since refuses this draft.
+      ...(draft.editingId ? scheduledTaskWriteCondition(task) : {}),
       title: draft.title.trim(),
       prompt: draft.prompt.trim(),
       enabled: draft.enabled,
