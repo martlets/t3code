@@ -1,3 +1,5 @@
+import * as SqlClient from "effect/sql/SqlClient";
+import { setThreadAdmissionFence } from "./ThreadAdmissionFence.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -3023,6 +3025,77 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         now,
       });
 
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        projection.subagents.find((row) => row.id === child.taskId)?.completionDelivery?.state,
+        "claimed",
+      );
+      assert.deepEqual(
+        projection.runs.find((row) => row.id === runId)?.delegatedCompletion?.delivery?.taskIds,
+        [child.taskId],
+      );
+    }),
+  );
+
+  it.effect("preserves a late delegated result when its parent retires", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:settled-only-restart");
+      const projectId = ProjectId.make("project:settled-only-restart");
+      const runId = RunId.make("run:settled-only-restart");
+      const rootNodeId = NodeId.make("node:settled-only-restart-root");
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId,
+        runId,
+        rootNodeId,
+        taskId: NodeId.make("node:settled-only-restart-settled"),
+        deliveryState: "delivered",
+        now,
+      });
+      yield* eventSink.write({
+        commandId: reconcileCommandId("settled-only-restart"),
+        events: [
+          runEvent({
+            threadId,
+            runId,
+            ordinal: 1,
+            status: "cancelled",
+            now,
+            providerThreadId: parentProviderThreadId(threadId),
+            userMessageId: MessageId.make(`message:seed-user:${threadId}`),
+            delegatedCompletion: { disposition: "open", nextGeneration: 2, delivery: null },
+          }),
+        ],
+      });
+      const child = yield* seedRestartCancelledChild({
+        parentThreadId: threadId,
+        projectId,
+        parentRunId: runId,
+        rootNodeId,
+        name: "settled-only-restart-child",
+        completionWake: "settled_only",
+        continuationPending: false,
+        now,
+      });
+
+      const sql = yield* SqlClient.SqlClient;
+      const fence = { threadId, seat: "System Engineer", generation: 1, fenceId: "review-fixture" };
+      const readback = yield* sql.withTransaction(
+        setThreadAdmissionFence(sql, { ...fence, state: "retired", requireSettled: true }),
+      );
+      assert.equal(readback.activeRunCount, 0);
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("command:review-archive"),
+        threadId,
+        createdBy: "user",
+        creationSource: "web",
+      });
       yield* orchestrator.recoverDelegatedTasks;
 
       const projection = yield* orchestrator.getThreadProjection(threadId);
