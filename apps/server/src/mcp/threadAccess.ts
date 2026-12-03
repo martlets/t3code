@@ -44,7 +44,7 @@ export const unavailable = () =>
     message: "The operation could not be completed.",
   });
 
-const fencedForHandover = () =>
+export const fencedForHandover = () =>
   new OrchestratorMcpFailure({
     code: "parent_not_active",
     message:

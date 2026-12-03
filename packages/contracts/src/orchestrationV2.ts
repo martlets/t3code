@@ -4093,11 +4093,19 @@ export class OrchestrationV2ThreadAdmissionFenceError extends Schema.TaggedError
     threadId: ThreadId,
     /**
      * `thread-missing`: no live thread. `conflict`: another owner holds it. `retired`: it never
-     * clears or returns to drain_only. `unsettled`: work is still owed (see the readback counts).
-     * `cleared`: this fence id was cancelled, so a late replay of its set cannot install it.
+     * clears. `unsettled`: work is still owed (see the readback counts). `cleared`: this fence id
+     * was cancelled, so its late set cannot install. `in-flight`: a claimed provider turn effect
+     * may still reach the provider, so nothing was installed; retry once it settles.
      */
     reason: Schema.optional(
-      Schema.Literals(["thread-missing", "conflict", "retired", "unsettled", "cleared"]),
+      Schema.Literals([
+        "thread-missing",
+        "conflict",
+        "retired",
+        "unsettled",
+        "cleared",
+        "in-flight",
+      ]),
     ),
     cause: Schema.optional(Schema.Defect()),
   },

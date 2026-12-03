@@ -132,7 +132,11 @@ import {
 import { EventSinkV2, EventSinkWriteError } from "./EventSink.ts";
 import { SupervisorStartFencedError } from "./SupervisorColdCandidate.ts";
 import {
+  type LinkedDelegationReservation,
+  listLinkedDelegationReservations,
   readThreadAdmissionFence,
+  releaseLinkedDelegation,
+  reserveLinkedDelegation,
   setThreadAdmissionFence,
   ThreadAdmissionFencedError,
   type ThreadAdmissionFenceRefusedError,
@@ -387,6 +391,18 @@ export interface OrchestratorV2Shape {
   readonly getThreadAdmissionFence: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadAdmissionFenceReadback, SqlError.SqlError>;
+  /**
+   * Records that a parent owes a launch in a linked environment, in a write transaction ordered
+   * with fence sets. Refused while the parent is fenced, unless this launch was reserved first.
+   */
+  readonly reserveLinkedDelegation: (
+    reservation: LinkedDelegationReservation,
+  ) => Effect.Effect<void, ThreadAdmissionFencedError | SqlError.SqlError>;
+  readonly releaseLinkedDelegation: (commandId: string) => Effect.Effect<void, SqlError.SqlError>;
+  readonly listLinkedDelegationReservations: Effect.Effect<
+    ReadonlyArray<LinkedDelegationReservation>,
+    SqlError.SqlError
+  >;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (threadId: ThreadId, sourceRunId: RunId) => Effect.Effect<void>;
   readonly delegatedTaskResultPending: (
@@ -14156,6 +14172,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     getThreadAdmissionFence: Effect.fn("OrchestratorV2.getThreadAdmissionFence")((threadId) =>
       sql.withTransaction(readThreadAdmissionFence(sql, threadId)),
     ),
+    reserveLinkedDelegation: Effect.fn("OrchestratorV2.reserveLinkedDelegation")((reservation) =>
+      sql.withTransaction(reserveLinkedDelegation(sql, reservation)),
+    ),
+    releaseLinkedDelegation: Effect.fn("OrchestratorV2.releaseLinkedDelegation")((commandId) =>
+      releaseLinkedDelegation(sql, commandId),
+    ),
+    listLinkedDelegationReservations: listLinkedDelegationReservations(sql),
     recoverDelegatedTasks,
     recoverDelegatedTask,
     delegatedTaskResultPending,

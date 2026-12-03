@@ -975,6 +975,10 @@ const layerBase: Layer.Layer<
                   input.commandType === "delegated_task.remote.request"
                     ? input.threadId
                     : undefined,
+                remoteDelegationCommandId:
+                  input.commandType === "delegated_task.remote.request"
+                    ? input.commandId
+                    : undefined,
                 archiveThreadId:
                   input.commandType === "thread.archive" ? input.threadId : undefined,
               },

@@ -51,22 +51,33 @@ export class ThreadAdmissionFenceRefusedError extends Schema.TaggedError<ThreadA
   "ThreadAdmissionFenceRefusedError",
   {
     threadId: Schema.String,
-    reason: Schema.Literals(["thread-missing", "conflict", "retired", "unsettled", "cleared"]),
+    reason: Schema.Literals([
+      "thread-missing",
+      "conflict",
+      "retired",
+      "unsettled",
+      "cleared",
+      "in-flight",
+    ]),
   },
 ) {}
 
-const hasFencesTable = (sql: SqlClient.SqlClient) =>
+const RESERVATIONS_TABLE = "orchestration_v2_linked_delegation_reservations";
+
+const hasTable = (sql: SqlClient.SqlClient, name: string) =>
   sql<{ readonly present: number }>`
     SELECT 1 AS present
     FROM sqlite_master
-    WHERE type = 'table' AND name = ${FENCES_TABLE}
+    WHERE type = 'table' AND name = ${name}
     LIMIT 1
   `.pipe(Effect.map((rows) => rows.length > 0));
 
-// The outbox creates these at startup because its claim reads the fences. A clear commits a row
-// in orchestration_v2_thread_fence_clears whether or not its fence was installed, so a delayed
-// set for that thread and fence id is refused instead of installing it, even after a restart.
-// Neither table needs a migration: older builds ignore them.
+const hasFencesTable = (sql: SqlClient.SqlClient) => hasTable(sql, FENCES_TABLE);
+
+// Created at outbox startup, since its claim reads the fences. A clear row refuses a delayed set
+// of that fence id, even after a restart. A reservation row marks a linked launch the parent owes
+// until its task is recorded here or its thread there is stopped. Older builds ignore all three,
+// so none needs a migration.
 export const ensureThreadAdmissionFenceTables = (sql: SqlClient.SqlClient) =>
   Effect.all(
     [
@@ -90,6 +101,20 @@ export const ensureThreadAdmissionFenceTables = (sql: SqlClient.SqlClient) =>
           cleared_at TEXT NOT NULL,
           PRIMARY KEY (thread_id, fence_id)
         )
+      `,
+      sql`
+        CREATE TABLE IF NOT EXISTS orchestration_v2_linked_delegation_reservations (
+          command_id TEXT PRIMARY KEY,
+          parent_thread_id TEXT NOT NULL,
+          environment_id TEXT NOT NULL,
+          request_namespace TEXT NOT NULL,
+          launch_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        )
+      `,
+      sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_linked_delegation_reservations_parent
+        ON orchestration_v2_linked_delegation_reservations (parent_thread_id)
       `,
     ],
     { discard: true },
@@ -133,8 +158,12 @@ const refuseStart = Effect.fn("ThreadAdmissionFence.refuseStart")(function* (
   return yield* new ThreadAdmissionFencedError({ threadId, state });
 });
 
-const countOutstandingTasks = (sql: SqlClient.SqlClient, threadId: string) =>
-  sql<{ readonly count: number }>`
+// Tasks it owes, and linked delegations reserved but not yet recorded or stopped there.
+const countOutstandingTasks = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+) {
+  const tasks = yield* sql<{ readonly count: number }>`
     SELECT COUNT(*) AS count
     FROM orchestration_v2_projection_subagents
     WHERE thread_id = ${threadId}
@@ -143,11 +172,97 @@ const countOutstandingTasks = (sql: SqlClient.SqlClient, threadId: string) =>
         NOT (${sql.in("status", TERMINAL_TASK_STATUSES)})
         OR COALESCE(completion_delivery_state, '') IN ('pending', 'claimed')
       )
-  `.pipe(Effect.map((rows) => rows[0]?.count ?? 0));
+  `;
+  if (!(yield* hasTable(sql, RESERVATIONS_TABLE))) return tasks[0]?.count ?? 0;
+  const reserved = yield* sql<{ readonly count: number }>`
+    SELECT COUNT(*) AS count
+    FROM orchestration_v2_linked_delegation_reservations
+    WHERE parent_thread_id = ${threadId}
+  `;
+  return (tasks[0]?.count ?? 0) + (reserved[0]?.count ?? 0);
+});
+
+const hasLinkedDelegationReservation = (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+  commandId: string,
+) =>
+  sql<{ readonly present: number }>`
+    SELECT 1 AS present
+    FROM orchestration_v2_linked_delegation_reservations
+    WHERE command_id = ${commandId} AND parent_thread_id = ${threadId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows.length > 0));
+
+export interface LinkedDelegationReservation {
+  readonly commandId: string;
+  readonly parentThreadId: ThreadId;
+  readonly environmentId: string;
+  readonly requestNamespace: string;
+  /** The launch's parameters, so a retry there replays the same launch. */
+  readonly launchJson: string;
+}
+
+// Runs in its own write transaction, ordered with fence sets: either the fence came first and the
+// launch is refused, or the reservation came first and the fence's readback counts it. A retry of
+// a reservation that already exists keeps it, fenced or not, since the parent already owes it.
+export const reserveLinkedDelegation = Effect.fn("ThreadAdmissionFence.reserveLinkedDelegation")(
+  function* (sql: SqlClient.SqlClient, reservation: LinkedDelegationReservation) {
+    yield* ensureThreadAdmissionFenceTables(sql);
+    if (
+      yield* hasLinkedDelegationReservation(sql, reservation.parentThreadId, reservation.commandId)
+    ) {
+      return;
+    }
+    const fence = yield* readFenceRow(sql, reservation.parentThreadId);
+    if (fence !== undefined) return yield* refuseStart(reservation.parentThreadId, fence.state);
+    const now = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      INSERT INTO orchestration_v2_linked_delegation_reservations (
+        command_id, parent_thread_id, environment_id, request_namespace, launch_json, created_at
+      )
+      VALUES (
+        ${reservation.commandId}, ${reservation.parentThreadId}, ${reservation.environmentId},
+        ${reservation.requestNamespace}, ${reservation.launchJson}, ${now}
+      )
+    `;
+  },
+);
+
+export const releaseLinkedDelegation = (sql: SqlClient.SqlClient, commandId: string) =>
+  sql`
+    DELETE FROM orchestration_v2_linked_delegation_reservations
+    WHERE command_id = ${commandId}
+  `.pipe(Effect.asVoid);
+
+export const listLinkedDelegationReservations = (sql: SqlClient.SqlClient) =>
+  sql<{
+    readonly command_id: string;
+    readonly parent_thread_id: string;
+    readonly environment_id: string;
+    readonly request_namespace: string;
+    readonly launch_json: string;
+  }>`
+    SELECT command_id, parent_thread_id, environment_id, request_namespace, launch_json
+    FROM orchestration_v2_linked_delegation_reservations
+    ORDER BY created_at ASC
+  `.pipe(
+    Effect.map((rows) =>
+      rows.map((row): LinkedDelegationReservation => ({
+        commandId: row.command_id,
+        parentThreadId: row.parent_thread_id as ThreadId,
+        environmentId: row.environment_id,
+        requestNamespace: row.request_namespace,
+        launchJson: row.launch_json,
+      })),
+    ),
+  );
 
 export interface ThreadAdmissionFenceGuardOptions {
   /** The parent of a `delegated_task.request` or `delegated_task.remote.request`. */
   readonly delegationOwnerThreadId?: ThreadId | undefined;
+  /** The command of a `delegated_task.remote.request`, which may own a launch reservation. */
+  readonly remoteDelegationCommandId?: string | undefined;
   /** The thread a `thread.archive` closes. */
   readonly archiveThreadId?: ThreadId | undefined;
 }
@@ -235,6 +350,13 @@ export const guardThreadAdmissionFences = Effect.fn("ThreadAdmissionFence.guardS
     ) {
       continue;
     }
+    // A linked launch reserved before the fence records the task it launched there.
+    if (
+      options?.remoteDelegationCommandId !== undefined &&
+      (yield* hasLinkedDelegationReservation(sql, threadId, options.remoteDelegationCommandId))
+    ) {
+      continue;
+    }
     // Updates to tasks it already owns, such as a child's result, are bookkeeping.
     const existing = yield* sql<{ readonly subagent_id: string }>`
       SELECT subagent_id
@@ -300,16 +422,25 @@ export const readThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.read")(f
   return row === undefined ? readback : { ...readback, modelSelectionPinned: true as const };
 });
 
+// Provider turn work the outbox already claimed, which a fence can no longer hold.
+const countClaimedProviderWork = (sql: SqlClient.SqlClient, threadId: string) =>
+  sql<{ readonly count: number }>`
+    SELECT COUNT(*) AS count
+    FROM orchestration_v2_effect_outbox
+    WHERE thread_id = ${threadId}
+      AND status = 'running'
+      AND ${sql.in("effect_type", FENCE_HELD_EFFECT_TYPES)}
+  `.pipe(Effect.map((rows) => rows[0]?.count ?? 0));
+
 const isSettled = (readback: OrchestrationV2ThreadAdmissionFenceReadback) =>
   readback.activeRunCount === 0 &&
   readback.pendingRequestCount === 0 &&
   readback.unsettledEffectCount === 0 &&
   readback.outstandingTaskCount === 0;
 
-// drain_only -> retired is the only change and same-owner replays are no-ops. A clear commits the
-// cancellation of its fence id, so a set still in flight never installs it, and lifts only its own
-// drain_only fence. requireSettled refuses a new fence while work is unsettled; retiring always
-// requires settled work, so nothing owed is stranded on a thread that never lifts.
+// drain_only -> retired is the only change; same-owner replays are no-ops. A clear cancels its
+// fence id for good and lifts only its own drain_only fence. Retiring, or requireSettled, needs
+// settled work. Any new fence is refused while a claimed provider turn effect is still running.
 export const setThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.set")(function* (
   sql: SqlClient.SqlClient,
   input: OrchestrationV2SetThreadAdmissionFenceInput,
@@ -349,7 +480,13 @@ export const setThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.set")(fun
       LIMIT 1
     `;
     if (cleared.length > 0) return yield* refuse("cleared");
-    if (input.requireSettled === true || input.state === "retired") yield* requireSettledWork;
+    if (input.requireSettled === true || input.state === "retired") {
+      yield* requireSettledWork;
+    } else if ((yield* countClaimedProviderWork(sql, input.threadId)) > 0) {
+      // The outbox holds what it has not claimed, but a claimed start may not have reached the
+      // provider yet. Installing now would report a drain over a start still to come.
+      return yield* refuse("in-flight");
+    }
     yield* sql`
       INSERT INTO orchestration_v2_thread_fences (
         thread_id, seat, generation, fence_id, state, created_at, updated_at
