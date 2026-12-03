@@ -227,7 +227,7 @@ const stopEarlierBackgroundWork = ({
           const after = yield* orchestrator.getThreadProjection(threadId);
           assert.deepEqual(
             after.runs.map((run) => run.status),
-            ["interrupted", "queued", "queued"],
+            ["running", "queued", "queued"],
           );
           assert.isTrue(after.runs.find((run) => run.id === followUp?.id)?.queueHeld);
           assert.isTrue(after.runs.find((run) => run.id === wake?.id)?.queueHeld);
@@ -408,7 +408,11 @@ const stopEarlierBackgroundWork = ({
           );
           yield* worker.drain();
           const after = yield* orchestrator.getThreadProjection(threadId);
-          const interrupted = stalledRun !== "superseded-attempt";
+          const interrupted = terminalProviderTurn;
+          if (stalledRun === "returned-interrupt") {
+            const request = after.turnItems.find((item) => item.type === "run_interrupt_request");
+            assert.isDefined(request?.unresponsiveAt);
+          }
           assert.equal(after.runs[0]?.status, interrupted ? "interrupted" : "running");
           assert.equal(after.attempts[0]?.status, interrupted ? "interrupted" : "running");
           assert.equal(
@@ -1055,7 +1059,7 @@ it.effect.each(["thread.stop", "run.interrupt"] as const)(
 );
 
 it.effect.each(["missing-session-terminal", "returned-interrupt", "superseded-attempt"] as const)(
-  "Stop recovers a stalled run after %s without changing a newer attempt",
+  "Stop only ends a stalled run when the provider turn is terminal (%s)",
   (stalledRun) => stopEarlierBackgroundWork({ stalledRun }),
 );
 

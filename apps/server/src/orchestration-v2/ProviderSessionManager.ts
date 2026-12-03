@@ -618,8 +618,10 @@ export const layerWithOptions = (
         readonly detail?: string;
       }) {
         const now = yield* DateTime.now;
+        const { shutdownConfirmedAt: _previousShutdown, ...session } =
+          input.entry.runtime.providerSession;
         const payload: OrchestrationV2ProviderSession = {
-          ...input.entry.runtime.providerSession,
+          ...session,
           status: releaseStatusFor(input.reason),
           updatedAt: now,
           lastError:

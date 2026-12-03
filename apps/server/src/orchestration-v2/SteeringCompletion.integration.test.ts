@@ -470,27 +470,28 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     openSession: (input) =>
       Effect.gen(function* () {
         const now = yield* DateTime.now;
+        const providerTurnFor = (turn: ProviderAdapter.ProviderAdapterV2TurnInput) => ({
+          id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+          providerThreadId: turn.providerThread.id,
+          nodeId: turn.rootNodeId,
+          runAttemptId: turn.attemptId,
+          nativeTurnRef: {
+            driver,
+            nativeId: `native:${turn.attemptId}`,
+            strength: "strong" as const,
+          },
+          ordinal: turn.providerTurnOrdinal,
+          status: "running" as const,
+          startedAt: now,
+          completedAt: null,
+        });
         const startTurn = (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
           Effect.gen(function* () {
             started.push(turn);
             yield* Queue.offer(events, {
               type: "provider_turn.updated",
               driver,
-              providerTurn: {
-                id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
-                providerThreadId: turn.providerThread.id,
-                nodeId: turn.rootNodeId,
-                runAttemptId: turn.attemptId,
-                nativeTurnRef: {
-                  driver,
-                  nativeId: `native:${turn.attemptId}`,
-                  strength: "strong",
-                },
-                ordinal: turn.providerTurnOrdinal,
-                status: "running",
-                startedAt: now,
-                completedAt: null,
-              },
+              providerTurn: providerTurnFor(turn),
             });
           });
         return {
@@ -536,8 +537,21 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
               steered.push(turn.message.text);
             }),
           interruptTurn: ({ providerTurnId }) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               interrupted.push(providerTurnId);
+              const target = started.findLast(
+                (turn) => providerTurnFor(turn).id === providerTurnId,
+              );
+              if (target === undefined) return;
+              yield* Queue.offer(events, {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: {
+                  ...providerTurnFor(target),
+                  status: "interrupted",
+                  completedAt: yield* DateTime.now,
+                },
+              });
             }),
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () => Effect.die("unused"),

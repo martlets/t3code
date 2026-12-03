@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
   CommandId,
   ContextTransferId,
@@ -20,6 +21,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -38,7 +40,9 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -52,23 +56,26 @@ const adapter = {
   openSession: () => Effect.die("Runs here never reach a provider"),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 const layerDatabase = SqlitePersistence.layerMemory;
-const layerTest = ThreadManagementService.layer.pipe(
-  Layer.provideMerge(
-    Layer.mergeAll(
-      layerDatabase,
-      ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
-      EventStore.layer.pipe(Layer.provide(layerDatabase)),
-      EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
-      ProviderReplayHarness.layerWithRegistry(
-        { name: "thread-stop" },
-        ProviderAdapterRegistry.layerFromAdapters([adapter]),
-        { databaseLayer: layerDatabase, runEffectWorker: false },
+const layerTestWithAdapter = (providerAdapter: ProviderAdapter.ProviderAdapterV2["Service"]) =>
+  ThreadManagementService.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        layerDatabase,
+        ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+        EventStore.layer.pipe(Layer.provide(layerDatabase)),
+        EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "thread-stop" },
+          ProviderAdapterRegistry.layerFromAdapters([providerAdapter]),
+          { databaseLayer: layerDatabase, runEffectWorker: false },
+        ),
       ),
     ),
-  ),
-  Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-);
+    Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+  );
+
+const layerTest = layerTestWithAdapter(adapter);
 
 const encodeEffectRequest = Schema.encodeSync(Schema.fromJsonString(OrchestrationEffectRequestV2));
 
@@ -1663,4 +1670,329 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
     });
     assert.lengthOf(late.storedEvents, 0);
   }).pipe(Effect.provide(layerTest)),
+);
+
+const stoppedSessionId = ProviderSessionId.make("session:stale-stopped-run");
+const stoppedNativeTurnId = "native-turn:stale-stopped-run";
+const stoppedNativeThreadId = "native-thread:stale-stopped-run";
+
+const layerStaleStopTest = (cleanup: "failed-close" | "timed-out-close" | null) =>
+  layerTestWithAdapter({
+    ...adapter,
+    openSession: ({ providerSessionId }) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const unimplemented = () =>
+          Effect.die("The stopped-run fixture never starts provider work");
+        if (cleanup !== null) {
+          // Match best-effort finalizers that return successfully even when the provider
+          // did not acknowledge close.
+          yield* Effect.addFinalizer(() =>
+            cleanup === "failed-close"
+              ? Effect.fail("Provider close failed").pipe(Effect.ignore)
+              : Effect.never.pipe(
+                  Effect.interruptible,
+                  Effect.timeoutOption("1 second"),
+                  Effect.asVoid,
+                ),
+          );
+        }
+        return {
+          driver: adapter.driver,
+          instanceId,
+          providerSessionId,
+          providerSession: {
+            id: providerSessionId,
+            driver: adapter.driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/tmp",
+            model: modelSelection.model,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          events: Stream.never,
+          ...(cleanup !== null
+            ? { backgroundTasksEndWithProcess: true }
+            : {
+                confirmTurnStopped: ({ providerThread, providerTurn }) =>
+                  Effect.succeed(
+                    providerThread.nativeThreadRef?.nativeId === stoppedNativeThreadId &&
+                      providerTurn.nativeTurnRef?.nativeId === stoppedNativeTurnId,
+                  ),
+              }),
+          ensureThread: unimplemented,
+          resumeThread: unimplemented,
+          startTurn: unimplemented,
+          steerTurn: unimplemented,
+          interruptTurn: unimplemented,
+          respondToRuntimeRequest: unimplemented,
+          readThreadSnapshot: unimplemented,
+          rollbackThread: unimplemented,
+          forkThread: unimplemented,
+        } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      }),
+  });
+
+it.effect.each([
+  "confirmed",
+  "failed-close",
+  "timed-out-close",
+  "acknowledged",
+  "wrong-turn",
+  "pending-effect",
+  "background",
+  "legacy-recovery",
+  "other-unconfirmed-session",
+] as const)(
+  "Settle requires the exact Stop, terminal provider proof and no pending work (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("thread:stale-stopped-run");
+      yield* createWatchingThread(threadId, 8);
+      yield* send(threadId, "work", "start_immediately");
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const run = before.runs[0]!;
+      const attempt = before.attempts[0]!;
+      const providerThread = before.providerThreads.find(
+        (thread) => thread.id === run.providerThreadId,
+      )!;
+      const providerSessionId = stoppedSessionId;
+      const providerTurnId = ProviderTurnId.make("turn:stale-stopped-run");
+      const now = yield* DateTime.now;
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      if (scenario !== "acknowledged" && scenario !== "legacy-recovery") {
+        yield* sessions.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        });
+        if (scenario === "failed-close" || scenario === "timed-out-close") {
+          const closing = yield* sessions.close(providerSessionId).pipe(Effect.forkChild);
+          if (scenario === "timed-out-close") yield* TestClock.adjust("1 second");
+          yield* Fiber.join(closing);
+          assert.isFalse(yield* sessions.isLive(providerSessionId));
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).providerSessions.find(
+              (session) => session.id === providerSessionId,
+            )?.status,
+            "stopped",
+          );
+        }
+      }
+      const stoppedSession = {
+        id:
+          scenario === "other-unconfirmed-session"
+            ? ProviderSessionId.make("session:previous-stale-stopped-run")
+            : providerSessionId,
+        driver: providerThread.driver,
+        providerInstanceId: instanceId,
+        status: "stopped" as const,
+        cwd: "/tmp",
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+        ...(scenario === "acknowledged" ? {} : { shutdownConfirmedAt: now }),
+      };
+      const fixture = [
+        ...(scenario === "acknowledged" ||
+        scenario === "legacy-recovery" ||
+        scenario === "other-unconfirmed-session"
+          ? [{ type: "provider-session.attached", payload: stoppedSession }]
+          : []),
+        {
+          type: "provider-thread.updated",
+          payload: {
+            ...providerThread,
+            providerSessionId,
+            nativeThreadRef: {
+              driver: providerThread.driver,
+              nativeId: stoppedNativeThreadId,
+              strength: "strong",
+            },
+          },
+        },
+        {
+          type: "run.updated",
+          payload: { ...run, ordinal: run.ordinal + 12, status: "running", startedAt: now },
+        },
+        {
+          type: "run-attempt.updated",
+          payload: { ...attempt, status: "running", startedAt: now, providerTurnId },
+        },
+        {
+          type: "provider-turn.updated",
+          payload: {
+            id: providerTurnId,
+            providerThreadId: providerThread.id,
+            nodeId: run.rootNodeId,
+            runAttemptId: attempt.id,
+            nativeTurnRef: {
+              driver: providerThread.driver,
+              nativeId: stoppedNativeTurnId,
+              strength: "strong",
+            },
+            ordinal: 1,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        {
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("item:stale-stopped-run"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId:
+              scenario === "wrong-turn" ? ProviderTurnId.make("turn:old-attempt") : providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1_000,
+            status: "completed",
+            title: "Interrupt requested",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "run_interrupt_request",
+            message: "Stopped by user",
+          },
+        },
+      ];
+      for (const event of fixture) {
+        yield* projections.apply({
+          ...event,
+          id: EventId.make(`event:stale-stop:${fixture.indexOf(event)}`),
+          threadId,
+          runId: run.id,
+          occurredAt: now,
+        } as OrchestrationV2DomainEvent);
+      }
+      if (scenario === "background") {
+        yield* projections.apply({
+          type: "turn-item.updated",
+          id: EventId.make("event:stale-stop:running-command"),
+          threadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:running-command"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1_001,
+            type: "command_execution",
+            status: "running",
+            title: "Still working",
+            input: "echo fixture",
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          },
+        });
+      }
+      yield* outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-turn.start", "thread-title.generate"],
+        reason: "Fixture leaves no queued start",
+      });
+      if (scenario === "pending-effect") {
+        const commandId = CommandId.make("stale-pending-interrupt");
+        yield* outbox.enqueue([
+          {
+            id: "effect:stale-pending-interrupt",
+            commandId,
+            threadId,
+            request: {
+              type: "provider-turn.interrupt",
+              providerSessionId,
+              providerThreadId: providerThread.id,
+              providerTurnId,
+            },
+          },
+        ]);
+      }
+      const settle = orchestrator.dispatch({
+        type: "thread.settle",
+        threadId,
+        commandId: CommandId.make("settle-stale-stopped-run"),
+      });
+      if (scenario === "confirmed") {
+        const result = yield* settle;
+        assert.includeMembers(
+          result.storedEvents.map(({ event }) => event.type),
+          ["run.updated", "run-attempt.updated", "provider-turn.updated", "thread.settled"],
+        );
+        assert.isTrue((yield* settle).replayed);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runs[0]?.id, run.id);
+        assert.equal(after.runs[0]?.ordinal, run.ordinal + 12);
+        assert.equal(after.runs[0]?.status, "interrupted");
+        assert.isNotNull(after.runs[0]?.completedAt);
+        assert.equal(after.attempts[0]?.status, "interrupted");
+        assert.equal(after.providerTurns[0]?.status, "interrupted");
+        assert.equal(
+          after.providerThreads.find((thread) => thread.id === providerThread.id)?.status,
+          "not_loaded",
+        );
+        assert.equal(after.thread.settledOverride, "settled");
+      } else {
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(settle)));
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runs[0]?.id, run.id);
+        assert.equal(after.runs[0]?.status, "running");
+        assert.isNull(after.thread.settledOverride);
+        if (scenario === "failed-close" || scenario === "timed-out-close") {
+          assert.isUndefined(
+            after.providerSessions.find((session) => session.id === providerSessionId)
+              ?.shutdownConfirmedAt,
+          );
+        }
+        if (scenario === "legacy-recovery") {
+          const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+          assert.equal((yield* recovery.reconcile("startup")).terminalizedRuns, 1);
+          const recovered = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(recovered.runs[0]?.id, run.id);
+          assert.equal(recovered.runs[0]?.status, "cancelled");
+          assert.isNotNull(recovered.runs[0]?.completedAt);
+          assert.equal(recovered.providerTurns[0]?.status, "cancelled");
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            threadId,
+            commandId: CommandId.make("settle-after-old-runtime-recovery"),
+          });
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.settledOverride,
+            "settled",
+          );
+        }
+      }
+    }).pipe(
+      Effect.provide(
+        ProviderRuntimeRecovery.layer.pipe(
+          Layer.provideMerge(
+            Layer.merge(
+              layerStaleStopTest(
+                scenario === "failed-close" || scenario === "timed-out-close" ? scenario : null,
+              ),
+              IdAllocator.layer,
+            ),
+          ),
+        ),
+      ),
+    ),
 );

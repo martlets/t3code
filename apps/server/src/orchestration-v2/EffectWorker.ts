@@ -215,7 +215,7 @@ export const layerExecutor: Layer.Layer<
                       request.type,
                       Cause.pretty(Cause.fail(cause)),
                     ),
-                  () => Effect.succeed({ unresponsive: false, outcome: undefined } as const),
+                  () => Effect.succeed({ unresponsive: true, outcome: undefined } as const),
                 ),
                 Effect.andThen(({ unresponsive, outcome }) =>
                   unresponsive

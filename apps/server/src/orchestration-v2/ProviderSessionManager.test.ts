@@ -1482,6 +1482,11 @@ it.effect(
         assert.isTrue(yield* manager.isLive(providerSessionId));
         assert.isTrue(yield* release(sibling));
         assert.isFalse(yield* manager.isLive(providerSessionId));
+        const released = (yield* projectionStore.getThreadProjection(
+          stopping,
+        )).providerSessions.find((session) => session.id === providerSessionId);
+        assert.equal(released?.status, "stopped");
+        assert.isUndefined(released?.shutdownConfirmedAt);
 
         // A turn that starts on a runtime released meanwhile fails instead of running on it.
         const startOnReleasedRuntime = Effect.gen(function* () {
@@ -2495,13 +2500,19 @@ it.effect("ProviderSessionManagerV2 keeps the roster of a runtime whose tasks ca
     const state = yield* Ref.make(emptyState);
     const effect = Effect.gen(function* () {
       const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
-      const { providerSessionId, rosters } = yield* openSessionWithBackgroundCommand(
+      const { threadId, providerSessionId, rosters } = yield* openSessionWithBackgroundCommand(
         "provider-session-manager-outliving-roster",
       );
 
       yield* manager.close(providerSessionId);
 
       assert.deepStrictEqual(yield* rosters, [["dev-server"], ["dev-server"]]);
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const session = (yield* projections.getThreadProjection(threadId)).providerSessions.find(
+        (candidate) => candidate.id === providerSessionId,
+      );
+      assert.equal(session?.status, "stopped");
+      assert.isUndefined(session?.shutdownConfirmedAt);
     });
 
     yield* effect.pipe(

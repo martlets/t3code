@@ -578,6 +578,11 @@ export interface ProviderAdapterV2SessionRuntime {
     providerThread: OrchestrationV2ProviderThread,
     options?: { readonly includeSubagents?: boolean },
   ) => Effect.Effect<boolean>;
+  /** Positive proof that this exact native turn ended and its work has drained. */
+  readonly confirmTurnStopped?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly providerTurn: OrchestrationV2ProviderTurn;
+  }) => Effect.Effect<boolean>;
   /** Set only if all session background tasks end with its process; otherwise threads must keep Waiting. */
   readonly backgroundTasksEndWithProcess?: true;
   readonly getModelContextWindow?: (

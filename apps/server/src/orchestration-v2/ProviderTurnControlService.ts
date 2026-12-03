@@ -152,21 +152,16 @@ export const layer: Layer.Layer<
       }
       const session = yield* sessions.get(input.providerSessionId);
       if (Option.isNone(session)) {
-        // Interrupt/restart against a already-released session must not fail
-        // the durable effect (and retry 5x). The turn may still look running
-        // in projection until recovery/finalization; there is no live adapter
-        // to interrupt.
+        // Restart can replace an absent session. Stop still needs a terminal turn
+        // or separate shutdown proof.
         if (input.operation === "interrupt" || input.operation === "restart") {
-          yield* Effect.logWarning(
-            "Provider interrupt/restart found no live session; treating as already stopped",
-            {
-              threadId: input.threadId,
-              operation: input.operation,
-              providerSessionId: input.providerSessionId,
-              providerTurnId: input.providerTurnId,
-              providerTurnStatus: providerTurn.status,
-            },
-          );
+          yield* Effect.logWarning("Provider interrupt/restart found no live session", {
+            threadId: input.threadId,
+            operation: input.operation,
+            providerSessionId: input.providerSessionId,
+            providerTurnId: input.providerTurnId,
+            providerTurnStatus: providerTurn.status,
+          });
           return {
             context,
             providerThread: interruptProviderThread,
@@ -198,6 +193,19 @@ export const layer: Layer.Layer<
                 operation: "interrupt",
                 providerTurnId: input.providerTurnId,
                 cause: "No live provider session can confirm this subagent's outcome.",
+              });
+            }
+            if (
+              loaded.providerTurn.completedAt === null ||
+              loaded.providerTurn.status === "running" ||
+              loaded.providerTurn.status === "pending"
+            ) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "interrupt",
+                providerTurnId: input.providerTurnId,
+                unresponsive: true,
+                cause: "The provider session is missing while its turn still appears active.",
               });
             }
             return;
@@ -243,19 +251,34 @@ export const layer: Layer.Layer<
           // Use real time; ingestion fibers do not advance TestClock and would leave Stop blocked.
           yield* Effect.gen(function* () {
             const deadline = (yield* Clock.currentTimeMillis) + 2_000;
-            while (
-              loaded.providerTurn.status === "running" &&
-              (yield* Clock.currentTimeMillis) < deadline
-            ) {
-              const current = yield* projections.getProviderControlContext(input.threadId, input);
+            if (
+              loaded.providerTurn.completedAt !== null &&
+              loaded.providerTurn.status !== "running" &&
+              loaded.providerTurn.status !== "pending"
+            )
+              return;
+            while ((yield* Clock.currentTimeMillis) < deadline) {
+              const { providerTurn } = yield* projections.getProviderControlContext(
+                input.threadId,
+                input,
+              );
               if (
-                current.providerTurn?.status !== "running" &&
-                current.attempt?.status !== "running"
+                providerTurn !== undefined &&
+                providerTurn.completedAt !== null &&
+                providerTurn.status !== "running" &&
+                providerTurn.status !== "pending"
               ) {
                 return;
               }
               yield* Effect.sleep("10 millis");
             }
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "interrupt",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+              cause: "The provider has not confirmed that the turn ended.",
+            });
           }).pipe(Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()));
         },
         (effect, input) =>
