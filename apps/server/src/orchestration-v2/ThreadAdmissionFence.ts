@@ -40,7 +40,7 @@ export class ThreadAdmissionFenceRefusedError extends Schema.TaggedError<ThreadA
   "ThreadAdmissionFenceRefusedError",
   {
     threadId: Schema.String,
-    reason: Schema.Literals(["thread-missing", "conflict", "retired", "not-fenced"]),
+    reason: Schema.Literals(["thread-missing", "conflict", "retired", "unsettled"]),
   },
 ) {}
 
@@ -86,9 +86,10 @@ const toFence = (row: FenceRow): OrchestrationV2ThreadAdmissionFence =>
     updatedAt: row.updated_at,
   }) as OrchestrationV2ThreadAdmissionFence;
 
-// Called inside T3's SQLite writer transaction, before it can publish any start. The targets
-// match guardSupervisorStarts: new runs, provider turn starts and restarts, and queue controls.
-// Starts on other threads, including running delegated children of a fenced root, are untouched.
+// Called inside T3's SQLite writer transaction, before it can publish any start. The targets are
+// guardSupervisorStarts' (new runs, provider turn starts and restarts, queue controls) plus
+// steers, which add input to a running turn. Other threads, including running delegated
+// children of a fenced root, are untouched.
 export const guardThreadAdmissionFences = Effect.fn("ThreadAdmissionFence.guardStarts")(function* (
   sql: SqlClient.SqlClient,
   events: ReadonlyArray<OrchestrationV2DomainEvent>,
@@ -102,7 +103,8 @@ export const guardThreadAdmissionFences = Effect.fn("ThreadAdmissionFence.guardS
   for (const effect of effects) {
     if (
       effect.request.type === "provider-turn.start" ||
-      effect.request.type === "provider-turn.restart"
+      effect.request.type === "provider-turn.restart" ||
+      effect.request.type === "provider-turn.steer"
     ) {
       targets.add(effect.threadId);
     }
@@ -156,7 +158,9 @@ export const readThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.read")(f
 });
 
 // drain_only -> retired is the only state change. One fence id owns a thread until it is
-// cleared, which only a drain_only fence allows. Replays with the same id and state succeed.
+// cleared, which only a drain_only fence allows. Replays with the same id and state succeed,
+// and clearing a thread with no fence is a no-op. With requireSettled, a new fence is refused
+// while the thread has a running or queued run or a pending request, checked in this transaction.
 export const setThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.set")(function* (
   sql: SqlClient.SqlClient,
   input: OrchestrationV2SetThreadAdmissionFenceInput,
@@ -182,11 +186,17 @@ export const setThreadAdmissionFence = Effect.fn("ThreadAdmissionFence.set")(fun
     existing.generation === input.generation;
 
   if (input.state === "cleared") {
-    if (existing === undefined) return yield* refuse("not-fenced");
+    if (existing === undefined) return yield* readThreadAdmissionFence(sql, input.threadId);
     if (!sameOwner) return yield* refuse("conflict");
     if (existing.state === "retired") return yield* refuse("retired");
     yield* sql`DELETE FROM orchestration_v2_thread_fences WHERE thread_id = ${input.threadId}`;
   } else if (existing === undefined) {
+    if (input.requireSettled === true) {
+      const current = yield* readThreadAdmissionFence(sql, input.threadId);
+      if (current.activeRunCount > 0 || current.pendingRequestCount > 0) {
+        return yield* refuse("unsettled");
+      }
+    }
     yield* ensureFencesTable(sql);
     yield* sql`
       INSERT INTO orchestration_v2_thread_fences (

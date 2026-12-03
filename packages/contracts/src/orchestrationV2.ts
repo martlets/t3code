@@ -4041,6 +4041,8 @@ export const OrchestrationV2SetThreadAdmissionFenceInput = Schema.Struct({
   fenceId: TrimmedNonEmptyString,
   /** `cleared` lifts a `drain_only` fence with the same owner; a `retired` fence never lifts. */
   state: Schema.Literals(["drain_only", "retired", "cleared"]),
+  /** Refuse a new fence while the thread has a running or queued run or a pending request. */
+  requireSettled: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SetThreadAdmissionFenceInput =
   typeof OrchestrationV2SetThreadAdmissionFenceInput.Type;
@@ -4068,10 +4070,10 @@ export class OrchestrationV2ThreadAdmissionFenceError extends Schema.TaggedError
     /**
      * `thread-missing`: no such live thread. `conflict`: another owner, generation or fence id
      * holds the thread. `retired`: a retired fence cannot clear or return to drain_only.
-     * `not-fenced`: nothing to clear.
+     * `unsettled`: requireSettled and the thread has a running or queued run or a pending request.
      */
     reason: Schema.optional(
-      Schema.Literals(["thread-missing", "conflict", "retired", "not-fenced"]),
+      Schema.Literals(["thread-missing", "conflict", "retired", "unsettled"]),
     ),
     cause: Schema.optional(Schema.Defect()),
   },
