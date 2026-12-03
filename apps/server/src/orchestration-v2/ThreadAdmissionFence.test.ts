@@ -314,8 +314,11 @@ describe("ThreadAdmissionFence", () => {
         ),
         "thread-missing",
       );
-      // Lifting a fence that is not there is a no-op, so a retried lift succeeds.
-      assert.isNull((yield* setThreadAdmissionFence(sql, { ...FENCE, state: "cleared" })).fence);
+      // Clearing a fence that is not there cancels that id, so a retried lift succeeds.
+      const never = { ...FENCE, fenceId: "engineer-fence:epoch15:never-set" };
+      const cancelled = yield* setThreadAdmissionFence(sql, { ...never, state: "cleared" });
+      assert.isNull(cancelled.fence);
+      assert.strictEqual(cancelled.clearedFenceId, never.fenceId);
 
       const first = yield* setThreadAdmissionFence(sql, { ...FENCE, state: "drain_only" });
       const replay = yield* setThreadAdmissionFence(sql, { ...FENCE, state: "drain_only" });
@@ -330,10 +333,10 @@ describe("ThreadAdmissionFence", () => {
           yield* refusal(setThreadAdmissionFence(sql, { ...other, state: "drain_only" })),
           "conflict",
         );
-        assert.strictEqual(
-          yield* refusal(setThreadAdmissionFence(sql, { ...other, state: "cleared" })),
-          "conflict",
-        );
+        // Another tuple's clear records its own cancellation and leaves this fence installed.
+        const kept = yield* setThreadAdmissionFence(sql, { ...other, state: "cleared" });
+        assert.strictEqual(kept.clearedFenceId, other.fenceId);
+        assert.deepStrictEqual(kept.fence, first.fence);
       }
 
       const cleared = yield* setThreadAdmissionFence(sql, { ...FENCE, state: "cleared" });

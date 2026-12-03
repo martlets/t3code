@@ -381,4 +381,187 @@ describe("ThreadAdmissionFence through the orchestrator", () => {
       }),
     ),
   );
+
+  it.effect("refuses saved model changes on the fenced root until the fence clears", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("fence-model-pin");
+        const { adapter } = yield* makeAdapter(cwd);
+        const db = SqlitePersistence.layerMemory;
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const outgoing = ThreadId.make("engineer:fence-model-epoch15");
+          const successor = ThreadId.make("engineer:fence-model-epoch16");
+          for (const threadId of [outgoing, successor]) {
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create:${threadId}`),
+              threadId,
+              projectId: ProjectId.make("project:fence-model"),
+              title: "Engineer",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+              createdBy: "user",
+              creationSource: "web",
+            });
+          }
+          const fence = { threadId: outgoing, ...FENCE };
+          const set = yield* orchestrator.setThreadAdmissionFence({
+            ...fence,
+            state: "drain_only",
+          });
+          assert.strictEqual(set.modelSelectionPinned, true);
+
+          const approved = { instanceId, model: "approved-relief-model" };
+          for (const type of ["thread.model-selection.set", "provider.switch"] as const) {
+            const refused = yield* orchestrator
+              .dispatch({
+                type,
+                commandId: CommandId.make(`${type}:fenced`),
+                threadId: outgoing,
+                modelSelection: approved,
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(refused._tag, "OrchestratorThreadAdmissionFencedError");
+          }
+          const pinned = yield* orchestrator.getThreadProjection(outgoing);
+          assert.strictEqual(pinned.thread.modelSelection.model, modelSelection.model);
+          assert.strictEqual(
+            (yield* orchestrator.getThreadAdmissionFence(outgoing)).modelSelectionPinned,
+            true,
+          );
+
+          // The successor takes the approved change while the outgoing root is fenced.
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("select:successor"),
+            threadId: successor,
+            modelSelection: approved,
+          });
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(successor)).thread.modelSelection.model,
+            approved.model,
+          );
+
+          // The refusal was definitive: once the fence clears, a retry applies.
+          const cleared = yield* orchestrator.setThreadAdmissionFence({
+            ...fence,
+            state: "cleared",
+          });
+          assert.strictEqual(cleared.clearedFenceId, FENCE.fenceId);
+          assert.isUndefined(cleared.modelSelectionPinned);
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("select:outgoing:retry"),
+            threadId: outgoing,
+            modelSelection: approved,
+          });
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(outgoing)).thread.modelSelection.model,
+            approved.model,
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              db,
+              ProviderReplayHarness.layerWithRegistry(
+                { name: "fence-model-pin" },
+                ProviderAdapterRegistry.layerSingle(adapter),
+                { runEffectWorker: false, databaseLayer: db },
+              ),
+            ),
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.effect("keeps the selection read after the fence stable while model changes race it", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("fence-model-race");
+        const { adapter } = yield* makeAdapter(cwd);
+        const db = SqlitePersistence.layerMemory;
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("engineer:fence-model-race");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:race"),
+            threadId,
+            projectId: ProjectId.make("project:fence-model"),
+            title: "Engineer",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          // Set the fence once the first change has committed, while the rest are still in flight.
+          const firstApplied = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.threadId === threadId &&
+                (event.type === "thread.model-selection-updated" ||
+                  event.type === "thread.provider-switched"),
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          const changes = Array.from({ length: 24 }, (_, index) => index);
+          const outcomes = yield* Effect.forEach(
+            changes,
+            (index) =>
+              orchestrator
+                .dispatch({
+                  type: index % 2 === 0 ? "thread.model-selection.set" : "provider.switch",
+                  commandId: CommandId.make(`race:${index}`),
+                  threadId,
+                  modelSelection: { instanceId, model: `relief-${index}` },
+                })
+                .pipe(
+                  Effect.as("applied" as const),
+                  Effect.catchTags({
+                    OrchestratorThreadAdmissionFencedError: () => Effect.succeed("fenced" as const),
+                  }),
+                ),
+            { concurrency: 2 },
+          ).pipe(Effect.forkScoped);
+          yield* Fiber.join(firstApplied);
+          const set = yield* orchestrator.setThreadAdmissionFence({
+            threadId,
+            ...FENCE,
+            state: "drain_only",
+          });
+          assert.strictEqual(set.modelSelectionPinned, true);
+          const atFence = (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection;
+          const results = yield* Fiber.join(outcomes);
+          const afterRace = (yield* orchestrator.getThreadProjection(threadId)).thread
+            .modelSelection;
+          assert.deepStrictEqual(afterRace, atFence);
+          // Changes before the fence applied; every change after it was refused, none was lost.
+          assert.include(results, "applied");
+          assert.include(results, "fenced");
+          assert.notDeepEqual(atFence, modelSelection);
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              db,
+              ProviderReplayHarness.layerWithRegistry(
+                { name: "fence-model-race" },
+                ProviderAdapterRegistry.layerSingle(adapter),
+                { runEffectWorker: false, databaseLayer: db },
+              ),
+            ),
+          ),
+        );
+      }),
+    ),
+  );
 });
