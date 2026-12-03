@@ -35,6 +35,7 @@ import {
   SUPERVISOR_CANDIDATE_PREFIX,
   type ObservedSupervisorCustody,
 } from "./SupervisorColdCandidate.ts";
+import { guardThreadAdmissionFences } from "./ThreadAdmissionFence.ts";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectDomainEventForWire } from "./WireProjection.ts";
@@ -676,6 +677,7 @@ const layerBase: Layer.Layer<
             yield* guardSupervisorStarts(sql, normalized, input.effects, undefined, undefined, {
               onObservedCustodyHold,
             });
+            yield* guardThreadAdmissionFences(sql, normalized, input.effects);
             const committed = yield* eventStore.append({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
@@ -744,6 +746,7 @@ const layerBase: Layer.Layer<
                 undefined,
                 { onObservedCustodyHold },
               );
+              yield* guardThreadAdmissionFences(sql, normalized, input.effects ?? []);
               const storedEvents = yield* eventStore.append({
                 ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                 events: normalized,
@@ -813,6 +816,7 @@ const layerBase: Layer.Layer<
             yield* guardSupervisorStarts(sql, normalized, [], undefined, undefined, {
               onObservedCustodyHold,
             });
+            yield* guardThreadAdmissionFences(sql, normalized, []);
             const storedEvents = yield* eventStore.append({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
@@ -856,6 +860,7 @@ const layerBase: Layer.Layer<
             yield* guardSupervisorStarts(sql, normalized, [], undefined, undefined, {
               onObservedCustodyHold,
             });
+            yield* guardThreadAdmissionFences(sql, normalized, []);
             const storedEvents = yield* eventStore.append({ events: normalized });
             const outcomes = yield* applyStoredEvents(storedEvents);
             return { committed: true as const, storedEvents, outcomes };
@@ -956,6 +961,14 @@ const layerBase: Layer.Layer<
                 ? input.threadId
                 : undefined,
               { onObservedCustodyHold },
+            );
+            yield* guardThreadAdmissionFences(
+              sql,
+              normalized,
+              input.effects,
+              input.commandType === "queue.resume" || input.commandType === "queued-run.start"
+                ? input.threadId
+                : undefined,
             );
             const storedEvents = yield* eventStore.append({
               commandId: input.commandId,

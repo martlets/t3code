@@ -59,6 +59,7 @@ import {
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
+  OrchestrationV2ThreadAdmissionFenceError,
   OrchestrationV2ThreadLaunchError,
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
@@ -172,6 +173,10 @@ import {
   supervisorCustodyBinding,
   verifySupervisorStartFence,
 } from "./orchestration-v2/SupervisorColdCandidate.ts";
+import {
+  readThreadAdmissionFence,
+  setThreadAdmissionFence,
+} from "./orchestration-v2/ThreadAdmissionFence.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
@@ -1936,7 +1941,9 @@ export const layerWsRpc = (
                         ? { rejection: "idle-precondition" as const }
                         : cause._tag === "OrchestratorSupervisorStartFencedError"
                           ? { rejection: "supervisor-start-fenced" as const }
-                          : {}),
+                          : cause._tag === "OrchestratorThreadAdmissionFencedError"
+                            ? { rejection: "thread-admission-fenced" as const }
+                            : {}),
                       cause,
                     });
                   }),
@@ -1946,6 +1953,31 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
         [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
           threadManagement.forceStopThread(input),
+        // Both run in a write transaction, so the fence and its readback are ordered against
+        // every start the writer lane admits.
+        [ORCHESTRATION_V2_WS_METHODS.setThreadAdmissionFence]: (input) =>
+          sql.withTransaction(setThreadAdmissionFence(sql, input)).pipe(
+            Effect.mapError((cause) =>
+              cause._tag === "ThreadAdmissionFenceRefusedError"
+                ? new OrchestrationV2ThreadAdmissionFenceError({
+                    threadId: input.threadId,
+                    reason: cause.reason,
+                  })
+                : new OrchestrationV2ThreadAdmissionFenceError({
+                    threadId: input.threadId,
+                    cause,
+                  }),
+            ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.getThreadAdmissionFence]: (input) =>
+          sql
+            .withTransaction(readThreadAdmissionFence(sql, input.threadId))
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationV2ThreadAdmissionFenceError({ threadId: input.threadId, cause }),
+              ),
+            ),
         [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: (input) =>
           readWorkflowScript({ scriptPath: input.scriptPath }),
         [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: (input) =>

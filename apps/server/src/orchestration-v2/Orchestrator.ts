@@ -127,6 +127,7 @@ import {
 } from "./NotificationMailbox.ts";
 import { EventSinkV2, EventSinkWriteError } from "./EventSink.ts";
 import { SupervisorStartFencedError } from "./SupervisorColdCandidate.ts";
+import { ThreadAdmissionFencedError } from "./ThreadAdmissionFence.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -201,6 +202,7 @@ export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDi
 
 const isEventSinkWriteError = Schema.is(EventSinkWriteError);
 const isSupervisorStartFencedError = Schema.is(SupervisorStartFencedError);
+const isThreadAdmissionFencedError = Schema.is(ThreadAdmissionFencedError);
 
 export class OrchestratorSupervisorStartFencedError extends Schema.TaggedError<OrchestratorSupervisorStartFencedError>()(
   "OrchestratorSupervisorStartFencedError",
@@ -208,6 +210,15 @@ export class OrchestratorSupervisorStartFencedError extends Schema.TaggedError<O
 ) {
   override get message(): string {
     return "Supervisor custody is holding this thread's starts.";
+  }
+}
+
+export class OrchestratorThreadAdmissionFencedError extends Schema.TaggedError<OrchestratorThreadAdmissionFencedError>()(
+  "OrchestratorThreadAdmissionFencedError",
+  { commandId: CommandId, threadId: ThreadId },
+) {
+  override get message(): string {
+    return "This seat thread is fenced for handover and accepts no new turns.";
   }
 }
 
@@ -331,6 +342,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorDispatchError,
   OrchestratorIdlePreconditionError,
   OrchestratorSupervisorStartFencedError,
+  OrchestratorThreadAdmissionFencedError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
   OrchestratorProjectionError,
@@ -2300,7 +2312,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     (effect, threadId, options?) =>
       effect.pipe(
         Effect.catch((cause) =>
-          isEventSinkWriteError(cause) && isSupervisorStartFencedError(cause.cause)
+          isEventSinkWriteError(cause) &&
+          (isSupervisorStartFencedError(cause.cause) || isThreadAdmissionFencedError(cause.cause))
             ? Effect.void
             : failQueuedRunStart(threadId, cause, options?.queuedRunId),
         ),
@@ -13681,11 +13694,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 commandId: command.commandId,
                 threadId: commandThreadId(command),
               })
-            : new OrchestratorDispatchError({
-                commandId: command.commandId,
-                commandType: command.type,
-                cause,
-              }),
+            : isThreadAdmissionFencedError(cause.cause)
+              ? new OrchestratorThreadAdmissionFencedError({
+                  commandId: command.commandId,
+                  threadId: commandThreadId(command),
+                })
+              : new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause,
+                }),
         ),
       );
 

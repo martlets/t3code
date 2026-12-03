@@ -223,6 +223,7 @@ import {
   OrchestrationGetWorkflowScriptError,
   OrchestrationV2StopWorkflowError,
   OrchestrationV2ForceStopThreadError,
+  OrchestrationV2ThreadAdmissionFenceError,
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2CommandOutputError,
@@ -1807,6 +1808,24 @@ const WsOrchestrationV2ForceStopThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS
   error: Schema.Union([OrchestrationV2ForceStopThreadError, EnvironmentAuthorizationError]),
 });
 
+const WsOrchestrationV2SetThreadAdmissionFenceRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.setThreadAdmissionFence,
+  {
+    payload: OrchestrationV2RpcSchemas.setThreadAdmissionFence.input,
+    success: OrchestrationV2RpcSchemas.setThreadAdmissionFence.output,
+    error: Schema.Union([OrchestrationV2ThreadAdmissionFenceError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsOrchestrationV2GetThreadAdmissionFenceRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.getThreadAdmissionFence,
+  {
+    payload: OrchestrationV2RpcSchemas.getThreadAdmissionFence.input,
+    success: OrchestrationV2RpcSchemas.getThreadAdmissionFence.output,
+    error: Schema.Union([OrchestrationV2ThreadAdmissionFenceError, EnvironmentAuthorizationError]),
+  },
+);
+
 const WsOrchestrationV2GetWorkflowScriptRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.getWorkflowScript,
   {
@@ -2163,6 +2182,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2StopWorkflowRpc,
   WsOrchestrationV2ForceStopThreadRpc,
+  WsOrchestrationV2SetThreadAdmissionFenceRpc,
+  WsOrchestrationV2GetThreadAdmissionFenceRpc,
   WsOrchestrationV2GetTurnItemRpc,
   WsOrchestrationV2GetTurnDiffRpc,
   WsOrchestrationV2GetFullThreadDiffRpc,

@@ -3583,6 +3583,8 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getWorkflowScript: "orchestration.getWorkflowScript",
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
+  setThreadAdmissionFence: "orchestration.setThreadAdmissionFence",
+  getThreadAdmissionFence: "orchestration.getThreadAdmissionFence",
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
@@ -3917,7 +3919,9 @@ export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<Orch
     commandType: Schema.String,
     message: Schema.String,
     detail: Schema.optional(Schema.String),
-    rejection: Schema.optional(Schema.Literals(["idle-precondition", "supervisor-start-fenced"])),
+    rejection: Schema.optional(
+      Schema.Literals(["idle-precondition", "supervisor-start-fenced", "thread-admission-fenced"]),
+    ),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
@@ -4010,6 +4014,72 @@ export class OrchestrationV2ForceStopThreadError extends Schema.TaggedError<Orch
     return this.reason === "superseded"
       ? "A new turn started, so nothing was force stopped."
       : "Failed to force stop the agent.";
+  }
+}
+
+/**
+ * Per-thread admission fence for a persistent seat's root. `drain_only` refuses every new run,
+ * queued run, queue resume and provider turn start on that thread, including delegated
+ * completion offers, while delegated children on their own threads keep running. `retired`
+ * is the same refusal and never lifts.
+ */
+export const OrchestrationV2ThreadAdmissionFence = Schema.Struct({
+  threadId: ThreadId,
+  seat: TrimmedNonEmptyString,
+  generation: PositiveInt,
+  fenceId: TrimmedNonEmptyString,
+  state: Schema.Literals(["drain_only", "retired"]),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type OrchestrationV2ThreadAdmissionFence = typeof OrchestrationV2ThreadAdmissionFence.Type;
+
+export const OrchestrationV2SetThreadAdmissionFenceInput = Schema.Struct({
+  threadId: ThreadId,
+  seat: TrimmedNonEmptyString,
+  generation: PositiveInt,
+  fenceId: TrimmedNonEmptyString,
+  /** `cleared` lifts a `drain_only` fence with the same owner; a `retired` fence never lifts. */
+  state: Schema.Literals(["drain_only", "retired", "cleared"]),
+});
+export type OrchestrationV2SetThreadAdmissionFenceInput =
+  typeof OrchestrationV2SetThreadAdmissionFenceInput.Type;
+
+export const OrchestrationV2GetThreadAdmissionFenceInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type OrchestrationV2GetThreadAdmissionFenceInput =
+  typeof OrchestrationV2GetThreadAdmissionFenceInput.Type;
+
+/** Read in T3's writer transaction, so it is ordered against every start on the thread. */
+export const OrchestrationV2ThreadAdmissionFenceReadback = Schema.Struct({
+  threadId: ThreadId,
+  fence: Schema.NullOr(OrchestrationV2ThreadAdmissionFence),
+  activeRunCount: NonNegativeInt,
+  pendingRequestCount: NonNegativeInt,
+});
+export type OrchestrationV2ThreadAdmissionFenceReadback =
+  typeof OrchestrationV2ThreadAdmissionFenceReadback.Type;
+
+export class OrchestrationV2ThreadAdmissionFenceError extends Schema.TaggedError<OrchestrationV2ThreadAdmissionFenceError>()(
+  "OrchestrationV2ThreadAdmissionFenceError",
+  {
+    threadId: ThreadId,
+    /**
+     * `thread-missing`: no such live thread. `conflict`: another owner, generation or fence id
+     * holds the thread. `retired`: a retired fence cannot clear or return to drain_only.
+     * `not-fenced`: nothing to clear.
+     */
+    reason: Schema.optional(
+      Schema.Literals(["thread-missing", "conflict", "retired", "not-fenced"]),
+    ),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return this.reason === undefined
+      ? "Failed to read or change the thread admission fence."
+      : `Thread admission fence refused: ${this.reason}.`;
   }
 }
 
@@ -4202,6 +4272,14 @@ export const OrchestrationV2RpcSchemas = {
   forceStopThread: {
     input: OrchestrationV2ForceStopThreadInput,
     output: OrchestrationV2ForceStopThreadResult,
+  },
+  setThreadAdmissionFence: {
+    input: OrchestrationV2SetThreadAdmissionFenceInput,
+    output: OrchestrationV2ThreadAdmissionFenceReadback,
+  },
+  getThreadAdmissionFence: {
+    input: OrchestrationV2GetThreadAdmissionFenceInput,
+    output: OrchestrationV2ThreadAdmissionFenceReadback,
   },
   getWorkflowScript: {
     input: OrchestrationV2GetWorkflowScriptInput,

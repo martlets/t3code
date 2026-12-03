@@ -19,6 +19,7 @@ function dispatchWasNotAccepted(
     case "OrchestratorCommandRejectedError":
     case "OrchestratorIdlePreconditionError":
     case "OrchestratorSupervisorStartFencedError":
+    case "OrchestratorThreadAdmissionFencedError":
     case "OrchestratorThreadAlreadyExistsError":
     case "OrchestratorProjectionError":
     case "OrchestratorProviderAdapterError":
