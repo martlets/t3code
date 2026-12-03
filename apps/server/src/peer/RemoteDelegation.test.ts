@@ -25,6 +25,8 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -541,6 +543,12 @@ const makeLaptop = (
   >,
   /** The laptop's links from before a restart, which keep their sessions there. */
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
+  hooks: {
+    /** Runs as the laptop looks up its repository to find the project there. */
+    readonly beforeRemoteProjectLookup?: Effect.Effect<void>;
+    /** Receives each launch reservation the laptop releases, once released. */
+    readonly released?: Queue.Queue<string>;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -571,6 +579,24 @@ const makeLaptop = (
         RemoteDelegation.layer.pipe(
           Layer.provideMerge(PeerForwarding.layer),
           Layer.provide(
+            Layer.effect(
+              ThreadManagement.ThreadManagementService,
+              Effect.map(ThreadManagement.ThreadManagementService, (threads) => ({
+                ...threads,
+                releaseLinkedDelegation: (commandId: string) =>
+                  threads
+                    .releaseLinkedDelegation(commandId)
+                    .pipe(
+                      Effect.tap(() =>
+                        hooks.released === undefined
+                          ? Effect.void
+                          : Queue.offer(hooks.released, commandId),
+                      ),
+                    ),
+              })),
+            ),
+          ),
+          Layer.provide(
             Layer.mock(ProjectService.ProjectService)({
               // A cold enrichment cache: the project itself reports no identity yet.
               getById: () =>
@@ -583,7 +609,8 @@ const makeLaptop = (
           Layer.provide(
             Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
               resolve: (cwd) =>
-                Effect.succeed(
+                Effect.as(
+                  hooks.beforeRemoteProjectLookup ?? Effect.void,
                   cwd === "/home/me/app"
                     ? ({ canonicalKey: "github.com/acme/app" } as RepositoryIdentity)
                     : null,
@@ -1813,6 +1840,267 @@ it.effect("a task cancelled while the box is unreachable is stopped there after 
       expect(yield* taskResult(after, delegated.taskId)).toMatchObject({ status: "cancelled" });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const handoverFence = {
+  threadId: parentThreadId,
+  seat: "System Engineer",
+  generation: 15,
+  fenceId: "engineer-fence:in-flight",
+} as const;
+
+/** The parent's turn ends, so only owed work keeps a settled fence away. */
+const completeParent = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>, label: string) =>
+  Effect.gen(function* () {
+    const active = (yield* laptopEnv.orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+    const now = yield* DateTime.now;
+    yield* laptopEnv.sink.write({
+      commandId: CommandId.make(`command:complete-parent:${label}`),
+      events: [
+        {
+          id: EventId.make(`event:complete-parent:${label}`),
+          type: "run.updated",
+          threadId: parentThreadId,
+          runId: parentRunId,
+          occurredAt: now,
+          payload: { ...active, status: "completed", completedAt: now },
+        },
+      ],
+    });
+  });
+
+it.effect("refuses a task there when a settled fence commits during the project lookup", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const lookupRequested = yield* Deferred.make<void>();
+      const allowLookup = yield* Deferred.make<void>();
+      const a = yield* makeLaptop(database, offers, undefined, {
+        beforeRemoteProjectLookup: Deferred.succeed(lookupRequested, undefined).pipe(
+          Effect.andThen(Deferred.await(allowLookup)),
+        ),
+      });
+      yield* linkTo(a.links, b, "auto");
+      yield* seedParent(a);
+      const pending = yield* a
+        .call("delegate_task", {
+          task: "Run the suite on the box.",
+          target: { environmentId: box.environmentId },
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(lookupRequested);
+      yield* completeParent(a, "during-lookup");
+      const fenced = yield* a.orchestrator.setThreadAdmissionFence({
+        ...handoverFence,
+        state: "drain_only",
+        requireSettled: true,
+      });
+      expect(fenced.outstandingTaskCount).toBe(0);
+      yield* Deferred.succeed(allowLookup, undefined);
+
+      const result = yield* Fiber.join(pending);
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("fenced for a seat handover");
+      expect(yield* Ref.get(thread.launched), "nothing launched there after the fence").toBeNull();
+      expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(0);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a settled fence waits for a launch there that is still in flight", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      // While the box takes the launch, the parent's turn ends and the handover asks to settle.
+      const during = yield* Ref.make<
+        | {
+            readonly outstanding: number;
+            readonly settled: Exit.Exit<unknown, unknown>;
+          }
+        | undefined
+      >(undefined);
+      yield* Ref.set(
+        thread.afterLaunch,
+        Effect.gen(function* () {
+          yield* completeParent(a, "during-launch").pipe(Effect.orDie);
+          const settled = yield* a.orchestrator
+            .setThreadAdmissionFence({
+              ...handoverFence,
+              state: "drain_only",
+              requireSettled: true,
+            })
+            .pipe(Effect.exit);
+          const { outstandingTaskCount } = yield* a.orchestrator
+            .getThreadAdmissionFence(parentThreadId)
+            .pipe(Effect.orDie);
+          yield* Ref.set(during, { outstanding: outstandingTaskCount, settled });
+        }),
+      );
+
+      const result = yield* a.call("delegate_task", {
+        task: "Run the suite on the box.",
+        target: { environmentId: box.environmentId },
+      });
+      const seen = yield* Ref.get(during);
+      expect(seen?.outstanding, "the launch in flight is owed work").toBe(1);
+      expect(Exit.isFailure(seen!.settled), "no settled fence while the launch is in flight").toBe(
+        true,
+      );
+      expect(JSON.stringify(seen!.settled)).toContain("unsettled");
+
+      // The parent's turn ended, so nothing here can own the thread there: it is stopped there.
+      expect(result.isError).toBe(true);
+      expect(yield* Ref.get(thread.launched)).not.toBeNull();
+      expect(yield* Ref.get(thread.stops)).toContain("thread.stop");
+      expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(0);
+      const fenced = yield* a.orchestrator.setThreadAdmissionFence({
+        ...handoverFence,
+        state: "drain_only",
+        requireSettled: true,
+      });
+      expect(fenced.fence?.state).toBe("drain_only");
+      expect(fenced.outstandingTaskCount).toBe(0);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a draining fence set during a launch there keeps the task it launched", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      yield* Ref.set(
+        thread.afterLaunch,
+        a.orchestrator
+          .setThreadAdmissionFence({ ...handoverFence, state: "drain_only" })
+          .pipe(Effect.orDie, Effect.asVoid),
+      );
+
+      const delegated = yield* delegateToBox(a);
+      expect(delegated.remoteChild.threadId).toBe(yield* Ref.get(thread.launched));
+      const readback = yield* a.orchestrator.getThreadAdmissionFence(parentThreadId);
+      expect(readback.fence?.state).toBe("drain_only");
+      expect(readback.outstandingTaskCount, "the task, counted once").toBe(1);
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
+
+      // It drains as any task does: its result still reaches the fenced parent.
+      yield* Ref.set(thread.reply, "Suite passed.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+        status: "completed",
+        result: "Suite passed.",
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "keeps a launch whose answer was lost owed until it is stopped there, across a restart",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const launchedThere = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const retries = yield* steppedRetries;
+            const before = yield* makeLaptop(database, offers, linking).pipe(
+              Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+            );
+            yield* linkTo(before.links, b, "full-access");
+            yield* seedParent(before);
+            // The box takes the launch, then drops off before its answer arrives here.
+            yield* Ref.set(
+              thread.afterLaunch,
+              Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere")).pipe(
+                Effect.andThen(Ref.set(thread.afterLaunch, Effect.void)),
+                Effect.andThen(Effect.die("The answer to the launch was lost.")),
+              ),
+            );
+            const result = yield* before.call("delegate_task", {
+              task: "Run the suite on the box.",
+              target: { environmentId: box.environmentId },
+              clientRequestId: "suite-lost-answer",
+            });
+            expect(result.isError).toBe(true);
+            const launched = yield* Ref.get(thread.launched);
+            expect(launched).not.toBeNull();
+            expect(
+              (yield* before.orchestrator.getThreadAdmissionFence(parentThreadId))
+                .outstandingTaskCount,
+              "the launch whose answer was lost is owed work",
+            ).toBe(1);
+            // Following up can't reach the box yet, so the launch stays owed here.
+            yield* Queue.take(retries.failed);
+            yield* completeParent(before, "lost-answer");
+            const unsettled = yield* before.orchestrator
+              .setThreadAdmissionFence({
+                ...handoverFence,
+                state: "drain_only",
+                requireSettled: true,
+              })
+              .pipe(Effect.flip);
+            expect(unsettled).toMatchObject({ reason: "unsettled" });
+            expect(
+              (yield* before.orchestrator.getThreadAdmissionFence(parentThreadId))
+                .outstandingTaskCount,
+            ).toBe(1);
+            return launched;
+          }),
+        );
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+
+        // After the restart, with the box back, the launch is found there and stopped.
+        yield* Ref.set(b.descriptor, box);
+        const released = yield* Queue.unbounded<string>();
+        const after = yield* makeLaptop(database, offers, linking, { released });
+        yield* after.remote.start();
+        yield* Deferred.await(thread.interruptedOnce);
+        expect(yield* Ref.get(thread.launched), "the same thread there, not a new one").toBe(
+          launchedThere,
+        );
+        expect(yield* Ref.get(thread.stops)).toContain("thread.stop");
+        yield* Queue.take(released);
+        expect(
+          (yield* after.orchestrator.getThreadAdmissionFence(parentThreadId)).outstandingTaskCount,
+        ).toBe(0);
+        const fenced = yield* after.orchestrator.setThreadAdmissionFence({
+          ...handoverFence,
+          state: "drain_only",
+          requireSettled: true,
+        });
+        expect(fenced.fence?.state).toBe("drain_only");
+        expect(
+          (yield* after.orchestrator.getThreadProjection(parentThreadId)).subagents,
+        ).toHaveLength(0);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("a task whose thread there has no run ends with its last reply", () =>

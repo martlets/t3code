@@ -11,6 +11,7 @@ import {
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -34,7 +35,8 @@ const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "test-model" };
 
-const makeAdapter = (cwd: string) =>
+/** `beforeEnsure` runs as a claimed start prepares its provider thread, before any provider start. */
+const makeAdapter = (cwd: string, beforeEnsure: Effect.Effect<void> = Effect.void) =>
   Effect.gen(function* () {
     const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
     const started: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
@@ -66,7 +68,7 @@ const makeAdapter = (cwd: string) =>
             },
             events: Stream.fromQueue(events),
             ensureThread: ({ threadId }) =>
-              Effect.succeed({
+              Effect.as(beforeEnsure, {
                 id: ProviderThreadId.make(`provider-thread:${threadId}`),
                 driver,
                 providerInstanceId: instanceId,
@@ -329,6 +331,93 @@ describe("ThreadAdmissionFence holds work owned by a draining root", () => {
               db,
               ProviderReplayHarness.layerWithRegistry(
                 { name: "fence-adv-steer" },
+                ProviderAdapterRegistry.layerSingle(adapter),
+                { runEffectWorker: false, databaseLayer: db },
+              ),
+            ),
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.effect("refuses a drain-only fence while a claimed start can still reach the provider", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("fence-adv-claimed");
+        const preparing = yield* Deferred.make<void>();
+        const allowStart = yield* Deferred.make<void>();
+        const { adapter, started } = yield* makeAdapter(
+          cwd,
+          Deferred.succeed(preparing, undefined).pipe(Effect.andThen(Deferred.await(allowStart))),
+        );
+        const db = SqlitePersistence.layerMemory;
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = ThreadId.make("engineer:fence-adv-claimed");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create"),
+            threadId,
+            projectId: ProjectId.make("project:fence-adv"),
+            title: "Engineer",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("first"),
+            threadId,
+            messageId: MessageId.make("message:first"),
+            text: "first",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          // The worker claims the start, which pauses before its first provider call.
+          const draining = yield* worker.drain().pipe(Effect.forkScoped);
+          yield* Deferred.await(preparing);
+          assert.equal(started.length, 0);
+
+          const refused = yield* orchestrator
+            .setThreadAdmissionFence({ threadId, ...FENCE, state: "drain_only" })
+            .pipe(Effect.flip);
+          assert.instanceOf(refused, ThreadAdmissionFenceRefusedError);
+          assert.strictEqual(refused.reason, "in-flight");
+          const unfenced = yield* orchestrator.getThreadAdmissionFence(threadId);
+          assert.strictEqual(
+            unfenced.fence,
+            null,
+            "no fence reports installed over a claimed start",
+          );
+          assert.strictEqual(unfenced.unsettledEffectCount, 1);
+
+          // The start claimed before any fence still finishes.
+          yield* Deferred.succeed(allowStart, undefined);
+          yield* Fiber.join(draining);
+          assert.equal(started.length, 1);
+
+          const fenced = yield* orchestrator.setThreadAdmissionFence({
+            threadId,
+            ...FENCE,
+            state: "drain_only",
+          });
+          assert.strictEqual(fenced.fence?.state, "drain_only");
+          assert.strictEqual(fenced.unsettledEffectCount, 0);
+          assert.strictEqual(fenced.activeRunCount, 1, "the started turn drains under the fence");
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              db,
+              ProviderReplayHarness.layerWithRegistry(
+                { name: "fence-adv-claimed" },
                 ProviderAdapterRegistry.layerSingle(adapter),
                 { runEffectWorker: false, databaseLayer: db },
               ),
