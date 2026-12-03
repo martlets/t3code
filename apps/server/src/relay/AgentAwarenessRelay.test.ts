@@ -195,6 +195,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     reserveLinkedDelegation: unused,
     releaseLinkedDelegation: unused,
     listLinkedDelegationReservations: Effect.die("unused"),
+    refuseCommandsIfAbsent: unused,
     countThreads: unused,
     listActiveShellIndex: () => Effect.succeed([]),
     listOlderSettledThreads: unused,

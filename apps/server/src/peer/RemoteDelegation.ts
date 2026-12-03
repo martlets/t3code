@@ -25,6 +25,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import type * as Tool from "effect/ai/Tool";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
@@ -122,7 +123,7 @@ const isFinal = (error: OrchestratorMcpFailure) =>
 
 const isMcpFailure = Schema.is(OrchestratorMcpFailure);
 /**
- * A launch that failed this way may still have been taken there: the route dropped, or the
+ * A call that failed this way may still have been taken there: the route dropped, or the
  * answer did not arrive. Any other code is the other side's or this side's own refusal.
  */
 const mayHaveLaunched = (error: unknown) =>
@@ -308,16 +309,32 @@ const make = Effect.gen(function* () {
           title: parent.thread.title,
         },
       };
+      // The launch goes only through this link: linking again starts another session there, and
+      // only this one's can find the launch again by its key.
+      const linkGeneration = yield* links.generation(target.environmentId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (linkGeneration === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `This environment is not linked to ${target.environmentId}. t3_environment_links lists the linked ones.`,
+        });
+      }
+      const pinned = { linkGeneration };
       const reservation: LinkedDelegationReservation = {
         commandId,
         parentThreadId: scope.thread.threadId,
+        parentRunId: parentRun.id,
         environmentId: target.environmentId,
+        linkGeneration,
         requestNamespace: scope.requestNamespace,
         launchJson: yield* encodeLaunch(launch).pipe(Effect.orDie),
       };
-      // The parent owes the launch from before it is sent until its task is recorded here or its
-      // thread there is stopped, so a fence either refuses it here or counts it.
-      // While this call owns the reservation, start() leaves it alone.
+      // The parent owes the launch from before it is sent until a task here owns its thread there,
+      // or that thread is stopped, or the launch is withdrawn there, so a fence either refuses it
+      // here or counts it. While this call owns the reservation, start() leaves it alone; a Stop
+      // that ends the parent run withdraws it there all the same.
       launching.add(commandId);
       return yield* Effect.gen(function* () {
         yield* threads.reserveLinkedDelegation(reservation).pipe(
@@ -339,17 +356,22 @@ const make = Effect.gen(function* () {
               ),
           }),
         );
+        pending.set(commandId, reservation);
         const resolveLater = resolveReservation(reservation).pipe(
           Effect.forkIn(followers),
           Effect.asVoid,
         );
         // A reservation left behind would keep the parent owing; resolving it again clears it.
-        const release = threads
-          .releaseLinkedDelegation(commandId)
-          .pipe(Effect.catchCause(() => resolveLater));
+        const release = releaseReservation(commandId).pipe(Effect.catchCause(() => resolveLater));
         return yield* Effect.gen(function* () {
           const launched = yield* forwarding
-            .call(scope, ProjectToolkit.tools.t3_thread_launch, target.environmentId, launch)
+            .call(
+              scope,
+              ProjectToolkit.tools.t3_thread_launch,
+              target.environmentId,
+              launch,
+              pinned,
+            )
             .pipe(Effect.tapError((error) => (mayHaveLaunched(error) ? resolveLater : release)));
           const link = yield* links.get(target.environmentId).pipe(
             Effect.map(Option.getOrUndefined),
@@ -394,7 +416,9 @@ const make = Effect.gen(function* () {
               // Nothing here follows a thread the task was never recorded for, so stop it there.
               // Until that stop is known, the reservation keeps it owed and is resolved again.
               Effect.tapError(() =>
-                stopThere(followScope(scope.thread, remoteChild), remoteChild, "stop").pipe(
+                stopThere(followScope(scope.thread, remoteChild), remoteChild, "stop", {
+                  pinned,
+                }).pipe(
                   Effect.andThen(release),
                   Effect.catchCause(() => resolveLater),
                 ),
@@ -434,12 +458,19 @@ const make = Effect.gen(function* () {
   /** Reservations a delegate call in this process still owns; start() leaves them to it. */
   const launching = new Set<string>();
   const resolving = new Set<string>();
+  /** Every reservation this process knows is still owed, so a Stop of its parent run finds it. */
+  const pending = new Map<string, LinkedDelegationReservation>();
+
+  const releaseReservation = (commandId: string) =>
+    threads
+      .releaseLinkedDelegation(commandId)
+      .pipe(Effect.tap(() => Effect.sync(() => pending.delete(commandId))));
 
   /**
-   * Settles a reservation whose launch there may or may not have been taken. The launch is sent
-   * again with the same key, which there replays it if it was taken. A task recorded here owns
-   * that thread; otherwise the caller was told it failed, so it is stopped there. A refusal that
-   * no retry changes, such as a revoked link, gives it up; anything else is retried.
+   * Settles a reservation without ever launching: withdrawn there by its key, the launch either
+   * never runs or names its thread, which is stopped unless a task here owns it. Until then the
+   * reservation stays; a dropped route retries with back-off, any other refusal on a later Stop
+   * or start.
    */
   const resolveReservation = (reservation: LinkedDelegationReservation): Effect.Effect<void> =>
     Effect.suspend(() => {
@@ -449,10 +480,10 @@ const make = Effect.gen(function* () {
         Effect.retry({ schedule: followRetry, while: mayHaveLaunched }),
         Effect.catchTags({
           OrchestratorMcpFailure: (error) =>
-            Effect.logWarning("A linked environment refused to resolve a delegated launch", {
-              parentThreadId: reservation.parentThreadId,
-              reason: error.message,
-            }).pipe(Effect.andThen(threads.releaseLinkedDelegation(reservation.commandId))),
+            Effect.logWarning(
+              "A delegated launch in a linked environment stays owed until its outcome there is known",
+              { parentThreadId: reservation.parentThreadId, reason: error.message },
+            ),
         }),
         Effect.ignoreCause({ log: true }),
         Effect.ensuring(Effect.sync(() => resolving.delete(reservation.commandId))),
@@ -464,29 +495,45 @@ const make = Effect.gen(function* () {
   ) {
     const parentThreadId = reservation.parentThreadId;
     const environmentId = reservation.environmentId as EnvironmentId;
+    // A task this launch recorded here owns its thread there and is followed on its own.
+    const { thread, task } = yield* readTask(
+      parentThreadId,
+      IdAllocator.derive.delegatedTaskNode({ commandId: CommandId.make(reservation.commandId) }),
+    );
+    if (task !== undefined) return yield* releaseReservation(reservation.commandId);
     const launch = yield* decodeLaunch(reservation.launchJson).pipe(Effect.orDie);
-    const { thread } = yield* threads.getThreadRecords(parentThreadId, []);
+    if (launch.clientRequestId === undefined) return yield* Effect.die("A launch without its key.");
     const parent = { threadId: parentThreadId, providerInstanceId: thread.providerInstanceId };
-    // Sent as the parent sent it, under its namespace, so the key replays the launch there.
-    const launched = yield* forwarding.call(
+    const pinned = { linkGeneration: reservation.linkGeneration };
+    // Sent under the parent's namespace, as the launch was, so the key names that launch there.
+    const outcome = yield* forwarding.call(
       {
         ...followScope(parent, { threadId: parentThreadId }),
         requestNamespace: reservation.requestNamespace,
       },
-      ProjectToolkit.tools.t3_thread_launch,
+      ProjectToolkit.tools.t3_thread_launch_withdraw,
       environmentId,
-      launch,
+      { clientRequestId: launch.clientRequestId },
+      pinned,
     );
-    const { subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
-    if (!subagents.some((task) => task.remoteChild?.threadId === launched.threadId)) {
-      const remoteChild: OrchestrationV2RemoteTaskChild = {
-        environmentId,
-        threadId: launched.threadId,
-        label: environmentId,
-      };
-      yield* stopThere(followScope(parent, remoteChild), remoteChild, "stop");
+    if (outcome.outcome === "launched") {
+      const { subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+      if (!subagents.some((owned) => owned.remoteChild?.threadId === outcome.threadId)) {
+        const remoteChild: OrchestrationV2RemoteTaskChild = {
+          environmentId,
+          threadId: outcome.threadId,
+          label: environmentId,
+        };
+        yield* stopThere(followScope(parent, remoteChild), remoteChild, "stop", { pinned }).pipe(
+          // Deleted there: nothing is left to stop.
+          Effect.catchIf(
+            (error) => error.code === "thread_not_found",
+            () => Effect.void,
+          ),
+        );
+      }
     }
-    yield* threads.releaseLinkedDelegation(reservation.commandId);
+    yield* releaseReservation(reservation.commandId);
   });
 
   /**
@@ -554,15 +601,23 @@ const make = Effect.gen(function* () {
     scope: ThreadScope,
     remote: OrchestrationV2RemoteTaskChild,
     key: string,
-    reason?: string,
+    options: {
+      readonly reason?: string | undefined;
+      readonly pinned?: PeerForwarding.CallOptions;
+    } = {},
   ) =>
     forwarding
-      .interruptThread(scope, remote.environmentId, {
-        threadId: remote.threadId,
-        stop: true,
-        ...(reason === undefined ? {} : { reason }),
-        clientRequestId: `${key}:${remote.threadId}`,
-      })
+      .interruptThread(
+        scope,
+        remote.environmentId,
+        {
+          threadId: remote.threadId,
+          stop: true,
+          ...(options.reason === undefined ? {} : { reason: options.reason }),
+          clientRequestId: `${key}:${remote.threadId}`,
+        },
+        options.pinned,
+      )
       .pipe(Effect.asVoid);
 
   /**
@@ -837,7 +892,7 @@ const make = Effect.gen(function* () {
       }`;
       if (task.result !== null) {
         // Best effort: the result stands whether or not the stop gets there.
-        yield* stopThere(there, remote, key, reason).pipe(
+        yield* stopThere(there, remote, key, { reason }).pipe(
           Effect.andThen(
             complete(
               task.threadId,
@@ -860,7 +915,7 @@ const make = Effect.gen(function* () {
       }
       // A link that is gone or a machine that is down still cancels the task
       // here; its follower keeps trying to stop it there, across restarts.
-      const unstopped = yield* stopThere(there, remote, key, reason).pipe(
+      const unstopped = yield* stopThere(there, remote, key, { reason }).pipe(
         Effect.as(undefined),
         Effect.catch((error) => Effect.succeed(error.message)),
       );
@@ -896,19 +951,35 @@ const make = Effect.gen(function* () {
   const start: RemoteDelegation["Service"]["start"] = () =>
     forkParked(
       Effect.gen(function* () {
-        // A finished task's follower has ended, so a Stop here that owes its
-        // thread there a stop starts it again. Started before the scan below;
-        // a Stop that slips between the two stays owed for the next start.
-        yield* Stream.runForEach(threads.streamDomainEvents, (event) =>
-          event.type === "subagent.updated" && event.payload.remoteChild?.stoppedThere === false
-            ? followOne(event.threadId, event.payload.id).pipe(Effect.forkIn(followers))
-            : Effect.void,
-        ).pipe(
+        // Started before the scan below; a Stop between the two stays owed for the next start.
+        // A Stop that owes a finished task's thread there a stop follows it again. A parent run
+        // that is stopped or ends records no task, so each launch it owes is withdrawn now, even
+        // one whose call still waits on its answer.
+        yield* Stream.runForEach(threads.streamDomainEvents, (event) => {
+          if (
+            event.type === "subagent.updated" &&
+            event.payload.remoteChild?.stoppedThere === false
+          )
+            return followOne(event.threadId, event.payload.id).pipe(Effect.forkIn(followers));
+          const endedRunId =
+            event.type === "run.updated" && isTerminal(event.payload.status)
+              ? event.payload.id
+              : event.type === "turn-item.updated" && event.payload.type === "run_interrupt_request"
+                ? event.payload.runId
+                : undefined;
+          if (endedRunId === undefined || endedRunId === null) return Effect.void;
+          return Effect.forEach(
+            [...pending.values()].filter((reservation) => reservation.parentRunId === endedRunId),
+            (reservation) => resolveReservation(reservation).pipe(Effect.forkIn(followers)),
+            { discard: true },
+          );
+        }).pipe(
           Effect.ignoreCause({ log: true }),
           Effect.forkIn(followers, { startImmediately: true }),
         );
         // Launches whose outcome a restart lost: each is still owed until resolved.
         const reserved = yield* threads.listLinkedDelegationReservations;
+        for (const reservation of reserved) pending.set(reservation.commandId, reservation);
         yield* Effect.forEach(
           reserved.filter((reservation) => !launching.has(reservation.commandId)),
           (reservation) => resolveReservation(reservation).pipe(Effect.forkIn(followers)),

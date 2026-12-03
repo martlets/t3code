@@ -28,10 +28,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -67,6 +69,7 @@ import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
 
 // The laptop's agent delegates a task to the box through a link. The box is
@@ -132,6 +135,14 @@ interface BoxThread {
   readonly sent: Ref.Ref<ReadonlyArray<string>>;
   /** Runs as the launch there is answered, before the laptop hears back. */
   readonly afterLaunch: Ref.Ref<Effect.Effect<void>>;
+  /** Runs as a launch request arrives there, before it is taken: a delayed request waits here. */
+  readonly beforeAccept: Ref.Ref<Effect.Effect<void>>;
+  /** Launch commands withdrawn there before they were taken; each is refused for good. */
+  readonly withdrawn: Ref.Ref<ReadonlySet<string>>;
+  /** How many withdrawals reached there. */
+  readonly withdrawals: Ref.Ref<number>;
+  /** Launch requests refused there because they were withdrawn first. */
+  readonly refusedLaunches: Ref.Ref<number>;
 }
 
 const makeBoxThread = Effect.gen(function* () {
@@ -166,6 +177,10 @@ const makeBoxThread = Effect.gen(function* () {
     releaseStop: yield* Deferred.make<void>(),
     sent: yield* Ref.make<ReadonlyArray<string>>([]),
     afterLaunch: yield* Ref.make<Effect.Effect<void>>(Effect.void),
+    beforeAccept: yield* Ref.make<Effect.Effect<void>>(Effect.void),
+    withdrawn: yield* Ref.make<ReadonlySet<string>>(new Set()),
+    withdrawals: yield* Ref.make(0),
+    refusedLaunches: yield* Ref.make(0),
   } satisfies BoxThread;
 });
 
@@ -422,12 +437,39 @@ const boxToolkitLayer = (thread: BoxThread) => {
         } as never),
       ),
   });
+  // A launch is taken, or withdrawn, in one step, as its receipt is written there.
+  const receipts = Semaphore.makeUnsafe(1);
+  const take = (input: ThreadLaunch.ThreadLaunchInput) =>
+    receipts.withPermits(1)(
+      Effect.gen(function* () {
+        if ((yield* Ref.get(thread.withdrawn)).has(input.commandId)) {
+          yield* Ref.update(thread.refusedLaunches, (count) => count + 1);
+          return yield* new ThreadLaunch.ThreadLaunchError({
+            operation: "read-receipt",
+            commandId: input.commandId,
+            projectId: input.projectId,
+            cause: "The launch was withdrawn by its sender.",
+          });
+        }
+        yield* Ref.set(thread.launched, input.threadId!);
+      }),
+    );
   const layerBoxLaunches = Layer.mock(ThreadLaunch.ThreadLaunchService)({
+    withdraw: ({ commandId, threadId }) =>
+      receipts.withPermits(1)(
+        Effect.gen(function* () {
+          yield* Ref.update(thread.withdrawals, (count) => count + 1);
+          if ((yield* Ref.get(thread.launched)) === threadId) return { launched: true };
+          yield* Ref.update(thread.withdrawn, (seen) => new Set([...seen, commandId]));
+          return { launched: false };
+        }),
+      ),
     launch: (input) =>
-      Ref.get(thread.runless).pipe(
+      Effect.flatten(Ref.get(thread.beforeAccept)).pipe(
+        Effect.andThen(take(input)),
+        Effect.andThen(Ref.get(thread.runless)),
         Effect.flatMap((runless) =>
-          Ref.set(thread.launched, input.threadId!).pipe(
-            Effect.andThen(Ref.set(thread.linkOrigin, input.linkOrigin ?? null)),
+          Ref.set(thread.linkOrigin, input.linkOrigin ?? null).pipe(
             Effect.andThen(Ref.set(thread.delegatedFrom, input.delegatedFrom ?? null)),
             Effect.andThen(Ref.set(thread.message, input.initialMessage?.text ?? null)),
             Effect.andThen(
@@ -548,6 +590,8 @@ const makeLaptop = (
     readonly beforeRemoteProjectLookup?: Effect.Effect<void>;
     /** Receives each launch reservation the laptop releases, once released. */
     readonly released?: Queue.Queue<string>;
+    /** How many releases fail before they reach the database. */
+    readonly failReleases?: Ref.Ref<number>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -584,15 +628,19 @@ const makeLaptop = (
               Effect.map(ThreadManagement.ThreadManagementService, (threads) => ({
                 ...threads,
                 releaseLinkedDelegation: (commandId: string) =>
-                  threads
-                    .releaseLinkedDelegation(commandId)
-                    .pipe(
-                      Effect.tap(() =>
-                        hooks.released === undefined
-                          ? Effect.void
-                          : Queue.offer(hooks.released, commandId),
-                      ),
+                  Ref.modify(hooks.failReleases ?? Ref.makeUnsafe(0), (left) =>
+                    left > 0 ? [true, left - 1] : [false, 0],
+                  ).pipe(
+                    Effect.flatMap((fail) =>
+                      fail ? Effect.die("The release did not reach the database.") : Effect.void,
                     ),
+                    Effect.andThen(threads.releaseLinkedDelegation(commandId)),
+                    Effect.tap(() =>
+                      hooks.released === undefined
+                        ? Effect.void
+                        : Queue.offer(hooks.released, commandId),
+                    ),
+                  ),
               })),
             ),
           ),
@@ -640,6 +688,7 @@ const makeLaptop = (
       settings: Context.get(linking, ServerSettings.ServerSettingsService),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
+      forwarding: Context.get(here, PeerForwarding.PeerForwarding),
       threads: Context.get(here, ThreadManagement.ThreadManagementService),
       projections: Context.get(here, ProjectionStore.ProjectionStoreV2),
       sink: Context.get(here, EventSink.EventSinkV2),
@@ -2146,6 +2195,401 @@ it.effect("a local task runs in this thread's project", () =>
       });
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result.content)).toContain("invalid_request");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** Warnings that a launch there stays owed, as the laptop logs them while `observe` runs. */
+const owedWarnings = Effect.gen(function* () {
+  const warnings = yield* Queue.unbounded<string>();
+  const logger = Logger.make(({ message }) => {
+    const text = (Array.isArray(message) ? message : [message]).map(String).join(" ");
+    if (text.includes("stays owed")) Queue.offerUnsafe(warnings, text);
+  });
+  return {
+    warnings,
+    observe: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.provideService(effect, Logger.CurrentLoggers, new Set([logger])),
+  };
+});
+
+const lateLaunch = (key: string) => ({
+  projectId: boxProject,
+  title: "Laptop parent",
+  modelSelection,
+  message: "Run only while the parent authorizes it.",
+  clientRequestId: `delegate:${parentThreadId}:${key}`,
+});
+
+it.effect("a Stop withdraws a launch still on its way there, which is then refused there", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const released = yield* Queue.unbounded<string>();
+      const a = yield* makeLaptop(database, offers, undefined, { released });
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      yield* a.remote.start();
+      const arrived = yield* Deferred.make<void>();
+      const deliver = yield* Deferred.make<void>();
+      yield* Ref.set(
+        thread.beforeAccept,
+        Deferred.succeed(arrived, undefined).pipe(Effect.andThen(Deferred.await(deliver))),
+      );
+      const caller = yield* a
+        .call("delegate_task", {
+          task: "Run only while the parent authorizes it.",
+          target: { environmentId: box.environmentId, projectId: boxProject },
+          clientRequestId: "delayed-original",
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(arrived);
+      expect(
+        (yield* a.orchestrator.getThreadAdmissionFence(parentThreadId)).outstandingTaskCount,
+      ).toBe(1);
+
+      yield* a.orchestrator.dispatch({
+        type: "thread.stop",
+        threadId: parentThreadId,
+        commandId: CommandId.make("command:stop:delayed-original"),
+      });
+      yield* Queue.take(released);
+      expect(yield* Ref.get(thread.withdrawals)).toBe(1);
+      expect(
+        (yield* a.orchestrator.getThreadAdmissionFence(parentThreadId)).outstandingTaskCount,
+      ).toBe(0);
+
+      // The original request reaches the launch only now.
+      yield* Deferred.succeed(deliver, undefined);
+      const result = yield* Fiber.join(caller);
+      expect(result.isError).toBe(true);
+      expect(yield* Ref.get(thread.refusedLaunches)).toBe(1);
+      expect(yield* Ref.get(thread.launched), "no thread there after Stop").toBeNull();
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
+      expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(0);
+      expect(yield* a.threads.listLinkedDelegationReservations).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "recovery after Stop, a drain fence and a restart withdraws a launch that never arrived",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const retries = yield* steppedRetries;
+            const a = yield* makeLaptop(database, offers, linking).pipe(
+              Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+            );
+            yield* linkTo(a.links, b, "full-access");
+            yield* seedParent(a);
+            // The link fails its identity check before the launch is sent.
+            yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
+            const result = yield* a.call("delegate_task", {
+              task: "Run only while the parent authorizes it.",
+              target: { environmentId: box.environmentId, projectId: boxProject },
+              clientRequestId: "not-received",
+            });
+            expect(result.isError).toBe(true);
+            yield* Queue.take(retries.failed);
+            expect(yield* Ref.get(thread.launched)).toBeNull();
+            yield* a.orchestrator.dispatch({
+              type: "thread.stop",
+              threadId: parentThreadId,
+              commandId: CommandId.make("command:stop:not-received"),
+            });
+            const fenced = yield* a.orchestrator.setThreadAdmissionFence({
+              ...handoverFence,
+              state: "drain_only",
+            });
+            expect(fenced.fence?.state).toBe("drain_only");
+            expect(fenced.outstandingTaskCount).toBe(1);
+          }),
+        );
+
+        yield* Ref.set(b.descriptor, box);
+        const released = yield* Queue.unbounded<string>();
+        const after = yield* makeLaptop(database, offers, linking, { released });
+        yield* after.remote.start();
+        yield* Queue.take(released);
+        const readback = yield* after.orchestrator.getThreadAdmissionFence(parentThreadId);
+        expect(readback.fence?.state).toBe("drain_only");
+        expect(readback.outstandingTaskCount).toBe(0);
+        expect(yield* Ref.get(thread.withdrawals)).toBe(1);
+        expect(
+          yield* Ref.get(thread.launched),
+          "no first launch after Stop and a drain fence",
+        ).toBeNull();
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+
+        // Should the original request arrive after all, it is refused there.
+        const late = yield* after.forwarding
+          .call(
+            parentScope,
+            ProjectToolkit.tools.t3_thread_launch,
+            box.environmentId,
+            lateLaunch("not-received"),
+          )
+          .pipe(Effect.flip);
+        expect(late.code, late.message).toBe("orchestration_error");
+        expect(yield* Ref.get(thread.refusedLaunches)).toBe(1);
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a peer too old to withdraw keeps a lost launch owed until it can answer", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+      const owed = yield* owedWarnings;
+      yield* Ref.set(b.absentTools, new Set(["t3_thread_launch_withdraw"]));
+      const child = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const a = yield* makeLaptop(database, offers, linking);
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          // The box takes the launch and its answer is lost.
+          yield* Ref.set(
+            thread.afterLaunch,
+            Ref.set(thread.afterLaunch, Effect.void).pipe(
+              Effect.andThen(Effect.die("The answer to the launch was lost.")),
+            ),
+          );
+          const result = yield* owed.observe(
+            a.call("delegate_task", {
+              task: "Stay running.",
+              target: { environmentId: box.environmentId },
+              clientRequestId: "old-peer-lost",
+            }),
+          );
+          expect(result.isError).toBe(true);
+          expect(yield* Queue.take(b.absentCalls)).toBe("t3_thread_launch_withdraw");
+          yield* Queue.take(owed.warnings);
+          yield* completeParent(a, "old-peer");
+          const unsettled = yield* a.orchestrator
+            .setThreadAdmissionFence({
+              ...handoverFence,
+              state: "drain_only",
+              requireSettled: true,
+            })
+            .pipe(Effect.flip);
+          expect(unsettled).toMatchObject({ reason: "unsettled" });
+          const fenced = yield* a.orchestrator.setThreadAdmissionFence({
+            ...handoverFence,
+            state: "drain_only",
+          });
+          expect(fenced.outstandingTaskCount, "the lost launch is still owed").toBe(1);
+          return yield* Ref.get(thread.launched);
+        }),
+      );
+      expect(child).not.toBeNull();
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
+
+      // A restart asks again and still cannot learn the outcome there.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const restarted = yield* makeLaptop(database, offers, linking);
+          yield* owed.observe(restarted.remote.start());
+          yield* Queue.take(b.absentCalls);
+          yield* Queue.take(owed.warnings);
+          expect(
+            (yield* restarted.orchestrator.getThreadAdmissionFence(parentThreadId))
+              .outstandingTaskCount,
+          ).toBe(1);
+        }),
+      );
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
+      expect(yield* Ref.get(thread.launched)).toBe(child);
+
+      // Once the box can answer, its definite answer settles it: the thread is stopped there.
+      yield* Ref.set(b.absentTools, new Set());
+      const released = yield* Queue.unbounded<string>();
+      const upgraded = yield* makeLaptop(database, offers, linking, { released });
+      yield* upgraded.remote.start();
+      yield* Queue.take(released);
+      expect(yield* Ref.get(thread.stops)).toContain("thread.stop");
+      expect(yield* Ref.get(thread.launched), "the same thread there, not a new one").toBe(child);
+      const settled = yield* upgraded.orchestrator.getThreadAdmissionFence(parentThreadId);
+      expect(settled.outstandingTaskCount).toBe(0);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("forgetting or remaking the link keeps a lost launch owed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+      const owed = yield* owedWarnings;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const retries = yield* steppedRetries;
+          const a = yield* makeLaptop(database, offers, linking).pipe(
+            Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+          );
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          yield* Ref.set(
+            thread.afterLaunch,
+            Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere")).pipe(
+              Effect.andThen(Effect.die("Drop the reply after launch.")),
+            ),
+          );
+          const result = yield* a.call("delegate_task", {
+            task: "Stay running.",
+            target: { environmentId: box.environmentId },
+            clientRequestId: "lost-then-forgotten",
+          });
+          expect(result.isError).toBe(true);
+          yield* Queue.take(retries.failed);
+          expect(yield* Ref.get(thread.launched)).not.toBeNull();
+          yield* completeParent(a, "lost-then-forgotten");
+          expect(yield* a.links.unlink(box.environmentId)).toBe(true);
+        }),
+      );
+      const withdrawalsBefore = yield* Ref.get(thread.withdrawals);
+
+      // Forgotten: nothing here can reach it, so it stays owed.
+      yield* Ref.set(b.descriptor, box);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const after = yield* makeLaptop(database, offers, linking);
+          yield* owed.observe(after.remote.start());
+          yield* Queue.take(owed.warnings);
+          expect(yield* Ref.get(thread.stops)).toEqual([]);
+          expect(yield* Ref.get(thread.status)).toBe("running");
+          expect(
+            (yield* after.orchestrator.getThreadProjection(parentThreadId)).subagents,
+          ).toHaveLength(0);
+          const set = yield* after.orchestrator
+            .setThreadAdmissionFence({
+              ...handoverFence,
+              state: "drain_only",
+              requireSettled: true,
+            })
+            .pipe(Effect.exit);
+          expect(Exit.isFailure(set), "a known live launch still holds the settled fence").toBe(
+            true,
+          );
+          // Linking again starts another session there, which cannot name that launch.
+          yield* linkTo(after.links, b, "full-access");
+        }),
+      );
+      const remade = yield* makeLaptop(database, offers, linking);
+      yield* owed.observe(remade.remote.start());
+      yield* Queue.take(owed.warnings);
+      expect(yield* Ref.get(thread.withdrawals), "nothing asked through another session").toBe(
+        withdrawalsBefore,
+      );
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
+      expect(
+        (yield* remade.orchestrator.getThreadAdmissionFence(parentThreadId)).outstandingTaskCount,
+      ).toBe(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a task recorded for the launch takes over a reservation left behind", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const released = yield* Queue.unbounded<string>();
+      const a = yield* makeLaptop(database, offers, undefined, {
+        released,
+        failReleases: yield* Ref.make(1),
+      });
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      const delegated = yield* delegateToBox(a);
+      yield* Queue.take(released);
+      expect(yield* Ref.get(thread.withdrawals), "the task here settles it without asking").toBe(0);
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
+      expect(yield* a.threads.listLinkedDelegationReservations).toEqual([]);
+      expect(
+        (yield* a.orchestrator.getThreadAdmissionFence(parentThreadId)).outstandingTaskCount,
+      ).toBe(1);
+      expect(delegated.remoteChild.threadId).toBe(yield* Ref.get(thread.launched));
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("interrupting the caller during an accepted launch leaves cleanup owed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const released = yield* Queue.unbounded<string>();
+      const a = yield* makeLaptop(database, offers, undefined, { released });
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      const accepted = yield* Deferred.make<void>();
+      const releaseReply = yield* Deferred.make<void>();
+      yield* Ref.set(
+        thread.afterLaunch,
+        Ref.set(thread.afterLaunch, Effect.void).pipe(
+          Effect.andThen(Deferred.succeed(accepted, undefined)),
+          Effect.andThen(Deferred.await(releaseReply)),
+        ),
+      );
+      const caller = yield* a
+        .call("delegate_task", {
+          task: "Run the suite on the box.",
+          target: { environmentId: box.environmentId },
+          clientRequestId: "interrupted-after-acceptance",
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(accepted);
+      const child = yield* Ref.get(thread.launched);
+      expect(child).not.toBeNull();
+      const fence = yield* a.orchestrator.setThreadAdmissionFence({
+        ...handoverFence,
+        state: "drain_only",
+      });
+      expect(fence.outstandingTaskCount).toBe(1);
+      yield* Fiber.interrupt(caller);
+      yield* Deferred.succeed(releaseReply, undefined);
+      yield* Queue.take(released);
+      expect(yield* Ref.get(thread.launched)).toBe(child);
+      expect(yield* Ref.get(thread.stops)).toContain("thread.stop");
+      expect(
+        (yield* a.orchestrator.getThreadAdmissionFence(parentThreadId)).outstandingTaskCount,
+      ).toBe(0);
+      expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(0);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

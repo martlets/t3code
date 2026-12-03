@@ -187,8 +187,20 @@ export class ThreadLaunchService extends Context.Service<
       | ThreadManagement.ThreadManagementProviderInstanceDisabledError
     >;
     readonly prepareRun: (input: ThreadLaunchPreparationInput) => Effect.Effect<void>;
+    /**
+     * Withdraws the launch `commandId` makes on `threadId`. Whatever it has not done yet, it now
+     * never does, however late its request arrives. `launched` says whether it had already
+     * created the thread, which may then hold a run that only a stop ends.
+     */
+    readonly withdraw: (input: {
+      readonly commandId: CommandId;
+      readonly threadId: ThreadId;
+    }) => Effect.Effect<{ readonly launched: boolean }, Orchestrator.OrchestratorV2Error>;
   }
 >()("t3/orchestration-v2/ThreadLaunchService") {}
+
+const initialMessageCommandId = (commandId: CommandId) =>
+  CommandId.make(`${commandId}:initial-message`);
 
 const isThreadLaunchError = Schema.is(ThreadLaunchError);
 
@@ -834,6 +846,14 @@ const make = Effect.gen(function* () {
       }
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
+      // A withdrawn launch, or one refused before, allocates nothing for a dispatch refused anyway.
+      if (Option.isSome(launchReceipt) && launchReceipt.value.status === "rejected") {
+        return yield* mapError(
+          input,
+          "read-receipt",
+          input.threadId,
+        )(launchReceipt.value.error ?? "The launch was refused.");
+      }
       yield* threads.assertProviderInstanceEnabled({
         projectId: input.projectId,
         commandId: input.commandId,
@@ -942,7 +962,7 @@ const make = Effect.gen(function* () {
         let messageSequence: number | undefined;
         let messageWasAlreadyAccepted = false;
         if (input.initialMessage !== undefined) {
-          const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
+          const messageCommandId = initialMessageCommandId(input.commandId);
           const messageReceipt = yield* readReceipt(input, messageCommandId);
           messageWasAlreadyAccepted = Option.isSome(messageReceipt);
           const messageId =
@@ -1136,7 +1156,29 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return ThreadLaunchService.of({ launch, checkWorktreeBase, retryPreparation, prepareRun });
+  const withdraw: ThreadLaunchService["Service"]["withdraw"] = Effect.fn(
+    "ThreadLaunchService.withdraw",
+  )(function* ({ commandId, threadId }) {
+    // The initial message starts the thread's run, so it is withdrawn with the thread: a launch
+    // that created the thread before this still never sends it.
+    const [created] = yield* threads.refuseCommandsIfAbsent({
+      threadId,
+      commands: [
+        { commandId, commandType: "thread.create" },
+        { commandId: initialMessageCommandId(commandId), commandType: "message.dispatch" },
+      ],
+      reason: "The launch was withdrawn by its sender.",
+    });
+    return { launched: created?.status === "accepted" };
+  });
+
+  return ThreadLaunchService.of({
+    launch,
+    checkWorktreeBase,
+    retryPreparation,
+    prepareRun,
+    withdraw,
+  });
 });
 
 export const layer = Layer.effect(ThreadLaunchService, make);

@@ -28,7 +28,7 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as Crypto from "effect/Crypto";
 import * as Schema from "effect/Schema";
-import { Tool, Toolkit } from "effect/ai";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
@@ -176,8 +176,27 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const ThreadLaunchWithdrawTool = Tool.make("t3_thread_launch_withdraw", {
+  ...shared,
+  description:
+    "For linked environments. Withdraw a `t3_thread_launch` by its `clientRequestId`, however late that launch arrives. `withdrawn`: it never runs. `launched`: its thread exists; stop it with `t3_thread_interrupt` and `stop: true`.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    clientRequestId: OrchestratorMcpClientRequestId,
+  }),
+  success: Schema.Union([
+    Schema.Struct({ outcome: Schema.Literal("launched"), threadId: ThreadId }),
+    Schema.Struct({ outcome: Schema.Literal("withdrawn") }),
+  ]),
+  dependencies: [...shared.dependencies, ThreadLaunchService.ThreadLaunchService],
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyForLinks);
+
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
+  ThreadLaunchWithdrawTool,
   ProjectListTool,
   ProjectReadTool,
   ProjectCreateTool,

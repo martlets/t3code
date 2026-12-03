@@ -41,6 +41,11 @@ export class PeerMcpClient extends Context.Service<
       readonly arguments: Record<string, unknown>;
       readonly limits: PeerCallLimits;
       readonly success: S;
+      /**
+       * The link generation this call must go through. Linking again starts a new session there,
+       * whose keys name other work, so a call pinned to the old link is refused.
+       */
+      readonly linkGeneration?: string | undefined;
     }) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
   }
 >()("t3/peer/PeerMcpClient") {}
@@ -157,6 +162,12 @@ const make = Effect.gen(function* () {
       const resolved = yield* links
         .resolve(input.environmentId)
         .pipe(Effect.mapError(fromLinkError));
+      if (input.linkGeneration !== undefined && resolved.generation !== input.linkGeneration) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: `The link to ${resolved.link.label} was made again since; its earlier session's work is out of its reach.`,
+        });
+      }
       const limitHeader = {
         [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
       };

@@ -78,6 +78,25 @@ const access = Effect.gen(function* () {
   return yield* Project.ProjectService;
 });
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+  // Never creates anything: the launch's own ids are claimed so that, if it has not happened yet,
+  // it never does. A caller reaches only its own launches, since the ids derive from its namespace.
+  t3_thread_launch_withdraw: McpToolAccess.writes(
+    ({ clientRequestId }) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const commandId = yield* launchCommandId(scope.requestNamespace, clientRequestId);
+        const { launched } = yield* ThreadLaunch.ThreadLaunchService.pipe(
+          Effect.flatMap((launches) =>
+            launches.withdraw({ commandId, threadId: ThreadId.make(commandId) }),
+          ),
+          Effect.mapError(unavailable),
+        );
+        return launched
+          ? { outcome: "launched" as const, threadId: ThreadId.make(commandId) }
+          : { outcome: "withdrawn" as const };
+      }),
+    { linkedCallers: "allowed" },
+  ),
   t3_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
     (input, { runtimeMode, interactionMode, linkOrigin }) =>

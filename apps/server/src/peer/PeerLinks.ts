@@ -49,6 +49,8 @@ export interface ResolvedPeerLink {
   /** The first address that answered as this peer. */
   readonly url: string;
   readonly token: string;
+  /** Names this link: linking again starts another session there and gets another name. */
+  readonly generation: string;
 }
 
 export const LINKED_ENVIRONMENTS_OFF =
@@ -80,6 +82,13 @@ export class PeerLinks extends Context.Service<
     readonly get: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<Option.Option<PeerLink>, PeerLinkError>;
+    /**
+     * The stored link's generation, which `ResolvedPeerLink` repeats. Work keyed to the session
+     * one link opened there is out of reach of any later link.
+     */
+    readonly generation: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<Option.Option<string>, PeerLinkError>;
     /** Forgets the link here. The peer still lists the session until it is revoked there. */
     readonly unlink: (environmentId: EnvironmentId) => Effect.Effect<boolean, PeerLinkError>;
     /** An address that answers as the linked peer, with its token, ready to call. */
@@ -521,6 +530,10 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  // Each link stores its token under a fresh random name, so the name tells links apart.
+  const generation: PeerLinks["Service"]["generation"] = (environmentId) =>
+    readRow(environmentId).pipe(Effect.map(Option.map((row) => row.secret_name)));
+
   const unlink: PeerLinks["Service"]["unlink"] = Effect.fn("PeerLinks.unlink")(
     function* (environmentId) {
       const deleted = yield* sql<{ secret_name: string }>`
@@ -583,7 +596,12 @@ const make = Effect.gen(function* () {
           message: `${link.label} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.`,
         });
       }
-      return { link, url: url.value, token: new TextDecoder().decode(stored.value) };
+      return {
+        link,
+        url: url.value,
+        token: new TextDecoder().decode(stored.value),
+        generation: row.value.secret_name,
+      };
     },
   );
 
@@ -611,6 +629,7 @@ const make = Effect.gen(function* () {
     describe: describeUrl,
     list,
     get,
+    generation,
     unlink,
     resolve,
     recordOutcome,

@@ -108,7 +108,7 @@ import {
   isNativeMaintenanceCommand,
   resolveMessageDispatchIntent,
 } from "./CommandPolicy.ts";
-import { CommandReceiptStoreV2 } from "./CommandReceiptStore.ts";
+import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import {
   ContextHandoffServiceV2,
   readForkHistoryItems,
@@ -403,6 +403,19 @@ export interface OrchestratorV2Shape {
     ReadonlyArray<LinkedDelegationReservation>,
     SqlError.SqlError
   >;
+  /**
+   * Under the thread's dispatch lock, records each command that has no receipt yet as refused, so
+   * a later dispatch of it is refused too. Returns every command's receipt: an accepted one was
+   * dispatched first.
+   */
+  readonly refuseCommandsIfAbsent: (input: {
+    readonly threadId: ThreadId;
+    readonly commands: ReadonlyArray<{
+      readonly commandId: CommandId;
+      readonly commandType: string;
+    }>;
+    readonly reason: string;
+  }) => Effect.Effect<ReadonlyArray<CommandReceiptV2>, OrchestratorDispatchError>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (threadId: ThreadId, sourceRunId: RunId) => Effect.Effect<void>;
   readonly delegatedTaskResultPending: (
@@ -14179,6 +14192,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       releaseLinkedDelegation(sql, commandId),
     ),
     listLinkedDelegationReservations: listLinkedDelegationReservations(sql),
+    refuseCommandsIfAbsent: Effect.fn("OrchestratorV2.refuseCommandsIfAbsent")(function (input) {
+      return threadDispatch.withLock(
+        input.threadId,
+        Effect.forEach(input.commands, (command) =>
+          DateTime.now.pipe(
+            Effect.flatMap((rejectedAt) =>
+              eventSink.commitRejectedCommand({
+                commandId: command.commandId,
+                threadId: input.threadId,
+                commandType: command.commandType,
+                rejectedAt,
+                error: input.reason,
+              }),
+            ),
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.commandType,
+                  cause,
+                }),
+            ),
+          ),
+        ),
+      );
+    }),
     recoverDelegatedTasks,
     recoverDelegatedTask,
     delegatedTaskResultPending,

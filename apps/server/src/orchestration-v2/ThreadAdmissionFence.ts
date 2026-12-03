@@ -3,6 +3,7 @@ import type {
   OrchestrationV2SetThreadAdmissionFenceInput,
   OrchestrationV2ThreadAdmissionFence,
   OrchestrationV2ThreadAdmissionFenceReadback,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -76,8 +77,8 @@ const hasFencesTable = (sql: SqlClient.SqlClient) => hasTable(sql, FENCES_TABLE)
 
 // Created at outbox startup, since its claim reads the fences. A clear row refuses a delayed set
 // of that fence id, even after a restart. A reservation row marks a linked launch the parent owes
-// until its task is recorded here or its thread there is stopped. Older builds ignore all three,
-// so none needs a migration.
+// until a task here owns its thread there, or that thread is stopped, or the launch is withdrawn
+// there. Older builds ignore all three, so none needs a migration.
 export const ensureThreadAdmissionFenceTables = (sql: SqlClient.SqlClient) =>
   Effect.all(
     [
@@ -106,7 +107,9 @@ export const ensureThreadAdmissionFenceTables = (sql: SqlClient.SqlClient) =>
         CREATE TABLE IF NOT EXISTS orchestration_v2_linked_delegation_reservations (
           command_id TEXT PRIMARY KEY,
           parent_thread_id TEXT NOT NULL,
+          parent_run_id TEXT NOT NULL,
           environment_id TEXT NOT NULL,
+          link_generation TEXT NOT NULL,
           request_namespace TEXT NOT NULL,
           launch_json TEXT NOT NULL,
           created_at TEXT NOT NULL
@@ -197,9 +200,13 @@ const hasLinkedDelegationReservation = (
 export interface LinkedDelegationReservation {
   readonly commandId: string;
   readonly parentThreadId: ThreadId;
+  /** The parent run that sent it. Once that run ends, the launch is withdrawn there. */
+  readonly parentRunId: RunId;
   readonly environmentId: string;
+  /** The link generation it went through: only that link's session there can name it. */
+  readonly linkGeneration: string;
   readonly requestNamespace: string;
-  /** The launch's parameters, so a retry there replays the same launch. */
+  /** The launch's parameters, including the key that names it there. */
   readonly launchJson: string;
 }
 
@@ -219,11 +226,13 @@ export const reserveLinkedDelegation = Effect.fn("ThreadAdmissionFence.reserveLi
     const now = DateTime.formatIso(yield* DateTime.now);
     yield* sql`
       INSERT INTO orchestration_v2_linked_delegation_reservations (
-        command_id, parent_thread_id, environment_id, request_namespace, launch_json, created_at
+        command_id, parent_thread_id, parent_run_id, environment_id, link_generation,
+        request_namespace, launch_json, created_at
       )
       VALUES (
-        ${reservation.commandId}, ${reservation.parentThreadId}, ${reservation.environmentId},
-        ${reservation.requestNamespace}, ${reservation.launchJson}, ${now}
+        ${reservation.commandId}, ${reservation.parentThreadId}, ${reservation.parentRunId},
+        ${reservation.environmentId}, ${reservation.linkGeneration}, ${reservation.requestNamespace},
+        ${reservation.launchJson}, ${now}
       )
     `;
   },
@@ -239,11 +248,14 @@ export const listLinkedDelegationReservations = (sql: SqlClient.SqlClient) =>
   sql<{
     readonly command_id: string;
     readonly parent_thread_id: string;
+    readonly parent_run_id: string;
     readonly environment_id: string;
+    readonly link_generation: string;
     readonly request_namespace: string;
     readonly launch_json: string;
   }>`
-    SELECT command_id, parent_thread_id, environment_id, request_namespace, launch_json
+    SELECT command_id, parent_thread_id, parent_run_id, environment_id, link_generation,
+      request_namespace, launch_json
     FROM orchestration_v2_linked_delegation_reservations
     ORDER BY created_at ASC
   `.pipe(
@@ -251,7 +263,9 @@ export const listLinkedDelegationReservations = (sql: SqlClient.SqlClient) =>
       rows.map((row): LinkedDelegationReservation => ({
         commandId: row.command_id,
         parentThreadId: row.parent_thread_id as ThreadId,
+        parentRunId: row.parent_run_id as RunId,
         environmentId: row.environment_id,
+        linkGeneration: row.link_generation,
         requestNamespace: row.request_namespace,
         launchJson: row.launch_json,
       })),
