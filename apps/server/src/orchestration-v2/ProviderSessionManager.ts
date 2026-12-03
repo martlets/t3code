@@ -616,7 +616,6 @@ export const layerWithOptions = (
         readonly entry: LiveSessionEntry;
         readonly reason: ProviderSessionReleaseReason;
         readonly detail?: string;
-        readonly shutdownConfirmedAt?: DateTime.Utc;
       }) {
         const now = yield* DateTime.now;
         const { shutdownConfirmedAt: _previousShutdown, ...session } =
@@ -624,9 +623,6 @@ export const layerWithOptions = (
         const payload: OrchestrationV2ProviderSession = {
           ...session,
           status: releaseStatusFor(input.reason),
-          ...(input.shutdownConfirmedAt === undefined
-            ? {}
-            : { shutdownConfirmedAt: input.shutdownConfirmedAt }),
           updatedAt: now,
           lastError:
             input.reason === "runtime_error" ? (input.detail ?? "Provider runtime failed.") : null,
@@ -856,7 +852,6 @@ export const layerWithOptions = (
         readonly detail?: string;
         readonly releasedBackgroundTasks: ReadonlyArray<ReleasedBackgroundTasks>;
         readonly releasedAt: DateTime.Utc;
-        readonly shutdownConfirmedAt?: DateTime.Utc;
         readonly replaced: boolean;
       }) =>
         Effect.all(
@@ -1056,10 +1051,6 @@ export const layerWithOptions = (
                     ...(input.detail === undefined ? {} : { detail: input.detail }),
                     releasedBackgroundTasks,
                     releasedAt,
-                    ...(entry.runtime.backgroundTasksEndWithProcess === true &&
-                    Option.exists(closeExit, Exit.isSuccess)
-                      ? { shutdownConfirmedAt: yield* DateTime.now }
-                      : {}),
                   };
                   const recorded = yield* Effect.exit(
                     writeReleaseRecords({ ...records, replaced: false }),

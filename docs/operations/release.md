@@ -683,9 +683,9 @@ running. An ordinal is a display position and can change. A receipt of
 and verify that the same run has a terminal status and a completion time.
 
 On a build with stale-run settlement, use the regular **Settle** action. T3
-requires a saved Stop on the current provider turn, along with either a
-confirmed session shutdown or a Codex read showing the exact turn has ended
-and work has drained. Pending work or missing proof keeps the refusal in place.
+requires a saved Stop on the current provider turn and a live Codex read
+showing the exact turn has ended and work has drained. Pending work, additional
+provider sessions, or missing proof keeps the refusal in place.
 
 If the installed build still refuses Settle after the work is gone, the
 release operator can use normal recovery on the **same installed version**.

@@ -7190,7 +7190,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     completedAt: input.now,
   });
 
-  it.effect.each(["ended", "active", "different-turn", "unfinished-tool"] as const)(
+  const stopProofScenarios = [
+    "ended",
+    "active",
+    "different-turn",
+    "turn-in-progress",
+    "turn-summary",
+    "unfinished-tool",
+  ] as const;
+  it.effect.each(stopProofScenarios)(
     "Codex only confirms the requested turn is drained (%s)",
     (scenario) =>
       Effect.gen(function* () {
@@ -7235,7 +7243,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                       turns: [
                         {
                           id: scenario === "different-turn" ? "other-native-turn" : nativeTurnId,
-                          status: "interrupted",
+                          status: scenario === "turn-in-progress" ? "inProgress" : "interrupted",
+                          ...(scenario === "turn-summary" ? { itemsView: "summary" } : {}),
                           items:
                             scenario === "unfinished-tool"
                               ? [

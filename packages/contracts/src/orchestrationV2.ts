@@ -956,6 +956,7 @@ export const OrchestrationV2ProviderSession = Schema.Struct({
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
   lastError: Schema.NullOr(Schema.String),
+  /** Legacy release timestamp retained for decoding saved records. */
   shutdownConfirmedAt: Schema.optionalKey(Schema.DateTimeUtc),
 });
 export type OrchestrationV2ProviderSession = typeof OrchestrationV2ProviderSession.Type;

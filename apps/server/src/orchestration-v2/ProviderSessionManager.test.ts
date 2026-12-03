@@ -1482,11 +1482,11 @@ it.effect(
         assert.isTrue(yield* manager.isLive(providerSessionId));
         assert.isTrue(yield* release(sibling));
         assert.isFalse(yield* manager.isLive(providerSessionId));
-        assert.isDefined(
-          (yield* projectionStore.getThreadProjection(stopping)).providerSessions.find(
-            (session) => session.id === providerSessionId,
-          )?.shutdownConfirmedAt,
-        );
+        const released = (yield* projectionStore.getThreadProjection(
+          stopping,
+        )).providerSessions.find((session) => session.id === providerSessionId);
+        assert.equal(released?.status, "stopped");
+        assert.isUndefined(released?.shutdownConfirmedAt);
 
         // A turn that starts on a runtime released meanwhile fails instead of running on it.
         const startOnReleasedRuntime = Effect.gen(function* () {

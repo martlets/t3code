@@ -10862,23 +10862,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     )
       return false;
 
-    const stopAt = request.completedAt;
     const expectedSession = projection.providerSessions.find(
       (session) =>
         session.id === owner.providerSessionId &&
         session.driver === owner.driver &&
         session.providerInstanceId === owner.providerInstanceId,
     );
-    if (
-      expectedSession === undefined ||
-      projection.providerSessions.some(
-        (session) =>
-          session.id !== expectedSession.id &&
-          (session.shutdownConfirmedAt === undefined ||
-            DateTime.isLessThan(session.shutdownConfirmedAt, stopAt)),
-      )
-    )
-      return false;
+    // The probe can only establish terminal state for the owning session.
+    if (expectedSession === undefined || projection.providerSessions.length !== 1) return false;
 
     const unsettled = yield* sql<{ present: number }>`
       SELECT EXISTS (
@@ -10889,20 +10880,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     `.pipe(mapDispatchError(command));
     if (unsettled[0]?.present !== 0) return false;
 
-    for (const other of projection.providerSessions) {
-      if (other.id !== expectedSession.id && (yield* providerSessions.isLive(other.id)))
-        return false;
-    }
-
     const session = yield* providerSessions.get(expectedSession.id).pipe(mapDispatchError(command));
-    const confirmed = Option.isSome(session)
-      ? yield* (
-          session.value.confirmTurnStopped?.({ providerThread: owner, providerTurn: turn }) ??
-            Effect.succeed(false)
-        )
-      : expectedSession.shutdownConfirmedAt !== undefined &&
-        DateTime.isGreaterThanOrEqualTo(expectedSession.shutdownConfirmedAt, startedAt);
-    if (!confirmed) return false;
+    if (Option.isNone(session) || session.value.confirmTurnStopped === undefined) return false;
+    if (!(yield* session.value.confirmTurnStopped({ providerThread: owner, providerTurn: turn })))
+      return false;
 
     yield* settleInterruptedRun({
       command,
