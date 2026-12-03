@@ -6896,6 +6896,31 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
         };
 
+        const hasPendingBackgroundWork = Effect.gen(function* () {
+          for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
+            if (items.size > 0) {
+              return true;
+            }
+          }
+          for (const items of (yield* Ref.get(runningDynamicToolsByTurn)).values()) {
+            if (items.size > 0) {
+              return true;
+            }
+          }
+          if ((yield* Ref.get(pendingMcpAppCaptures)).size > 0) {
+            return true;
+          }
+          for (const state of imageTurns.values()) {
+            if (state.running.size > 0 || state.saved.size > 0) return true;
+          }
+          for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
+            if (subagent.task.status === "running") {
+              return true;
+            }
+          }
+          return false;
+        });
+
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CODEX_PROVIDER,
@@ -6904,30 +6929,59 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           events: Stream.fromEffectRepeat(Queue.take(events)),
           canReuseContextUsage: canReuseCodexContextUsage,
           // Idle release can beat delayed subagent resumes: Codex reports them completed between turns with no resume-expected signal.
-          hasPendingBackgroundWork: Effect.gen(function* () {
-            for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
-              if (items.size > 0) {
-                return true;
-              }
-            }
-            for (const items of (yield* Ref.get(runningDynamicToolsByTurn)).values()) {
-              if (items.size > 0) {
-                return true;
-              }
-            }
-            if ((yield* Ref.get(pendingMcpAppCaptures)).size > 0) {
-              return true;
-            }
-            for (const state of imageTurns.values()) {
-              if (state.running.size > 0 || state.saved.size > 0) return true;
-            }
-            for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
-              if (subagent.task.status === "running") {
-                return true;
-              }
-            }
-            return false;
-          }),
+          hasPendingBackgroundWork,
+          confirmTurnStopped: Effect.fn("CodexAdapterV2.confirmTurnStopped")(
+            function* ({ providerThread, providerTurn }) {
+              const threadId = providerThread.nativeThreadRef?.nativeId;
+              const turnId = providerTurn.nativeTurnRef?.nativeId;
+              if (
+                threadId == null ||
+                turnId == null ||
+                providerThread.nativeThreadRef?.strength !== "strong" ||
+                providerTurn.nativeTurnRef?.strength !== "strong"
+              )
+                return false;
+              const goal = (yield* client.request("thread/goal/get", { threadId })).goal;
+              if (goal != null && goal.status !== "paused" && goal.status !== "complete")
+                return false;
+              const { thread } = yield* client.request("thread/read", {
+                threadId,
+                includeTurns: true,
+              });
+              const target = thread.turns.find((turn) => turn.id === turnId);
+              if (
+                thread.id !== threadId ||
+                thread.status?.type !== "idle" ||
+                target === undefined ||
+                target.itemsView === "summary" ||
+                target.itemsView === "notLoaded" ||
+                thread.turns.some(
+                  (turn) =>
+                    turn.status === "inProgress" ||
+                    turn.items.some(
+                      (item) =>
+                        ("status" in item && item.status === "inProgress") ||
+                        (item.type === "collabAgentToolCall" &&
+                          Object.values(item.agentsStates).some(
+                            (agent) => agent.status === "running" || agent.status === "pendingInit",
+                          )),
+                    ),
+                ) ||
+                goalsByNativeThread.get(threadId)?.status === "active" ||
+                goalHolds.has(threadId) ||
+                goalStops.has(threadId)
+              )
+                return false;
+              return (
+                (yield* Ref.get(activeTurns)).size === 0 &&
+                capacityContinuations.size === 0 &&
+                !(yield* hasPendingBackgroundWork)
+              );
+            },
+            Effect.timeoutOption("2 seconds"),
+            Effect.map(Option.getOrElse(() => false)),
+            Effect.orElseSucceed(() => false),
+          ),
           hasPendingBackgroundWorkForThread: Effect.fn(
             "CodexAdapterV2.hasPendingBackgroundWorkForThread",
           )(function* (providerThread) {

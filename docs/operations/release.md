@@ -674,3 +674,29 @@ Checklist:
 - Build fails with signing error:
   - Retry with secrets removed to confirm unsigned path still works.
   - Re-check certificate/profile names and tenant/client credentials.
+
+## Recover a stopped run before the quiet-window check
+
+Compare the run ID in the saved Stop receipt with the run T3 still shows as
+running. An ordinal is a display position and can change. A receipt of
+`interrupt_requested` confirms T3 accepted Stop. Wait for the provider to end
+and verify that the same run has a terminal status and a completion time.
+
+On a build with stale-run settlement, use the regular **Settle** action. T3
+requires a saved Stop on the current provider turn, along with either a
+confirmed session shutdown or a Codex read showing the exact turn has ended
+and work has drained. Pending work or missing proof keeps the refusal in place.
+
+If the installed build still refuses Settle after the work is gone, the
+release operator can use normal recovery on the **same installed version**.
+Verify that the affected run and its delegated work have no live owner, and
+that no other active work or handover protection would be disrupted. With
+separate authorization for downtime, restart the installed service without
+swapping files. T3's startup reconciliation cancels runs whose runtime was
+lost. Use the ordinary thread read to confirm the exact run ended and did not
+resume, then use **Settle** if needed.
+
+Run the unchanged release preflight again after recovery. A remaining blocker
+or uncertain owner keeps the install on hold. Use the regular install
+checklist once preflight clears. Keep the normal database and fence protections
+in place throughout.

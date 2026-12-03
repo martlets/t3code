@@ -7190,6 +7190,94 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     completedAt: input.now,
   });
 
+  it.effect.each(["ended", "active", "different-turn", "unfinished-tool"] as const)(
+    "Codex only confirms the requested turn is drained (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "native-thread-stop-proof";
+        const nativeTurnId = "native-turn-stop-proof";
+        const preamble = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "unused" });
+        const { thread } = codexReplayThreadResult({ nativeThreadId, forkedFromId: null });
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: `codex-stop-proof-${scenario}`,
+            entries: [
+              ...preamble.slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "thread/goal/get",
+                frame: { id: 3, method: "thread/goal/get", params: { threadId: nativeThreadId } },
+              },
+              {
+                type: "emit_inbound",
+                label: "thread/goal/get",
+                frame: { id: 3, result: { goal: null } },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/read",
+                frame: {
+                  id: 4,
+                  method: "thread/read",
+                  params: { threadId: nativeThreadId, includeTurns: true },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "thread/read",
+                frame: {
+                  id: 4,
+                  result: {
+                    thread: {
+                      ...thread,
+                      status:
+                        scenario === "active" ? { type: "active", activeFlags: [] } : thread.status,
+                      turns: [
+                        {
+                          id: scenario === "different-turn" ? "other-native-turn" : nativeTurnId,
+                          status: "interrupted",
+                          items:
+                            scenario === "unfinished-tool"
+                              ? [
+                                  {
+                                    id: "tool-still-running",
+                                    type: "dynamicToolCall",
+                                    tool: "testTool",
+                                    arguments: {},
+                                    status: "inProgress",
+                                  },
+                                ]
+                              : [],
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        const providerTurn = codexReplaySourceTurn({
+          id: "projected-turn",
+          ordinal: 1,
+          nativeId: nativeTurnId,
+          providerThreadId: harness.providerThread.id,
+          now: yield* DateTime.now,
+        });
+        assert.equal(
+          yield* harness.runtime.confirmTurnStopped!({
+            providerThread: harness.providerThread,
+            providerTurn,
+          }),
+          scenario === "ended",
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
   it.effect("fails honestly when rolling back a legacy Codex thread", () =>
     Effect.gen(function* () {
       const nativeThreadId = "legacy-rollback-thread";

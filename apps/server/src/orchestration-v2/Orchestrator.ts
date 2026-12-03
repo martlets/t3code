@@ -3383,7 +3383,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const automaticQueuedRuns = projection.runs.filter(
         (run) => run.status === "queued" && automaticMessageIds.has(run.userMessageId),
       );
-      const runningRunExists = projection.runs.some((run) =>
+      const activeRuns = projection.runs.filter((run) =>
         ["preparing", "starting", "running", "waiting"].includes(run.status),
       );
       const queuedMessageExists = projection.runs.some(
@@ -3395,9 +3395,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const blockingRequestExists = pendingRequests.some(
         (request) => request.kind !== "user_input" || request.responseCapability.type !== "message",
       );
+      const [activeRun] = activeRuns;
+      const recovered =
+        activeRuns.length === 1 &&
+        activeRun?.status === "running" &&
+        pendingRequests.length === 0 &&
+        !queuedMessageExists &&
+        (yield* settleStaleStoppedRun(command, activeRun, events, effects));
       const blocker = blockingRequestExists
         ? "is waiting on an approval or question. Answer it before settling."
-        : runningRunExists
+        : activeRuns.length > 0 && !recovered
           ? "is still running. Stop it before settling."
           : queuedMessageExists
             ? "has a queued message. Send it or remove it from the queue before settling."
@@ -10545,7 +10552,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const runInterruptReason = Effect.fnUntraced(function* (
     command: Extract<
       OrchestrationV2ServerCommand,
-      { readonly type: "run.interrupt" | "thread.background-work.settle" }
+      { readonly type: "run.interrupt" | "thread.background-work.settle" | "thread.settle" }
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     runId: RunId,
@@ -10572,7 +10579,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const settleInterruptedRun = Effect.fn("Orchestrator.settleInterruptedRun")(function* (input: {
     readonly command: Extract<
       OrchestrationV2ServerCommand,
-      { readonly type: "run.interrupt" | "thread.background-work.settle" }
+      { readonly type: "run.interrupt" | "thread.background-work.settle" | "thread.settle" }
     >;
     readonly projection: Pick<
       OrchestrationV2ThreadProjection,
@@ -10635,7 +10642,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const providerThread = input.projection.providerThreads.find(
       (candidate) => candidate.id === input.providerTurn.providerThreadId,
     );
-    if (providerThread?.status === "active" && providerThread.lastRunOrdinal === run.ordinal) {
+    if (
+      providerThread?.status === "active" &&
+      (input.command.type === "thread.settle" || providerThread.lastRunOrdinal === run.ordinal)
+    ) {
       yield* emitEvent({
         ...base,
         type: "provider-thread.updated",
@@ -10751,6 +10761,158 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } satisfies PendingOrchestrationEffectV2,
       ]);
     }
+  });
+
+  const settleStaleStoppedRun = Effect.fn("Orchestrator.settleStaleStoppedRun")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "thread.settle" }>,
+    run: OrchestrationV2Run,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const projection = yield* loadProjectionForCommand(
+      command,
+      [
+        "runs",
+        "attempts",
+        "nodes",
+        "providerTurns",
+        "providerThreads",
+        "providerSessions",
+        "runtimeRequests",
+        "subagents",
+        "turnItems",
+        "messages",
+      ],
+      {
+        messageRunIds: [run.id],
+        messageRoles: ["assistant"],
+        turnItemStatuses: ["pending", "running", "waiting"],
+        omitSettledLeafNodes: true,
+      },
+    );
+    const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
+    const turn = latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId);
+    const owner = projection.providerThreads.find((thread) => thread.id === run.providerThreadId);
+    if (
+      run.id !== latestExecutedRun(projection.runs)?.id ||
+      attempt?.status !== "running" ||
+      attempt.runId !== run.id ||
+      attempt.startedAt === null ||
+      turn === undefined ||
+      turn.status === "pending" ||
+      turn.nodeId !== run.rootNodeId ||
+      attempt.rootNodeId !== run.rootNodeId ||
+      !projection.nodes.some((node) => node.id === run.rootNodeId && node.runId === run.id) ||
+      owner?.providerSessionId == null ||
+      owner.appThreadId !== command.threadId ||
+      owner.ownerNodeId !== null ||
+      turn.providerThreadId !== owner.id ||
+      attempt.providerThreadId !== owner.id ||
+      projection.thread.activeProviderThreadId !== owner.id
+    )
+      return false;
+    const { turnItems: stopSignals } = yield* loadProjectionForCommand(command, ["turnItems"], {
+      turnItemRunIds: [run.id],
+      turnItemTypes: ["run_interrupt_request", "run_interrupt_result"],
+    });
+    const startedAt = attempt.startedAt;
+    const request = stopSignals.find(
+      (item) =>
+        item.type === "run_interrupt_request" &&
+        item.runId === run.id &&
+        item.nodeId === run.rootNodeId &&
+        item.providerTurnId === turn.id &&
+        item.providerThreadId === owner.id &&
+        item.completedAt !== null &&
+        DateTime.isGreaterThanOrEqualTo(item.completedAt, startedAt),
+    );
+    if (
+      request?.completedAt == null ||
+      stopSignals.some((item) => item.type === "run_interrupt_result") ||
+      projection.providerTurns.some(
+        (other) => other.id !== turn.id && isOrchestrationV2WorkActive(other.status),
+      ) ||
+      projection.attempts.some(
+        (other) =>
+          other.id !== attempt.id && (other.status === "pending" || other.status === "running"),
+      ) ||
+      projection.nodes.some(
+        (node) => node.id !== run.rootNodeId && isOrchestrationV2WorkActive(node.status),
+      ) ||
+      projection.subagents.some(
+        (task) =>
+          isOrchestrationV2WorkActive(task.status) ||
+          (task.remoteChild !== undefined && task.remoteChild.stoppedThere !== true),
+      ) ||
+      projection.providerThreads.some(
+        (thread) =>
+          (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+          thread.goal?.status === "active" ||
+          (thread.id !== owner.id && thread.status === "active"),
+      ) ||
+      projection.runtimeRequests.some((request) => request.status === "pending") ||
+      projection.turnItems.some(
+        (item) =>
+          !(
+            item.runId === run.id &&
+            item.providerTurnId === turn.id &&
+            (item.type === "assistant_message" || item.type === "reasoning")
+          ),
+      )
+    )
+      return false;
+
+    const stopAt = request.completedAt;
+    const expectedSession = projection.providerSessions.find(
+      (session) =>
+        session.id === owner.providerSessionId &&
+        session.driver === owner.driver &&
+        session.providerInstanceId === owner.providerInstanceId,
+    );
+    if (
+      expectedSession === undefined ||
+      projection.providerSessions.some(
+        (session) =>
+          session.id !== expectedSession.id &&
+          (session.shutdownConfirmedAt === undefined ||
+            DateTime.isLessThan(session.shutdownConfirmedAt, stopAt)),
+      )
+    )
+      return false;
+
+    const unsettled = yield* sql<{ present: number }>`
+      SELECT EXISTS (
+        SELECT 1 FROM orchestration_v2_effect_outbox
+        WHERE thread_id = ${command.threadId}
+          AND status IN ('pending', 'running')
+      ) AS present
+    `.pipe(mapDispatchError(command));
+    if (unsettled[0]?.present !== 0) return false;
+
+    for (const other of projection.providerSessions) {
+      if (other.id !== expectedSession.id && (yield* providerSessions.isLive(other.id)))
+        return false;
+    }
+
+    const session = yield* providerSessions.get(expectedSession.id).pipe(mapDispatchError(command));
+    const confirmed = Option.isSome(session)
+      ? yield* (
+          session.value.confirmTurnStopped?.({ providerThread: owner, providerTurn: turn }) ??
+            Effect.succeed(false)
+        )
+      : expectedSession.shutdownConfirmedAt !== undefined &&
+        DateTime.isGreaterThanOrEqualTo(expectedSession.shutdownConfirmedAt, startedAt);
+    if (!confirmed) return false;
+
+    yield* settleInterruptedRun({
+      command,
+      projection,
+      providerTurn: turn,
+      events,
+      effects,
+      now: yield* DateTime.now,
+    });
+    return true;
   });
 
   /** Late tool calls and restart continuations must not outlive Stop. */
@@ -11727,6 +11889,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     if (Option.isNone(sessionOption)) {
+      const turnEnded =
+        providerTurn.completedAt !== null &&
+        providerTurn.status !== "pending" &&
+        providerTurn.status !== "running";
       yield* emitEvent({
         type: "turn-item.updated",
         threadId: command.threadId,
@@ -11734,9 +11900,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: rootNode.id,
         providerInstanceId: run.providerInstanceId,
         occurredAt: now,
-        payload: interruptRequestItem,
+        payload: turnEnded
+          ? interruptRequestItem
+          : { ...interruptRequestItem, unresponsiveAt: now },
       });
       yield* stopRemainingWork();
+      yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
+      if (!turnEnded) return undefined;
       yield* settleInterruptedRun({ command, projection, providerTurn, events, effects, now });
       yield* settleBackgroundWork({
         command,
@@ -11746,7 +11916,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         throughRunOrdinal: run.ordinal,
         now,
       });
-      yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
       return undefined;
     }
     if (providerThread.providerSessionId === null) {

@@ -171,9 +171,9 @@ function layerExecutorFor(input: {
 
 it.effect.each([
   {
-    name: "settles a stopped run when its adapter has already lost the native turn",
+    name: "flags an unknown native turn without assuming that it stopped",
     unresponsive: false,
-    dispatched: ["thread.background-work.settle"],
+    dispatched: ["thread.interrupt.unresponsive"],
   },
   {
     name: "leaves the run running and flags the Stop when the provider never confirms it",
