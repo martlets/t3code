@@ -82,7 +82,22 @@ it.effect("refuses a rollback while a fence exists", () =>
   }),
 );
 
-it.effect("allows a rollback with both tables empty, or absent as before this build", () =>
+it.effect("refuses a rollback while a wake requires schedule revisions", () =>
+  Effect.gen(function* () {
+    const path = yield* database(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE scheduled_tasks (task_id TEXT, thread_id TEXT, revision_required INTEGER)`;
+        yield* sql`INSERT INTO scheduled_tasks VALUES ('wake', 'thread:engineer-root', 1)`;
+      }),
+    );
+    const { exit, report } = preflight(path);
+    assert.equal(exit, 3);
+    assert.deepEqual([report.fenceRows, report.reservationRows, report.armedWakeRows], [0, 0, 1]);
+  }),
+);
+
+it.effect("allows a rollback with no protected state, or a database from before this build", () =>
   Effect.gen(function* () {
     const empty = preflight(yield* database());
     assert.equal(empty.exit, 0);

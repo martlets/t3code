@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // @effect-diagnostics nodeBuiltinImport:off -- Runs with a bare node on the host, against a stopped server's database.
-// Rollback below the fence floor needs no fence and no linked launch reservation, read in one
+// Rollback below the fence floor needs no fence, linked launch reservation or armed wake, read in one
 // write transaction while no process of this user has the database open. Run as the server's
 // user with writers stopped through the swap: `node fence-rollback-preflight.ts <statev2.sqlite>`.
 // Exit 0 clear, 3 rows block (listed), 4 a writer may be live, 2 usage.
@@ -91,6 +91,16 @@ const main = (argv: ReadonlyArray<string>): number => {
             )
             .all()
         : [];
+      const armedWakes =
+        db
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('scheduled_tasks') WHERE name = 'revision_required'",
+          )
+          .get() !== undefined
+          ? db
+              .prepare("SELECT task_id, thread_id FROM scheduled_tasks WHERE revision_required = 1")
+              .all()
+          : [];
       // A process that opened the database since the first look would be a writer too.
       const after = openFiles(databasePath);
       const writersStopped = after !== undefined && after.holders.length === 0;
@@ -99,15 +109,17 @@ const main = (argv: ReadonlyArray<string>): number => {
           writersStopped,
           fenceRows: fences.length,
           reservationRows: reservations.length,
+          armedWakeRows: armedWakes.length,
           fences,
           reservations,
+          armedWakes,
           ...(after === undefined || after.uninspectable.length === 0
             ? {}
             : { uninspectable: after.uninspectable }),
         }),
       );
       if (!writersStopped) return 4;
-      return fences.length === 0 && reservations.length === 0 ? 0 : 3;
+      return fences.length === 0 && reservations.length === 0 && armedWakes.length === 0 ? 0 : 3;
     } finally {
       db.exec("ROLLBACK");
     }
