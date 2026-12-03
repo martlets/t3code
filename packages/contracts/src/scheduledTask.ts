@@ -364,6 +364,12 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
   {
     message: Schema.String,
     taskId: Schema.optional(ScheduledTaskId),
+    /**
+     * `thread-admission-fenced`: the save would change the model of a wake bound to a seat root
+     * fenced for handover, or bind a wake to it. Nothing was saved; retry once the wake follows
+     * the successor or the fence clears.
+     */
+    rejection: Schema.optional(Schema.Literal("thread-admission-fenced")),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

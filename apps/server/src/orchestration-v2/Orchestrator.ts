@@ -227,7 +227,7 @@ export class OrchestratorThreadAdmissionFencedError extends Schema.TaggedError<O
   { commandId: CommandId, threadId: ThreadId },
 ) {
   override get message(): string {
-    return "This seat thread is fenced for handover and accepts no new turns.";
+    return "This seat thread is fenced for handover and accepts no new turns or model changes. Retry against its successor, or after the fence clears.";
   }
 }
 

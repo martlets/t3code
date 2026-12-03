@@ -4038,7 +4038,11 @@ export const OrchestrationV2SetThreadAdmissionFenceInput = Schema.Struct({
   seat: TrimmedNonEmptyString,
   generation: PositiveInt,
   fenceId: TrimmedNonEmptyString,
-  /** `cleared` lifts a `drain_only` fence with the same owner; a `retired` fence never lifts. */
+  /**
+   * `cleared` durably cancels this exact thread, seat, generation and fence id, even if its set
+   * has not arrived, and lifts it if it is the installed `drain_only` fence. Another owner's fence
+   * stays. A `retired` fence never lifts.
+   */
   state: Schema.Literals(["drain_only", "retired", "cleared"]),
   /**
    * Refuse a new fence while the thread has unsettled work: a running or queued run, a pending
@@ -4066,6 +4070,19 @@ export const OrchestrationV2ThreadAdmissionFenceReadback = Schema.Struct({
   unsettledEffectCount: NonNegativeInt,
   /** App-owned delegated tasks of this thread that are running or whose result is not yet delivered. */
   outstandingTaskCount: NonNegativeInt,
+  /**
+   * Present on a successful `cleared` set. The cancellation of this fence id is committed, so a
+   * set for it can never apply to this thread, even after a restart and even while `fence` shows
+   * another owner.
+   */
+  clearedFenceId: Schema.optionalKey(TrimmedNonEmptyString),
+  /**
+   * Present while a fence is installed. T3's writer refuses every change to this thread's saved
+   * model selection or provider in the same transaction as the fence check, with rejection
+   * `thread-admission-fenced`, and refuses a schedule save that would change the model of a wake
+   * bound to it or bind a wake to it.
+   */
+  modelSelectionPinned: Schema.optionalKey(Schema.Literal(true)),
 });
 export type OrchestrationV2ThreadAdmissionFenceReadback =
   typeof OrchestrationV2ThreadAdmissionFenceReadback.Type;
@@ -4077,7 +4094,7 @@ export class OrchestrationV2ThreadAdmissionFenceError extends Schema.TaggedError
     /**
      * `thread-missing`: no live thread. `conflict`: another owner holds it. `retired`: it never
      * clears or returns to drain_only. `unsettled`: work is still owed (see the readback counts).
-     * `cleared`: this fence id was cleared, so a late replay of its set cannot reinstall it.
+     * `cleared`: this fence id was cancelled, so a late replay of its set cannot install it.
      */
     reason: Schema.optional(
       Schema.Literals(["thread-missing", "conflict", "retired", "unsettled", "cleared"]),

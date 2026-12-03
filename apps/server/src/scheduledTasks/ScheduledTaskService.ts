@@ -48,6 +48,8 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { readThreadAdmissionFenceState } from "../orchestration-v2/ThreadAdmissionFence.ts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -635,6 +637,47 @@ export const layer = Layer.effect(
         ),
       );
 
+    // A seat root fenced for handover keeps the model its wake had when the fence went on, so
+    // the runner can move the wake to the successor without losing a change made meanwhile. A
+    // save that would change that wake's model, or bind a wake to the fenced root, is refused
+    // and can be retried once the wake follows the successor. Other edits still save.
+    const refuseFencedWakeSelection = Effect.fn("ScheduledTaskService.refuseFencedWakeSelection")(
+      function* (task: ScheduledTask) {
+        if (task.threadId === null) return;
+        if ((yield* readThreadAdmissionFenceState(sql, task.threadId)) === undefined) return;
+        const stored = yield* sql<{
+          readonly thread_id: string | null;
+          readonly model_selection_json: string;
+        }>`
+          SELECT thread_id, model_selection_json
+          FROM scheduled_tasks
+          WHERE task_id = ${task.id}
+        `;
+        const row = stored[0];
+        if (row !== undefined && row.thread_id === task.threadId) {
+          const selection = yield* decodeModelSelectionJson(row.model_selection_json).pipe(
+            Effect.option,
+          );
+          if (
+            Option.isSome(selection) &&
+            modelSelectionsEqual(selection.value, task.modelSelection)
+          ) {
+            return;
+          }
+        }
+        yield* Effect.logWarning("Refused a schedule save on a wake fenced for handover", {
+          taskId: task.id,
+          threadId: task.threadId,
+        });
+        return yield* new ScheduledTaskError({
+          message:
+            "This wake's seat thread is fenced for handover, so its model cannot change and no wake can be bound to it. Retry after the wake moves to the successor.",
+          taskId: task.id,
+          rejection: "thread-admission-fenced",
+        });
+      },
+    );
+
     const deleteRow = (id: ScheduledTaskId) =>
       sql
         .withTransaction(
@@ -1220,7 +1263,21 @@ export const layer = Layer.effect(
         lastRunError: existingTask?.lastRunError ?? null,
         runCount: existingTask?.runCount ?? 0,
       };
-      yield* saveTask(task, input.requireExisting === true, webhook);
+      // One writer transaction, so a handover fence on the bound thread cannot land between the
+      // check and the save.
+      yield* sql
+        .withTransaction(
+          refuseFencedWakeSelection(task).pipe(
+            Effect.andThen(saveTask(task, input.requireExisting === true, webhook)),
+          ),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            isScheduledTaskError(cause)
+              ? cause
+              : taskError("Could not save schedule task.", { taskId: task.id, cause }),
+          ),
+        );
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
     });
