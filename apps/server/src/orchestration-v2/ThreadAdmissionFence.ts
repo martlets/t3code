@@ -10,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 
@@ -60,6 +61,32 @@ export class ThreadAdmissionFenceRefusedError extends Schema.TaggedError<ThreadA
       "cleared",
       "in-flight",
     ]),
+  },
+) {}
+
+// A linked launch whose parent run ended or was stopped before its reservation was written. It
+// was never sent, so nothing is owed for it.
+export class LinkedDelegationParentStoppedError extends Schema.TaggedError<LinkedDelegationParentStoppedError>()(
+  "LinkedDelegationParentStoppedError",
+  {
+    threadId: Schema.String,
+    runId: Schema.String,
+  },
+) {}
+
+// A retry whose command already has an unresolved reservation under another parent run, link
+// generation, namespace or launch key. The saved reservation stays owed and is resolved through
+// its own link; the retry sends nothing.
+export class LinkedDelegationPendingError extends Schema.TaggedError<LinkedDelegationPendingError>()(
+  "LinkedDelegationPendingError",
+  {
+    commandId: Schema.String,
+    parentThreadId: Schema.String,
+    parentRunId: Schema.String,
+    environmentId: Schema.String,
+    linkGeneration: Schema.String,
+    requestNamespace: Schema.String,
+    launchJson: Schema.String,
   },
 ) {}
 
@@ -185,6 +212,26 @@ const countOutstandingTasks = Effect.fnUntraced(function* (
   return (tasks[0]?.count ?? 0) + (reserved[0]?.count ?? 0);
 });
 
+type ReservationRow = {
+  readonly command_id: string;
+  readonly parent_thread_id: string;
+  readonly parent_run_id: string;
+  readonly environment_id: string;
+  readonly link_generation: string;
+  readonly request_namespace: string;
+  readonly launch_json: string;
+};
+
+const toReservation = (row: ReservationRow): LinkedDelegationReservation => ({
+  commandId: row.command_id,
+  parentThreadId: row.parent_thread_id as ThreadId,
+  parentRunId: row.parent_run_id as RunId,
+  environmentId: row.environment_id,
+  linkGeneration: row.link_generation,
+  requestNamespace: row.request_namespace,
+  launchJson: row.launch_json,
+});
+
 const hasLinkedDelegationReservation = (
   sql: SqlClient.SqlClient,
   threadId: string,
@@ -196,6 +243,15 @@ const hasLinkedDelegationReservation = (
     WHERE command_id = ${commandId} AND parent_thread_id = ${threadId}
     LIMIT 1
   `.pipe(Effect.map((rows) => rows.length > 0));
+
+const readLinkedDelegationReservation = (sql: SqlClient.SqlClient, commandId: string) =>
+  sql<ReservationRow>`
+    SELECT command_id, parent_thread_id, parent_run_id, environment_id, link_generation,
+      request_namespace, launch_json
+    FROM orchestration_v2_linked_delegation_reservations
+    WHERE command_id = ${commandId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => (rows[0] === undefined ? undefined : toReservation(rows[0]))));
 
 export interface LinkedDelegationReservation {
   readonly commandId: string;
@@ -210,19 +266,113 @@ export interface LinkedDelegationReservation {
   readonly launchJson: string;
 }
 
-// Runs in its own write transaction, ordered with fence sets: either the fence came first and the
-// launch is refused, or the reservation came first and the fence's readback counts it. A retry of
-// a reservation that already exists keeps it, fenced or not, since the parent already owes it.
+// The key that names the launch there. A launch without one is never sent.
+const launchKey = (launchJson: string): string | undefined => {
+  try {
+    const key = (JSON.parse(launchJson) as { readonly clientRequestId?: unknown }).clientRequestId;
+    return typeof key === "string" ? key : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Whether two reservations name the same launch: the same command from the same parent run and
+ * thread, through the same link generation and namespace, with the same key there. Only such a
+ * retry may send again or release the saved one.
+ */
+export const sameLinkedDelegation = (
+  left: LinkedDelegationReservation,
+  right: LinkedDelegationReservation,
+) => {
+  const key = launchKey(left.launchJson);
+  return (
+    left.commandId === right.commandId &&
+    left.parentThreadId === right.parentThreadId &&
+    left.parentRunId === right.parentRunId &&
+    left.environmentId === right.environmentId &&
+    left.linkGeneration === right.linkGeneration &&
+    left.requestNamespace === right.requestNamespace &&
+    key !== undefined &&
+    key === launchKey(right.launchJson)
+  );
+};
+
+// Whether the exact parent run still authorizes new work: it is this thread's, active, has its
+// root, and no Stop reached it. Read in the writer transaction, so a Stop either commits first and
+// is seen here, or commits after the reservation and its withdrawal path finds the reservation.
+const parentRunAdmits = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+  runId: string,
+) {
+  const runs = yield* sql<{ readonly admits: number }>`
+    SELECT 1 AS admits
+    FROM orchestration_v2_projection_runs AS run
+    WHERE run.run_id = ${runId}
+      AND run.thread_id = ${threadId}
+      AND run.status IN ('preparing', 'starting', 'running', 'waiting')
+      AND json_extract(run.payload_json, '$.rootNodeId') IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1
+        FROM orchestration_v2_projection_turn_items AS request
+        WHERE request.thread_id = run.thread_id
+          AND request.run_id = run.run_id
+          AND request.type = 'run_interrupt_request'
+      )
+    LIMIT 1
+  `;
+  if (runs.length === 0) return false;
+  // A Stop that could not interrupt the run leaves it active and queues the delegated-task stop.
+  // One queued since this run started means Stop reached this thread during the run.
+  const stops = yield* sql<{ readonly stopped: number }>`
+    SELECT 1 AS stopped
+    FROM orchestration_v2_effect_outbox AS effect
+    JOIN orchestration_v2_projection_runs AS run
+      ON run.run_id = ${runId} AND run.thread_id = effect.thread_id
+    WHERE effect.thread_id = ${threadId}
+      AND effect.effect_type = 'delegated-tasks.stop'
+      AND effect.created_at >= COALESCE(json_extract(run.payload_json, '$.startedAt'), run.requested_at)
+    LIMIT 1
+  `;
+  return stops.length === 0;
+});
+
+// Runs in its own write transaction, ordered with fence sets and Stop: a fence or Stop that came
+// first refuses the launch; one that comes later counts or withdraws the reservation. Only the
+// same launch may retry a saved reservation, fenced or not; a retry through another link, run or
+// key is refused and the saved one stays owed.
 export const reserveLinkedDelegation = Effect.fn("ThreadAdmissionFence.reserveLinkedDelegation")(
-  function* (sql: SqlClient.SqlClient, reservation: LinkedDelegationReservation) {
+  function* (
+    sql: SqlClient.SqlClient,
+    reservation: LinkedDelegationReservation,
+  ): Effect.fn.Return<
+    "reserved" | "existing",
+    | ThreadAdmissionFencedError
+    | LinkedDelegationParentStoppedError
+    | LinkedDelegationPendingError
+    | SqlError.SqlError
+  > {
     yield* ensureThreadAdmissionFenceTables(sql);
-    if (
-      yield* hasLinkedDelegationReservation(sql, reservation.parentThreadId, reservation.commandId)
-    ) {
-      return;
+    const existing = yield* readLinkedDelegationReservation(sql, reservation.commandId);
+    if (existing !== undefined && !sameLinkedDelegation(existing, reservation)) {
+      yield* Effect.logWarning("A linked launch retry differs from its unresolved reservation", {
+        commandId: reservation.commandId,
+        parentThreadId: reservation.parentThreadId,
+      });
+      return yield* new LinkedDelegationPendingError(existing);
     }
-    const fence = yield* readFenceRow(sql, reservation.parentThreadId);
-    if (fence !== undefined) return yield* refuseStart(reservation.parentThreadId, fence.state);
+    if (existing === undefined) {
+      const fence = yield* readFenceRow(sql, reservation.parentThreadId);
+      if (fence !== undefined) return yield* refuseStart(reservation.parentThreadId, fence.state);
+    }
+    if (!(yield* parentRunAdmits(sql, reservation.parentThreadId, reservation.parentRunId))) {
+      return yield* new LinkedDelegationParentStoppedError({
+        threadId: reservation.parentThreadId,
+        runId: reservation.parentRunId,
+      });
+    }
+    if (existing !== undefined) return "existing";
     const now = DateTime.formatIso(yield* DateTime.now);
     yield* sql`
       INSERT INTO orchestration_v2_linked_delegation_reservations (
@@ -235,42 +385,32 @@ export const reserveLinkedDelegation = Effect.fn("ThreadAdmissionFence.reserveLi
         ${reservation.launchJson}, ${now}
       )
     `;
+    return "reserved";
   },
 );
 
-export const releaseLinkedDelegation = (sql: SqlClient.SqlClient, commandId: string) =>
+// Deletes only the reservation it names: a row a later retry or another run wrote is kept.
+export const releaseLinkedDelegation = (
+  sql: SqlClient.SqlClient,
+  reservation: LinkedDelegationReservation,
+) =>
   sql`
     DELETE FROM orchestration_v2_linked_delegation_reservations
-    WHERE command_id = ${commandId}
+    WHERE command_id = ${reservation.commandId}
+      AND parent_thread_id = ${reservation.parentThreadId}
+      AND parent_run_id = ${reservation.parentRunId}
+      AND environment_id = ${reservation.environmentId}
+      AND link_generation = ${reservation.linkGeneration}
+      AND request_namespace = ${reservation.requestNamespace}
   `.pipe(Effect.asVoid);
 
 export const listLinkedDelegationReservations = (sql: SqlClient.SqlClient) =>
-  sql<{
-    readonly command_id: string;
-    readonly parent_thread_id: string;
-    readonly parent_run_id: string;
-    readonly environment_id: string;
-    readonly link_generation: string;
-    readonly request_namespace: string;
-    readonly launch_json: string;
-  }>`
+  sql<ReservationRow>`
     SELECT command_id, parent_thread_id, parent_run_id, environment_id, link_generation,
       request_namespace, launch_json
     FROM orchestration_v2_linked_delegation_reservations
     ORDER BY created_at ASC
-  `.pipe(
-    Effect.map((rows) =>
-      rows.map((row): LinkedDelegationReservation => ({
-        commandId: row.command_id,
-        parentThreadId: row.parent_thread_id as ThreadId,
-        parentRunId: row.parent_run_id as RunId,
-        environmentId: row.environment_id,
-        linkGeneration: row.link_generation,
-        requestNamespace: row.request_namespace,
-        launchJson: row.launch_json,
-      })),
-    ),
-  );
+  `.pipe(Effect.map((rows) => rows.map(toReservation)));
 
 export interface ThreadAdmissionFenceGuardOptions {
   /** The parent of a `delegated_task.request` or `delegated_task.remote.request`. */

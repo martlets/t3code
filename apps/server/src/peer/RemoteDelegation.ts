@@ -40,7 +40,10 @@ import {
   codexSolHighSelection,
 } from "../orchestration-v2/CodexSelectionPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import type { LinkedDelegationReservation } from "../orchestration-v2/ThreadAdmissionFence.ts";
+import {
+  type LinkedDelegationReservation,
+  sameLinkedDelegation,
+} from "../orchestration-v2/ThreadAdmissionFence.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -333,13 +336,54 @@ const make = Effect.gen(function* () {
       };
       // The parent owes the launch from before it is sent until a task here owns its thread there,
       // or that thread is stopped, or the launch is withdrawn there, so a fence either refuses it
-      // here or counts it. While this call owns the reservation, start() leaves it alone; a Stop
-      // that ends the parent run withdraws it there all the same.
+      // here or counts it. start() leaves a reservation a call owns alone; a Stop withdraws it.
+      // Another call with this key may already own it, and then keeps it.
+      const owns = !launching.has(commandId);
       launching.add(commandId);
+      // A refused retry sends nothing; a reservation already saved for this command stays owed and
+      // is resolved through its own link, unless another call here still owns it.
+      const resolveSaved = (saved: LinkedDelegationReservation | undefined) =>
+        Effect.suspend(() => {
+          if (saved === undefined || !owns) return Effect.void;
+          pending.set(saved.commandId, saved);
+          return resolveReservation(saved).pipe(Effect.forkIn(followers), Effect.asVoid);
+        });
       return yield* Effect.gen(function* () {
-        yield* threads.reserveLinkedDelegation(reservation).pipe(
+        const reserved = yield* threads.reserveLinkedDelegation(reservation).pipe(
           Effect.catchTags({
             ThreadAdmissionFencedError: () => Effect.fail(fencedForHandover()),
+            LinkedDelegationParentStoppedError: () =>
+              resolveSaved(pending.get(commandId)).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new OrchestratorMcpFailure({
+                      code: "parent_not_active",
+                      message:
+                        "This run was stopped or has ended, so it cannot start delegated tasks.",
+                    }),
+                  ),
+                ),
+              ),
+            LinkedDelegationPendingError: (saved) =>
+              resolveSaved({
+                commandId: saved.commandId,
+                parentThreadId: saved.parentThreadId as ThreadId,
+                parentRunId: saved.parentRunId as RunId,
+                environmentId: saved.environmentId,
+                linkGeneration: saved.linkGeneration,
+                requestNamespace: saved.requestNamespace,
+                launchJson: saved.launchJson,
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message:
+                        "An earlier launch with this clientRequestId is still unresolved through another link or run. It is being withdrawn there; retry later or pass a new clientRequestId.",
+                    }),
+                  ),
+                ),
+              ),
             SqlError: (cause) =>
               Effect.logWarning("remote-delegation.reserve-failed", {
                 parentThreadId: scope.thread.threadId,
@@ -362,7 +406,7 @@ const make = Effect.gen(function* () {
           Effect.asVoid,
         );
         // A reservation left behind would keep the parent owing; resolving it again clears it.
-        const release = releaseReservation(commandId).pipe(Effect.catchCause(() => resolveLater));
+        const release = releaseReservation(reservation).pipe(Effect.catchCause(() => resolveLater));
         return yield* Effect.gen(function* () {
           const launched = yield* forwarding
             .call(
@@ -372,7 +416,13 @@ const make = Effect.gen(function* () {
               launch,
               pinned,
             )
-            .pipe(Effect.tapError((error) => (mayHaveLaunched(error) ? resolveLater : release)));
+            .pipe(
+              // A retry of a saved reservation may follow a launch that was accepted there, so
+              // only a withdrawal there settles it.
+              Effect.tapError((error) =>
+                mayHaveLaunched(error) || reserved === "existing" ? resolveLater : release,
+              ),
+            );
           const link = yield* links.get(target.environmentId).pipe(
             Effect.map(Option.getOrUndefined),
             Effect.orElseSucceed(() => undefined),
@@ -451,7 +501,13 @@ const make = Effect.gen(function* () {
           yield* followOne(scope.thread.threadId, taskId).pipe(Effect.forkIn(followers));
           return { taskId };
         }).pipe(Effect.onInterrupt(() => resolveLater));
-      }).pipe(Effect.ensuring(Effect.sync(() => launching.delete(commandId))));
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (owns) launching.delete(commandId);
+          }),
+        ),
+      );
     },
   );
 
@@ -461,10 +517,17 @@ const make = Effect.gen(function* () {
   /** Every reservation this process knows is still owed, so a Stop of its parent run finds it. */
   const pending = new Map<string, LinkedDelegationReservation>();
 
-  const releaseReservation = (commandId: string) =>
-    threads
-      .releaseLinkedDelegation(commandId)
-      .pipe(Effect.tap(() => Effect.sync(() => pending.delete(commandId))));
+  // Releases only the reservation it names; one a retry or another run saved stays owed.
+  const releaseReservation = (reservation: LinkedDelegationReservation) =>
+    threads.releaseLinkedDelegation(reservation).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          const known = pending.get(reservation.commandId);
+          if (known !== undefined && sameLinkedDelegation(known, reservation))
+            pending.delete(reservation.commandId);
+        }),
+      ),
+    );
 
   /**
    * Settles a reservation without ever launching: withdrawn there by its key, the launch either
@@ -500,7 +563,7 @@ const make = Effect.gen(function* () {
       parentThreadId,
       IdAllocator.derive.delegatedTaskNode({ commandId: CommandId.make(reservation.commandId) }),
     );
-    if (task !== undefined) return yield* releaseReservation(reservation.commandId);
+    if (task !== undefined) return yield* releaseReservation(reservation);
     const launch = yield* decodeLaunch(reservation.launchJson).pipe(Effect.orDie);
     if (launch.clientRequestId === undefined) return yield* Effect.die("A launch without its key.");
     const parent = { threadId: parentThreadId, providerInstanceId: thread.providerInstanceId };
@@ -533,7 +596,7 @@ const make = Effect.gen(function* () {
         );
       }
     }
-    yield* releaseReservation(reservation.commandId);
+    yield* releaseReservation(reservation);
   });
 
   /**

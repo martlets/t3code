@@ -132,6 +132,8 @@ import {
 import { EventSinkV2, EventSinkWriteError } from "./EventSink.ts";
 import { SupervisorStartFencedError } from "./SupervisorColdCandidate.ts";
 import {
+  type LinkedDelegationParentStoppedError,
+  type LinkedDelegationPendingError,
   type LinkedDelegationReservation,
   listLinkedDelegationReservations,
   readThreadAdmissionFence,
@@ -393,12 +395,23 @@ export interface OrchestratorV2Shape {
   ) => Effect.Effect<OrchestrationV2ThreadAdmissionFenceReadback, SqlError.SqlError>;
   /**
    * Records that a parent owes a launch in a linked environment, in a write transaction ordered
-   * with fence sets. Refused while the parent is fenced, unless this launch was reserved first.
+   * with fence sets and Stop. Refused while the parent is fenced, unless this launch was reserved
+   * first; refused once its exact parent run ended or a Stop reached it; and refused for a retry
+   * that differs from the command's unresolved reservation, which stays owed.
    */
   readonly reserveLinkedDelegation: (
     reservation: LinkedDelegationReservation,
-  ) => Effect.Effect<void, ThreadAdmissionFencedError | SqlError.SqlError>;
-  readonly releaseLinkedDelegation: (commandId: string) => Effect.Effect<void, SqlError.SqlError>;
+  ) => Effect.Effect<
+    "reserved" | "existing",
+    | ThreadAdmissionFencedError
+    | LinkedDelegationParentStoppedError
+    | LinkedDelegationPendingError
+    | SqlError.SqlError
+  >;
+  /** Deletes the reservation only while it still names this launch. */
+  readonly releaseLinkedDelegation: (
+    reservation: LinkedDelegationReservation,
+  ) => Effect.Effect<void, SqlError.SqlError>;
   readonly listLinkedDelegationReservations: Effect.Effect<
     ReadonlyArray<LinkedDelegationReservation>,
     SqlError.SqlError
@@ -14188,8 +14201,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     reserveLinkedDelegation: Effect.fn("OrchestratorV2.reserveLinkedDelegation")((reservation) =>
       sql.withTransaction(reserveLinkedDelegation(sql, reservation)),
     ),
-    releaseLinkedDelegation: Effect.fn("OrchestratorV2.releaseLinkedDelegation")((commandId) =>
-      releaseLinkedDelegation(sql, commandId),
+    releaseLinkedDelegation: Effect.fn("OrchestratorV2.releaseLinkedDelegation")((reservation) =>
+      releaseLinkedDelegation(sql, reservation),
     ),
     listLinkedDelegationReservations: listLinkedDelegationReservations(sql),
     refuseCommandsIfAbsent: Effect.fn("OrchestratorV2.refuseCommandsIfAbsent")(function (input) {

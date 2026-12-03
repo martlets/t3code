@@ -46,6 +46,7 @@ import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.test
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import type { LinkedDelegationReservation } from "../orchestration-v2/ThreadAdmissionFence.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -627,18 +628,18 @@ const makeLaptop = (
               ThreadManagement.ThreadManagementService,
               Effect.map(ThreadManagement.ThreadManagementService, (threads) => ({
                 ...threads,
-                releaseLinkedDelegation: (commandId: string) =>
+                releaseLinkedDelegation: (reservation: LinkedDelegationReservation) =>
                   Ref.modify(hooks.failReleases ?? Ref.makeUnsafe(0), (left) =>
                     left > 0 ? [true, left - 1] : [false, 0],
                   ).pipe(
                     Effect.flatMap((fail) =>
                       fail ? Effect.die("The release did not reach the database.") : Effect.void,
                     ),
-                    Effect.andThen(threads.releaseLinkedDelegation(commandId)),
+                    Effect.andThen(threads.releaseLinkedDelegation(reservation)),
                     Effect.tap(() =>
                       hooks.released === undefined
                         ? Effect.void
-                        : Queue.offer(hooks.released, commandId),
+                        : Queue.offer(hooks.released, reservation.commandId),
                     ),
                   ),
               })),
@@ -2590,6 +2591,157 @@ it.effect("interrupting the caller during an accepted launch leaves cleanup owed
         (yield* a.orchestrator.getThreadAdmissionFence(parentThreadId)).outstandingTaskCount,
       ).toBe(0);
       expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(0);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a same-key retry through a remade link leaves the owed launch alone", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const oldChild = yield* makeBoxThread;
+      const oldPeer = yield* serveBox(oldChild);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const retries = yield* steppedRetries;
+      const a = yield* makeLaptop(database, offers).pipe(
+        Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+      );
+      yield* linkTo(a.links, oldPeer, "full-access");
+      yield* seedParent(a);
+      yield* Ref.set(
+        oldChild.afterLaunch,
+        Ref.set(oldPeer.descriptor, descriptorOf("environment-elsewhere", "Elsewhere")).pipe(
+          Effect.andThen(Ref.set(oldChild.afterLaunch, Effect.void)),
+          Effect.andThen(Effect.die("Lose the accepted launch reply.")),
+        ),
+      );
+      const input = {
+        task: "Stay running.",
+        target: { environmentId: box.environmentId, projectId: boxProject },
+        clientRequestId: "retry-on-remade-link",
+      };
+      expect((yield* a.call("delegate_task", input)).isError).toBe(true);
+      const oldId = yield* Ref.get(oldChild.launched);
+      expect(oldId).not.toBeNull();
+      const initial = yield* a.threads.listLinkedDelegationReservations;
+      expect(initial).toHaveLength(1);
+      yield* a.orchestrator.setThreadAdmissionFence({
+        ...handoverFence,
+        state: "drain_only",
+        requireSettled: false,
+      });
+      expect(yield* a.links.unlink(box.environmentId)).toBe(true);
+      yield* Ref.set(oldPeer.descriptor, box);
+      yield* linkTo(a.links, oldPeer, "full-access");
+      const retry = yield* a.call("delegate_task", input);
+      const replacementId = yield* Ref.get(oldChild.launched);
+      const owed = yield* a.threads.listLinkedDelegationReservations;
+      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+      expect({
+        retryRefused: retry.isError ?? false,
+        replacementStarted: replacementId !== oldId,
+        originalWasStopped: (yield* Ref.get(oldChild.stops)).length !== 0,
+        originalReservationStillOwed: owed.some(
+          (row) => row.linkGeneration === initial[0]!.linkGeneration,
+        ),
+        recordedTasks: tasks.length,
+      }).toEqual({
+        retryRefused: true,
+        replacementStarted: false,
+        originalWasStopped: false,
+        originalReservationStillOwed: true,
+        recordedTasks: 0,
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a Stop during project lookup prevents the first linked launch", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const lookupRequested = yield* Deferred.make<void>();
+      const allowLookup = yield* Deferred.make<void>();
+      const a = yield* makeLaptop(database, offers, undefined, {
+        beforeRemoteProjectLookup: Deferred.succeed(lookupRequested, undefined).pipe(
+          Effect.andThen(Deferred.await(allowLookup)),
+        ),
+      });
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      yield* a.remote.start();
+      const caller = yield* a
+        .call("delegate_task", {
+          task: "Run only while the parent authorizes it.",
+          target: { environmentId: box.environmentId },
+          clientRequestId: "stop-during-project-lookup",
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(lookupRequested);
+      expect(yield* a.threads.listLinkedDelegationReservations).toEqual([]);
+      yield* a.orchestrator.dispatch({
+        type: "thread.stop",
+        threadId: parentThreadId,
+        commandId: CommandId.make("command:stop:during-peer-project-lookup"),
+      });
+      yield* Deferred.succeed(allowLookup, undefined);
+      expect((yield* Fiber.join(caller)).isError).toBe(true);
+      expect({
+        peerStarted: (yield* Ref.get(thread.launched)) !== null,
+        stopsAfterLaunch: yield* Ref.get(thread.stops),
+      }).toEqual({ peerStarted: false, stopsAfterLaunch: [] });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a same-key retry through the same link takes over its owed launch", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const child = yield* makeBoxThread;
+      const peer = yield* serveBox(child);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const retries = yield* steppedRetries;
+      const a = yield* makeLaptop(database, offers).pipe(
+        Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+      );
+      yield* linkTo(a.links, peer, "full-access");
+      yield* seedParent(a);
+      yield* Ref.set(
+        child.afterLaunch,
+        Ref.set(peer.descriptor, descriptorOf("environment-elsewhere", "Elsewhere")).pipe(
+          Effect.andThen(Ref.set(child.afterLaunch, Effect.void)),
+          Effect.andThen(Effect.die("Lose the accepted launch reply.")),
+        ),
+      );
+      const input = {
+        task: "Stay running.",
+        target: { environmentId: box.environmentId, projectId: boxProject },
+        clientRequestId: "retry-on-same-link",
+      };
+      expect((yield* a.call("delegate_task", input)).isError).toBe(true);
+      const launchedId = yield* Ref.get(child.launched);
+      expect(launchedId).not.toBeNull();
+      expect(yield* a.threads.listLinkedDelegationReservations).toHaveLength(1);
+      yield* Ref.set(peer.descriptor, box);
+      const retry = yield* a.call("delegate_task", input);
+      expect(retry.isError, JSON.stringify(retry.content)).toBe(false);
+      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+      expect({
+        sameThreadThere: (yield* Ref.get(child.launched)) === launchedId,
+        recordedThread: tasks.map((task) => task.remoteChild?.threadId),
+        owed: (yield* a.threads.listLinkedDelegationReservations).length,
+        stops: yield* Ref.get(child.stops),
+      }).toEqual({ sameThreadThere: true, recordedThread: [launchedId], owed: 0, stops: [] });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
