@@ -134,8 +134,11 @@ import { SupervisorStartFencedError } from "./SupervisorColdCandidate.ts";
 import {
   type LinkedDelegationParentStoppedError,
   type LinkedDelegationPendingError,
+  type LinkedDelegationAdmission,
   type LinkedDelegationReservation,
   listLinkedDelegationReservations,
+  noteLinkedDelegationLaunch,
+  readLinkedDelegationLaunch,
   readThreadAdmissionFence,
   releaseLinkedDelegation,
   reserveLinkedDelegation,
@@ -394,15 +397,15 @@ export interface OrchestratorV2Shape {
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadAdmissionFenceReadback, SqlError.SqlError>;
   /**
-   * Records that a parent owes a launch in a linked environment, in a write transaction ordered
-   * with fence sets and Stop. Refused while the parent is fenced, unless this launch was reserved
-   * first; refused once its exact parent run ended or a Stop reached it; and refused for a retry
-   * that differs from the command's unresolved reservation, which stays owed.
+   * Records that a parent owes a linked launch, ordered with fence sets and Stop. A task the
+   * command recorded answers instead. Refused when fenced (unless reserved first), when its exact
+   * run is no longer the current active unstopped run, or when it differs from a saved one.
    */
   readonly reserveLinkedDelegation: (
     reservation: LinkedDelegationReservation,
+    options?: { readonly recordedTaskId?: string | undefined },
   ) => Effect.Effect<
-    "reserved" | "existing",
+    LinkedDelegationAdmission,
     | ThreadAdmissionFencedError
     | LinkedDelegationParentStoppedError
     | LinkedDelegationPendingError
@@ -412,6 +415,15 @@ export interface OrchestratorV2Shape {
   readonly releaseLinkedDelegation: (
     reservation: LinkedDelegationReservation,
   ) => Effect.Effect<void, SqlError.SqlError>;
+  /** Records the thread this launch created there on its reservation, keeping the first answer. */
+  readonly noteLinkedDelegationLaunch: (
+    reservation: LinkedDelegationReservation,
+    threadId: string,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  /** The thread the reservation's launch created there: null if unknown, undefined once gone. */
+  readonly readLinkedDelegationLaunch: (
+    reservation: LinkedDelegationReservation,
+  ) => Effect.Effect<string | null | undefined, SqlError.SqlError>;
   readonly listLinkedDelegationReservations: Effect.Effect<
     ReadonlyArray<LinkedDelegationReservation>,
     SqlError.SqlError
@@ -14198,11 +14210,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     getThreadAdmissionFence: Effect.fn("OrchestratorV2.getThreadAdmissionFence")((threadId) =>
       sql.withTransaction(readThreadAdmissionFence(sql, threadId)),
     ),
-    reserveLinkedDelegation: Effect.fn("OrchestratorV2.reserveLinkedDelegation")((reservation) =>
-      sql.withTransaction(reserveLinkedDelegation(sql, reservation)),
+    reserveLinkedDelegation: Effect.fn("OrchestratorV2.reserveLinkedDelegation")(
+      (reservation, options) =>
+        sql.withTransaction(reserveLinkedDelegation(sql, reservation, options)),
     ),
     releaseLinkedDelegation: Effect.fn("OrchestratorV2.releaseLinkedDelegation")((reservation) =>
       releaseLinkedDelegation(sql, reservation),
+    ),
+    noteLinkedDelegationLaunch: Effect.fn("OrchestratorV2.noteLinkedDelegationLaunch")(
+      (reservation, threadId) => noteLinkedDelegationLaunch(sql, reservation, threadId),
+    ),
+    readLinkedDelegationLaunch: Effect.fn("OrchestratorV2.readLinkedDelegationLaunch")(
+      (reservation) => readLinkedDelegationLaunch(sql, reservation),
     ),
     listLinkedDelegationReservations: listLinkedDelegationReservations(sql),
     refuseCommandsIfAbsent: Effect.fn("OrchestratorV2.refuseCommandsIfAbsent")(function (input) {

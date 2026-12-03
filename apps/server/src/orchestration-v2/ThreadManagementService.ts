@@ -423,6 +423,8 @@ export interface ThreadManagementServiceShape {
   readonly getThreadAdmissionFence: Orchestrator.OrchestratorV2["Service"]["getThreadAdmissionFence"];
   readonly reserveLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["reserveLinkedDelegation"];
   readonly releaseLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["releaseLinkedDelegation"];
+  readonly noteLinkedDelegationLaunch: Orchestrator.OrchestratorV2["Service"]["noteLinkedDelegationLaunch"];
+  readonly readLinkedDelegationLaunch: Orchestrator.OrchestratorV2["Service"]["readLinkedDelegationLaunch"];
   readonly listLinkedDelegationReservations: Orchestrator.OrchestratorV2["Service"]["listLinkedDelegationReservations"];
   readonly refuseCommandsIfAbsent: Orchestrator.OrchestratorV2["Service"]["refuseCommandsIfAbsent"];
   /** Omit `projectId` to list every project's threads. Side chats are never listed. */
@@ -1536,6 +1538,8 @@ const make = Effect.gen(function* () {
     getThreadAdmissionFence: orchestrator.getThreadAdmissionFence,
     reserveLinkedDelegation: orchestrator.reserveLinkedDelegation,
     releaseLinkedDelegation: orchestrator.releaseLinkedDelegation,
+    noteLinkedDelegationLaunch: orchestrator.noteLinkedDelegationLaunch,
+    readLinkedDelegationLaunch: orchestrator.readLinkedDelegationLaunch,
     listLinkedDelegationReservations: orchestrator.listLinkedDelegationReservations,
     refuseCommandsIfAbsent: orchestrator.refuseCommandsIfAbsent,
     listProjectThreads,

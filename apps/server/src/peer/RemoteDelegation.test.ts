@@ -593,6 +593,8 @@ const makeLaptop = (
     readonly released?: Queue.Queue<string>;
     /** How many releases fail before they reach the database. */
     readonly failReleases?: Ref.Ref<number>;
+    /** Runs before each linked task is recorded here, after its launch there was accepted. */
+    readonly beforeRecord?: Effect.Effect<void>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -628,6 +630,11 @@ const makeLaptop = (
               ThreadManagement.ThreadManagementService,
               Effect.map(ThreadManagement.ThreadManagementService, (threads) => ({
                 ...threads,
+                dispatch: ((command: Parameters<typeof threads.dispatch>[0]) =>
+                  command.type === "delegated_task.remote.request" &&
+                  hooks.beforeRecord !== undefined
+                    ? Effect.andThen(hooks.beforeRecord, threads.dispatch(command))
+                    : threads.dispatch(command)) as typeof threads.dispatch,
                 releaseLinkedDelegation: (reservation: LinkedDelegationReservation) =>
                   Ref.modify(hooks.failReleases ?? Ref.makeUnsafe(0), (left) =>
                     left > 0 ? [true, left - 1] : [false, 0],
@@ -2744,4 +2751,368 @@ it.effect("a same-key retry through the same link takes over its owed launch", (
       }).toEqual({ sameThreadThere: true, recordedThread: [launchedId], owed: 0, stops: [] });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "a retry of a recorded task through the same link returns it without asking there again",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const child = yield* makeBoxThread;
+        const peer = yield* serveBox(child);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, peer, "full-access");
+        yield* seedParent(a);
+        const launchRequests = yield* Ref.make(0);
+        yield* Ref.set(
+          child.beforeAccept,
+          Ref.update(launchRequests, (count) => count + 1),
+        );
+        const first = yield* delegateToBox(a);
+        const retry = yield* delegateToBox(a);
+        expect(retry.taskId).toBe(first.taskId);
+        expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(
+          1,
+        );
+        expect(yield* Ref.get(launchRequests)).toBe(1);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a retry of a recorded task through a remade link returns it and launches nothing", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const child = yield* makeBoxThread;
+      const peer = yield* serveBox(child);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, peer, "full-access");
+      yield* seedParent(a);
+      const input = {
+        task: "Stay running.",
+        target: { environmentId: box.environmentId, projectId: boxProject },
+        clientRequestId: "recorded-retry-on-remade-link",
+      };
+      const first = yield* a.call("delegate_task", input);
+      expect(first.isError, JSON.stringify(first.content)).toBe(false);
+      const originalId = yield* Ref.get(child.launched);
+      expect(originalId).not.toBeNull();
+      expect(yield* a.threads.listLinkedDelegationReservations).toEqual([]);
+      expect(yield* a.links.unlink(box.environmentId)).toBe(true);
+      yield* linkTo(a.links, peer, "full-access");
+
+      const retry = yield* a.call("delegate_task", input);
+      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+      expect(tasks.map((task) => task.remoteChild?.threadId)).toEqual([originalId]);
+      expect({
+        retryRefused: retry.isError,
+        lastLaunch: yield* Ref.get(child.launched),
+        withdrawals: yield* Ref.get(child.withdrawals),
+        stops: yield* Ref.get(child.stops),
+        owed: (yield* a.threads.listLinkedDelegationReservations).length,
+      }).toMatchObject({ lastLaunch: originalId, withdrawals: 0, stops: [], owed: 0 });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([false, true])(
+  "a delayed launch is refused once a newer run is current, even while the old run stays active (%s)",
+  (oldRunStillActive) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const child = yield* makeBoxThread;
+        const peer = yield* serveBox(child);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const lookupRequested = yield* Deferred.make<void>();
+        const allowLookup = yield* Deferred.make<void>();
+        const a = yield* makeLaptop(database, offers, undefined, {
+          beforeRemoteProjectLookup: Deferred.succeed(lookupRequested, undefined).pipe(
+            Effect.andThen(Deferred.await(allowLookup)),
+          ),
+        });
+        yield* linkTo(a.links, peer, "full-access");
+        yield* seedParent(a);
+        const caller = yield* a
+          .call("delegate_task", {
+            task: "Run this under the caller's current turn.",
+            target: { environmentId: box.environmentId },
+            clientRequestId: "lookup-during-parent-change",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(lookupRequested);
+        if (!oldRunStillActive) yield* completeParent(a, "before-successor");
+        yield* seedSuccessorRun(a);
+        yield* Deferred.succeed(allowLookup, undefined);
+        const result = yield* Fiber.join(caller);
+        const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+        expect({
+          refused: result.isError,
+          launched: yield* Ref.get(child.launched),
+          taskRunIds: tasks.map((task) => task.runId),
+        }).toEqual({ refused: true, launched: null, taskRunIds: [] });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a recorded retry after a failed release starts no unowned child", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const child = yield* makeBoxThread;
+      const peer = yield* serveBox(child);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const released = yield* Queue.unbounded<string>();
+      const failReleases = yield* Ref.make(0);
+      const a = yield* makeLaptop(database, offers, undefined, { released, failReleases });
+      yield* linkTo(a.links, peer, "full-access");
+      yield* seedParent(a);
+      const input = {
+        task: "Stay running.",
+        target: { environmentId: box.environmentId, projectId: boxProject },
+        clientRequestId: "relinked-release-fails",
+      };
+      const first = yield* a.call("delegate_task", input);
+      expect(first.isError, JSON.stringify(first.content)).toBe(false);
+      const command = yield* Queue.take(released);
+      const originalId = yield* Ref.get(child.launched);
+      expect(originalId).not.toBeNull();
+      expect(yield* a.links.unlink(box.environmentId)).toBe(true);
+      yield* linkTo(a.links, peer, "full-access");
+      yield* Ref.set(failReleases, 1);
+
+      const retry = yield* a.call("delegate_task", input);
+      if ((yield* Ref.get(child.launched)) !== originalId) {
+        expect(yield* Queue.take(released)).toBe(command);
+      }
+      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+      expect(tasks.map((task) => task.remoteChild?.threadId)).toEqual([originalId]);
+      const lastLaunch = yield* Ref.get(child.launched);
+      const stops = yield* Ref.get(child.stops);
+      const withdrawals = yield* Ref.get(child.withdrawals);
+      expect({
+        originalTaskReturned:
+          retry.structuredContent === undefined
+            ? false
+            : (retry.structuredContent as { taskId: string }).taskId === tasks[0]?.id,
+        childUnownedAndUnstopped: lastLaunch !== originalId && stops.length === 0,
+        withdrawals,
+        outstandingReservations: (yield* a.threads.listLinkedDelegationReservations).length,
+      }).toMatchObject({ childUnownedAndUnstopped: false });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** Installs a newer running run on the parent, leaving the old one as it is. */
+const seedSuccessorRun = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
+  Effect.gen(function* () {
+    const projection = yield* laptopEnv.orchestrator.getThreadProjection(parentThreadId);
+    const oldRun = projection.runs.find((run) => run.id === parentRunId)!;
+    const oldRoot = projection.nodes.find((node) => node.id === parentRootNode)!;
+    const runId = RunId.make("run:laptop-parent:next");
+    const nodeId = NodeId.make("node:laptop-parent:next");
+    const now = yield* DateTime.now;
+    yield* laptopEnv.sink.write({
+      commandId: CommandId.make("command:seed-successor-run"),
+      events: [
+        {
+          id: EventId.make("event:seed-successor-node"),
+          type: "node.updated",
+          threadId: parentThreadId,
+          runId,
+          nodeId,
+          occurredAt: now,
+          payload: { ...oldRoot, id: nodeId, runId, rootNodeId: nodeId },
+        },
+        {
+          id: EventId.make("event:seed-successor-run"),
+          type: "run.updated",
+          threadId: parentThreadId,
+          runId,
+          nodeId,
+          occurredAt: now,
+          payload: {
+            ...oldRun,
+            id: runId,
+            rootNodeId: nodeId,
+            ordinal: oldRun.ordinal + 1,
+            status: "running",
+            startedAt: now,
+            requestedAt: now,
+            completedAt: null,
+          },
+        },
+      ],
+    });
+    return runId;
+  });
+
+it.effect("the newest of two active runs may still delegate there", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const child = yield* makeBoxThread;
+      const peer = yield* serveBox(child);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, peer, "full-access");
+      yield* seedParent(a);
+      const successor = yield* seedSuccessorRun(a);
+      const delegated = yield* delegateToBox(a);
+      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+      expect(tasks.map((task) => [task.id, task.runId])).toEqual([[delegated.taskId, successor]]);
+      expect(yield* Ref.get(child.launched)).toBe(delegated.remoteChild.threadId);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([false, true])(
+  "a recorded key retried with a different task is refused and launches nothing (remade link: %s)",
+  (remade) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const child = yield* makeBoxThread;
+        const peer = yield* serveBox(child);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, peer, "full-access");
+        yield* seedParent(a);
+        const launchRequests = yield* Ref.make(0);
+        yield* Ref.set(
+          child.beforeAccept,
+          Ref.update(launchRequests, (count) => count + 1),
+        );
+        const input = {
+          task: "Stay running.",
+          target: { environmentId: box.environmentId, projectId: boxProject },
+          clientRequestId: "recorded-then-changed",
+        };
+        const first = yield* a.call("delegate_task", input);
+        expect(first.isError, JSON.stringify(first.content)).toBe(false);
+        if (remade) {
+          expect(yield* a.links.unlink(box.environmentId)).toBe(true);
+          yield* linkTo(a.links, peer, "full-access");
+        }
+        const changed = yield* a.call("delegate_task", { ...input, task: "Do something else." });
+        const waited = yield* a.call("delegate_task", { ...input, mode: "wait" });
+        const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+        expect({
+          changedRefused: changed.isError,
+          waitedRefused: waited.isError,
+          launchRequests: yield* Ref.get(launchRequests),
+          tasks: tasks.length,
+          owed: (yield* a.threads.listLinkedDelegationReservations).length,
+          withdrawals: yield* Ref.get(child.withdrawals),
+          stops: yield* Ref.get(child.stops),
+        }).toEqual({
+          changedRefused: true,
+          waitedRefused: true,
+          launchRequests: 1,
+          tasks: 1,
+          owed: 0,
+          withdrawals: 0,
+          stops: [],
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "a retry racing the task's record sees the record or is refused, never a second child",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const child = yield* makeBoxThread;
+        const peer = yield* serveBox(child);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const recording = yield* Deferred.make<void>();
+        const allowRecord = yield* Deferred.make<void>();
+        const holds = yield* Ref.make(1);
+        const a = yield* makeLaptop(database, offers, undefined, {
+          // Holds only the first record, after its launch there was accepted.
+          beforeRecord: Ref.modify(holds, (left) => [left > 0, Math.max(0, left - 1)]).pipe(
+            Effect.flatMap((hold) =>
+              hold
+                ? Deferred.succeed(recording, undefined).pipe(
+                    Effect.andThen(Deferred.await(allowRecord)),
+                  )
+                : Effect.void,
+            ),
+          ),
+        });
+        yield* linkTo(a.links, peer, "full-access");
+        yield* seedParent(a);
+        const launchRequests = yield* Ref.make(0);
+        yield* Ref.set(
+          child.beforeAccept,
+          Ref.update(launchRequests, (count) => count + 1),
+        );
+        const input = {
+          task: "Stay running.",
+          target: { environmentId: box.environmentId, projectId: boxProject },
+          clientRequestId: "retry-races-record",
+        };
+        const first = yield* a.call("delegate_task", input).pipe(Effect.forkScoped);
+        yield* Deferred.await(recording);
+        const originalId = yield* Ref.get(child.launched);
+        expect(originalId).not.toBeNull();
+        expect(yield* a.links.unlink(box.environmentId)).toBe(true);
+        yield* linkTo(a.links, peer, "full-access");
+
+        // Before the record commits, the saved reservation answers: the retry is refused.
+        const early = yield* a.call("delegate_task", input);
+        expect(early.isError).toBe(true);
+        // While the record commits, the retry's check lands on one side of it.
+        const [racing] = yield* Effect.all(
+          [a.call("delegate_task", input), Deferred.succeed(allowRecord, undefined)],
+          { concurrency: "unbounded" },
+        );
+        const recorded = yield* Fiber.join(first);
+        expect(recorded.isError, JSON.stringify(recorded.content)).toBe(false);
+        const taskId = (recorded.structuredContent as { taskId: string }).taskId;
+        if (!racing.isError) {
+          expect((racing.structuredContent as { taskId: string }).taskId).toBe(taskId);
+        }
+        // After the record commits, the retry is answered by it.
+        const late = yield* a.call("delegate_task", input);
+        expect(late.isError, JSON.stringify(late.content)).toBe(false);
+        expect((late.structuredContent as { taskId: string }).taskId).toBe(taskId);
+
+        const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+        expect({
+          tasks: tasks.map((task) => [task.id, task.remoteChild?.threadId]),
+          launchRequests: yield* Ref.get(launchRequests),
+          lastLaunch: yield* Ref.get(child.launched),
+          withdrawals: yield* Ref.get(child.withdrawals),
+          stops: yield* Ref.get(child.stops),
+          owed: (yield* a.threads.listLinkedDelegationReservations).length,
+        }).toEqual({
+          tasks: [[taskId, originalId]],
+          launchRequests: 1,
+          lastLaunch: originalId,
+          withdrawals: 0,
+          stops: [],
+          owed: 0,
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
