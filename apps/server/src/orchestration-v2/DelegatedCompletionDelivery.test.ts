@@ -3037,6 +3037,110 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
     }),
   );
 
+  it.effect("keeps a late delegated result owed while its fenced parent waits to retire", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:fenced-retirement-parent");
+      const projectId = ProjectId.make("project:fenced-retirement-parent");
+      const runId = RunId.make("run:fenced-retirement-parent");
+      const rootNodeId = NodeId.make("node:fenced-retirement-parent-root");
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId,
+        runId,
+        rootNodeId,
+        taskId: NodeId.make("node:fenced-retirement-parent-settled"),
+        deliveryState: "delivered",
+        now,
+      });
+      yield* eventSink.write({
+        commandId: reconcileCommandId("fenced-retirement-parent"),
+        events: [
+          runEvent({
+            threadId,
+            runId,
+            ordinal: 1,
+            status: "cancelled",
+            now,
+            providerThreadId: parentProviderThreadId(threadId),
+            userMessageId: MessageId.make(`message:seed-user:${threadId}`),
+            delegatedCompletion: { disposition: "open", nextGeneration: 2, delivery: null },
+          }),
+        ],
+      });
+      const child = yield* seedRestartCancelledChild({
+        parentThreadId: threadId,
+        projectId,
+        parentRunId: runId,
+        rootNodeId,
+        name: "fenced-retirement-child",
+        completionWake: "settled_only",
+        continuationPending: false,
+        now,
+      });
+      const fence = { threadId, seat: "System Engineer", generation: 1, fenceId: "retire-fixture" };
+
+      // The parent's runs are settled, but it still owes its child's result.
+      for (const input of [
+        { ...fence, state: "retired" as const, requireSettled: true },
+        { ...fence, state: "drain_only" as const, requireSettled: true },
+      ]) {
+        const refused = yield* orchestrator.setThreadAdmissionFence(input).pipe(Effect.flip);
+        assert.equal(refused._tag, "ThreadAdmissionFenceRefusedError");
+        assert.equal(
+          refused._tag === "ThreadAdmissionFenceRefusedError" && refused.reason,
+          "unsettled",
+        );
+      }
+      const drained = yield* orchestrator.setThreadAdmissionFence({
+        ...fence,
+        state: "drain_only",
+      });
+      assert.equal(drained.activeRunCount, 0);
+      assert.equal(drained.outstandingTaskCount, 1);
+      const retire = yield* orchestrator
+        .setThreadAdmissionFence({ ...fence, state: "retired" })
+        .pipe(Effect.flip);
+      assert.equal(
+        retire._tag === "ThreadAdmissionFenceRefusedError" && retire.reason,
+        "unsettled",
+      );
+      const archive = yield* orchestrator
+        .dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("command:fenced-retirement-archive"),
+          threadId,
+        })
+        .pipe(Effect.flip);
+      assert.equal(archive._tag, "OrchestratorThreadAdmissionFencedError");
+
+      // Recovery under the fence neither delivers nor drops the result.
+      yield* orchestrator.recoverDelegatedTasks;
+      const held = yield* orchestrator.getThreadProjection(threadId);
+      assert.isNull(held.thread.archivedAt);
+      assert.notEqual(
+        held.subagents.find((row) => row.id === child.taskId)?.completionDelivery?.state,
+        "disposed",
+      );
+      assert.equal((yield* orchestrator.getThreadAdmissionFence(threadId)).outstandingTaskCount, 1);
+
+      // Lifting the drain fence delivers it to the parent as before.
+      yield* orchestrator.setThreadAdmissionFence({ ...fence, state: "cleared" });
+      yield* orchestrator.recoverDelegatedTasks;
+      const delivered = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        delivered.subagents.find((row) => row.id === child.taskId)?.completionDelivery?.state,
+        "claimed",
+      );
+      assert.deepEqual(
+        delivered.runs.find((row) => row.id === runId)?.delegatedCompletion?.delivery?.taskIds,
+        [child.taskId],
+      );
+    }),
+  );
+
   it.effect.each(["a background command", "a nested subagent"] as const)(
     "finalizes a child whose run ended before %s settled",
     (blocker) =>

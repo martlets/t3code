@@ -419,6 +419,16 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2Error
   >;
   readonly getThreadShell: Orchestrator.OrchestratorV2["Service"]["getThreadShell"];
+  readonly setThreadAdmissionFence: Orchestrator.OrchestratorV2["Service"]["setThreadAdmissionFence"];
+  readonly getThreadAdmissionFence: Orchestrator.OrchestratorV2["Service"]["getThreadAdmissionFence"];
+  readonly reserveLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["reserveLinkedDelegation"];
+  readonly readLinkedDelegationRecord: Orchestrator.OrchestratorV2["Service"]["readLinkedDelegationRecord"];
+  readonly dispatchLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["dispatchLinkedDelegation"];
+  readonly releaseLinkedDelegation: Orchestrator.OrchestratorV2["Service"]["releaseLinkedDelegation"];
+  readonly noteLinkedDelegationLaunch: Orchestrator.OrchestratorV2["Service"]["noteLinkedDelegationLaunch"];
+  readonly readLinkedDelegationLaunch: Orchestrator.OrchestratorV2["Service"]["readLinkedDelegationLaunch"];
+  readonly listLinkedDelegationReservations: Orchestrator.OrchestratorV2["Service"]["listLinkedDelegationReservations"];
+  readonly refuseCommandsIfAbsent: Orchestrator.OrchestratorV2["Service"]["refuseCommandsIfAbsent"];
   /** Omit `projectId` to list every project's threads. Side chats are never listed. */
   readonly listProjectThreads: (input: {
     readonly projectId?: ProjectId | undefined;
@@ -1526,6 +1536,16 @@ const make = Effect.gen(function* () {
     listOlderSettledThreads: orchestrator.listOlderSettledThreads,
     readShellSnapshot: orchestrator.readShellSnapshot,
     getThreadShell: orchestrator.getThreadShell,
+    setThreadAdmissionFence: orchestrator.setThreadAdmissionFence,
+    getThreadAdmissionFence: orchestrator.getThreadAdmissionFence,
+    reserveLinkedDelegation: orchestrator.reserveLinkedDelegation,
+    readLinkedDelegationRecord: orchestrator.readLinkedDelegationRecord,
+    dispatchLinkedDelegation: orchestrator.dispatchLinkedDelegation,
+    releaseLinkedDelegation: orchestrator.releaseLinkedDelegation,
+    noteLinkedDelegationLaunch: orchestrator.noteLinkedDelegationLaunch,
+    readLinkedDelegationLaunch: orchestrator.readLinkedDelegationLaunch,
+    listLinkedDelegationReservations: orchestrator.listLinkedDelegationReservations,
+    refuseCommandsIfAbsent: orchestrator.refuseCommandsIfAbsent,
     listProjectThreads,
     sendToThread,
     assertProviderInstanceEnabled,

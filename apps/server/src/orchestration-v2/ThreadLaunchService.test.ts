@@ -1989,6 +1989,7 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
         checkWorktreeBase: launches.checkWorktreeBase,
         retryPreparation: launches.retryPreparation,
         prepareRun: launches.prepareRun,
+        withdraw: launches.withdraw,
       }),
       Effect.flip,
     );
@@ -2387,4 +2388,125 @@ it.effect("replays an accepted send after the project disables the instance", ()
       assert.fail(`expected ThreadManagementProviderInstanceDisabledError, got ${fresh._tag}`);
     }
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerFiles)));
+});
+
+it.effect("a withdrawn launch never creates its thread, however late its request arrives", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const input = launchInput({
+      command: "command:launch:withdrawn-first",
+      thread: "thread:launch:withdrawn-first",
+      message: "Never start",
+    });
+    const withdrawn = yield* launches.withdraw({
+      commandId: input.commandId,
+      threadId: input.threadId,
+    });
+    assert.isFalse(withdrawn.launched);
+    const late = yield* launches.launch(input).pipe(Effect.flip);
+    assert.equal(late._tag, "ThreadLaunchError");
+    assert.isNull(yield* threads.getThreadShell(input.threadId));
+    assert.deepEqual(yield* threads.listProjectThreads({ projectId, includeSubagents: false }), []);
+    // Withdrawing again answers the same.
+    assert.isFalse(
+      (yield* launches.withdraw({ commandId: input.commandId, threadId: input.threadId })).launched,
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("withdrawing a launch that was taken reports its thread for a stop", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const input = launchInput({
+      command: "command:launch:taken-then-withdrawn",
+      thread: "thread:launch:taken-then-withdrawn",
+      message: "Already running",
+    });
+    const launched = yield* launches.launch(input);
+    assert.equal(launched.projection.runs.length, 1);
+    const withdrawn = yield* launches.withdraw({
+      commandId: input.commandId,
+      threadId: input.threadId,
+    });
+    assert.isTrue(withdrawn.launched);
+    // A retry of the launch still replays what it did.
+    const replayed = yield* launches.launch(input);
+    assert.equal(replayed.threadId, launched.threadId);
+    assert.equal(replayed.projection.runs.length, 1);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("a launch withdrawn after creating its thread never sends its first message", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const input = launchInput({
+      command: "command:launch:created-then-withdrawn",
+      thread: "thread:launch:created-then-withdrawn",
+      message: "Do not run",
+    });
+    // The launch got as far as creating its thread when the withdrawal arrived.
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: input.commandId,
+      threadId: input.threadId,
+      projectId,
+      title: input.title,
+      modelSelection,
+      runtimeMode: input.runtimeMode,
+      interactionMode: input.interactionMode,
+      branch: null,
+      worktreePath: null,
+      createdBy: input.createdBy,
+      creationSource: input.creationSource,
+    });
+    const withdrawn = yield* launches.withdraw({
+      commandId: input.commandId,
+      threadId: input.threadId,
+    });
+    assert.isTrue(withdrawn.launched);
+    const rest = yield* launches.launch(input).pipe(Effect.flip);
+    assert.equal(rest._tag, "ThreadLaunchError");
+    const projection = yield* threads.getThreadProjection(input.threadId);
+    assert.equal(projection.messages.length, 0);
+    assert.equal(projection.runs.length, 0);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("a launch racing its withdrawal either runs and is reported, or never runs", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    for (let round = 0; round < 8; round++) {
+      const input = launchInput({
+        command: `command:launch:race-withdraw-${round}`,
+        thread: `thread:launch:race-withdraw-${round}`,
+        message: `Race ${round}`,
+      });
+      const [launch, withdrawn] = yield* Effect.all(
+        [
+          launches.launch(input).pipe(Effect.exit),
+          launches.withdraw({ commandId: input.commandId, threadId: input.threadId }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const shell = yield* threads.getThreadShell(input.threadId);
+      if (withdrawn.launched) {
+        assert.isNotNull(shell);
+      } else {
+        assert.isTrue(Exit.isFailure(launch));
+        assert.isNull(shell);
+      }
+      if (shell !== null) {
+        const { runs } = yield* threads.getThreadProjection(input.threadId);
+        // A run exists only if the launch succeeded; the withdrawal then reported the thread.
+        assert.equal(runs.length, Exit.isSuccess(launch) ? 1 : 0);
+      }
+    }
+  }).pipe(Effect.provide(harness.layer));
 });

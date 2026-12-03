@@ -7,6 +7,7 @@ import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type ScheduledTask,
+  scheduledTaskWriteCondition,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -99,7 +100,7 @@ export function ThreadAutomationsPanel(props: {
     setBusyTaskId(task.id);
     const result = await setTaskEnabled({
       environmentId: props.environmentId,
-      input: { id: task.id, enabled },
+      input: { id: task.id, enabled, ...scheduledTaskWriteCondition(task) },
     });
     setBusyTaskId(null);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {

@@ -61,6 +61,17 @@ export const liveThreadShell = (
 
 export const liveThreadsLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
   getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
+  getThreadAdmissionFence: (threadId) => Effect.succeed(unfencedThread(threadId)),
+});
+
+/** A thread with no admission fence, as every thread is until a seat handover fences it. */
+export const unfencedThread = (threadId: ThreadId) => ({
+  threadId,
+  fence: null,
+  activeRunCount: 0,
+  pendingRequestCount: 0,
+  unsettledEffectCount: 0,
+  outstandingTaskCount: 0,
 });
 
 export const idleThreadProjection = (

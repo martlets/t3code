@@ -1993,7 +1993,7 @@ it.effect(
         const migrations = yield* sql<{
           head: number;
         }>`SELECT MAX(migration_id) AS head FROM effect_sql_migrations`;
-        assert.equal(migrations[0]!.head, 76);
+        assert.equal(migrations[0]!.head, 77);
       }),
     ),
 );

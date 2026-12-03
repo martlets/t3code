@@ -3583,6 +3583,8 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getWorkflowScript: "orchestration.getWorkflowScript",
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
+  setThreadAdmissionFence: "orchestration.setThreadAdmissionFence",
+  getThreadAdmissionFence: "orchestration.getThreadAdmissionFence",
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
@@ -3917,7 +3919,9 @@ export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<Orch
     commandType: Schema.String,
     message: Schema.String,
     detail: Schema.optional(Schema.String),
-    rejection: Schema.optional(Schema.Literals(["idle-precondition", "supervisor-start-fenced"])),
+    rejection: Schema.optional(
+      Schema.Literals(["idle-precondition", "supervisor-start-fenced", "thread-admission-fenced"]),
+    ),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
@@ -4010,6 +4014,106 @@ export class OrchestrationV2ForceStopThreadError extends Schema.TaggedError<Orch
     return this.reason === "superseded"
       ? "A new turn started, so nothing was force stopped."
       : "Failed to force stop the agent.";
+  }
+}
+
+/**
+ * A seat root's admission fence. `drain_only` refuses new runs, turn starts, queue resumes,
+ * completion offers and new work the root would own; queued turn effects wait for the clear.
+ * Its delegated children keep running. `retired` is the same refusal and never lifts.
+ */
+export const OrchestrationV2ThreadAdmissionFence = Schema.Struct({
+  threadId: ThreadId,
+  seat: TrimmedNonEmptyString,
+  generation: PositiveInt,
+  fenceId: TrimmedNonEmptyString,
+  state: Schema.Literals(["drain_only", "retired"]),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type OrchestrationV2ThreadAdmissionFence = typeof OrchestrationV2ThreadAdmissionFence.Type;
+
+export const OrchestrationV2SetThreadAdmissionFenceInput = Schema.Struct({
+  threadId: ThreadId,
+  seat: TrimmedNonEmptyString,
+  generation: PositiveInt,
+  fenceId: TrimmedNonEmptyString,
+  /**
+   * `cleared` durably cancels this exact thread, seat, generation and fence id, even if its set
+   * has not arrived, and lifts it if it is the installed `drain_only` fence. Another owner's fence
+   * stays. A `retired` fence never lifts.
+   */
+  state: Schema.Literals(["drain_only", "retired", "cleared"]),
+  /**
+   * Refuse a new fence while the thread has unsettled work: a running or queued run, a pending
+   * request, a held or in-flight provider turn effect, or a delegated task whose result it still
+   * owes. `retired` always requires this.
+   */
+  requireSettled: Schema.optionalKey(Schema.Boolean),
+});
+export type OrchestrationV2SetThreadAdmissionFenceInput =
+  typeof OrchestrationV2SetThreadAdmissionFenceInput.Type;
+
+export const OrchestrationV2GetThreadAdmissionFenceInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type OrchestrationV2GetThreadAdmissionFenceInput =
+  typeof OrchestrationV2GetThreadAdmissionFenceInput.Type;
+
+/** Read in T3's writer transaction, so it is ordered against every start on the thread. */
+export const OrchestrationV2ThreadAdmissionFenceReadback = Schema.Struct({
+  threadId: ThreadId,
+  fence: Schema.NullOr(OrchestrationV2ThreadAdmissionFence),
+  activeRunCount: NonNegativeInt,
+  pendingRequestCount: NonNegativeInt,
+  /** Provider turn starts, restarts, steers and continuations on this thread that are pending or running. */
+  unsettledEffectCount: NonNegativeInt,
+  /** App-owned delegated tasks of this thread that are running or whose result is not yet delivered. */
+  outstandingTaskCount: NonNegativeInt,
+  /**
+   * Present on a successful `cleared` set. The cancellation of this fence id is committed, so a
+   * set for it can never apply to this thread, even after a restart and even while `fence` shows
+   * another owner.
+   */
+  clearedFenceId: Schema.optionalKey(TrimmedNonEmptyString),
+  /**
+   * Present while a fence is installed. T3's writer refuses every change to this thread's saved
+   * model selection or provider in the same transaction as the fence check, with rejection
+   * `thread-admission-fenced`, and refuses a schedule save that would change the model of a wake
+   * bound to it or bind a wake to it.
+   */
+  modelSelectionPinned: Schema.optionalKey(Schema.Literal(true)),
+});
+export type OrchestrationV2ThreadAdmissionFenceReadback =
+  typeof OrchestrationV2ThreadAdmissionFenceReadback.Type;
+
+export class OrchestrationV2ThreadAdmissionFenceError extends Schema.TaggedError<OrchestrationV2ThreadAdmissionFenceError>()(
+  "OrchestrationV2ThreadAdmissionFenceError",
+  {
+    threadId: ThreadId,
+    /**
+     * `thread-missing`: no live thread. `conflict`: another owner holds it. `retired`: it never
+     * clears. `unsettled`: work is still owed (see the readback counts). `cleared`: this fence id
+     * was cancelled, so its late set cannot install. `in-flight`: a claimed provider turn effect
+     * may still reach the provider, so nothing was installed; retry once it settles.
+     */
+    reason: Schema.optional(
+      Schema.Literals([
+        "thread-missing",
+        "conflict",
+        "retired",
+        "unsettled",
+        "cleared",
+        "in-flight",
+      ]),
+    ),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return this.reason === undefined
+      ? "Failed to read or change the thread admission fence."
+      : `Thread admission fence refused: ${this.reason}.`;
   }
 }
 
@@ -4202,6 +4306,14 @@ export const OrchestrationV2RpcSchemas = {
   forceStopThread: {
     input: OrchestrationV2ForceStopThreadInput,
     output: OrchestrationV2ForceStopThreadResult,
+  },
+  setThreadAdmissionFence: {
+    input: OrchestrationV2SetThreadAdmissionFenceInput,
+    output: OrchestrationV2ThreadAdmissionFenceReadback,
+  },
+  getThreadAdmissionFence: {
+    input: OrchestrationV2GetThreadAdmissionFenceInput,
+    output: OrchestrationV2ThreadAdmissionFenceReadback,
   },
   getWorkflowScript: {
     input: OrchestrationV2GetWorkflowScriptInput,

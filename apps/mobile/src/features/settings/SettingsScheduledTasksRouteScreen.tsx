@@ -15,6 +15,7 @@ import {
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
   resolveEnvironmentMachineKind,
+  scheduledTaskWriteCondition,
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
@@ -759,7 +760,9 @@ function TaskForm({
       return;
     }
     const input: ScheduledTaskUpsertInput = {
-      ...(draft.task ? { id: draft.task.id, requireExisting: true } : {}),
+      ...(draft.task
+        ? { id: draft.task.id, requireExisting: true, ...scheduledTaskWriteCondition(draft.task) }
+        : {}),
       title: draft.title.trim(),
       prompt: draft.prompt.trim(),
       projectId: draft.projectId,
@@ -1312,7 +1315,10 @@ function EnvironmentTasks({
       action === "run"
         ? await runNow({ environmentId, input: { id: task.id } })
         : action === "toggle"
-          ? await setEnabled({ environmentId, input: { id: task.id, enabled: !task.enabled } })
+          ? await setEnabled({
+              environmentId,
+              input: { id: task.id, enabled: !task.enabled, ...scheduledTaskWriteCondition(task) },
+            })
           : await remove({ environmentId, input: { id: task.id } });
     failure(`Could not ${action === "toggle" ? "update" : action} task`, result);
   };

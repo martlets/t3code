@@ -48,6 +48,8 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { readThreadAdmissionFenceState } from "../orchestration-v2/ThreadAdmissionFence.ts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -204,6 +206,8 @@ interface ScheduledTaskRow {
   readonly last_run_status: string;
   readonly last_run_error: string | null;
   readonly run_count: number;
+  readonly revision: number;
+  readonly revision_required: number;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
 }
@@ -349,6 +353,8 @@ const decodeRow = Effect.fnUntraced(
       lastRunStatus: row.last_run_status,
       lastRunError: row.last_run_error,
       runCount: row.run_count,
+      revision: row.revision,
+      revisionRequired: row.revision_required === 1,
       ...(webhook === undefined ? {} : { webhook }),
     });
   },
@@ -458,6 +464,8 @@ export const layer = Layer.effect(
         last_run_status,
         last_run_error,
         run_count,
+        revision,
+        revision_required,
         webhook_token,
         webhook_secret
       FROM scheduled_tasks
@@ -495,6 +503,8 @@ export const layer = Layer.effect(
         last_run_status,
         last_run_error,
         run_count,
+        revision,
+        revision_required,
         webhook_token,
         webhook_secret
       FROM scheduled_tasks
@@ -542,6 +552,7 @@ export const layer = Layer.effect(
     const saveTask = (
       task: ScheduledTask,
       requireExisting: boolean,
+      guard: { readonly revision: number; readonly armed: boolean },
       webhook: {
         readonly token: string | null;
         readonly secret: string | null;
@@ -570,6 +581,8 @@ export const layer = Layer.effect(
           last_run_status,
           last_run_error,
           run_count,
+          revision,
+          revision_required,
           webhook_token,
           webhook_secret
         )
@@ -594,6 +607,8 @@ export const layer = Layer.effect(
           ${task.lastRunStatus},
           ${task.lastRunError},
           ${task.runCount},
+          ${guard.revision},
+          ${guard.armed ? 1 : 0},
           ${webhook.token},
           ${webhook.secret}
         WHERE ${requireExisting ? 0 : 1} = 1
@@ -622,7 +637,9 @@ export const layer = Layer.effect(
           webhook_secret = CASE
             WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
             ELSE scheduled_tasks.webhook_secret
-          END
+          END,
+          revision = excluded.revision,
+          revision_required = excluded.revision_required
         RETURNING task_id
       `.pipe(
         Effect.mapError((cause) =>
@@ -634,6 +651,126 @@ export const layer = Layer.effect(
             : taskError("Schedule task not found.", { taskId: task.id }),
         ),
       );
+
+    const refuse = (
+      taskId: ScheduledTaskId,
+      rejection: "revision-mismatch" | "revision-required" | "model-mismatch",
+      message: string,
+    ) => Effect.fail(new ScheduledTaskError({ message, taskId, rejection }));
+
+    // Every settings write takes a fresh value from one clock, in its own writer transaction, so
+    // a task id deleted and recreated never reuses a revision an older read carried.
+    const nextRevision = sql<{ readonly value: number }>`
+      UPDATE scheduled_task_revision_clock SET value = value + 1 WHERE id = 1 RETURNING value
+    `.pipe(
+      Effect.flatMap((rows) =>
+        rows[0] === undefined
+          ? Effect.fail(taskError("Schedule revision clock is missing."))
+          : Effect.succeed(rows[0].value),
+      ),
+    );
+
+    const readGuardRow = (id: ScheduledTaskId) =>
+      sql<{ readonly revision: number; readonly revision_required: number; readonly enabled: number }>`
+        SELECT revision, revision_required, enabled FROM scheduled_tasks WHERE task_id = ${id}
+      `.pipe(Effect.map((rows) => rows[0]));
+
+    // Runs in the writer transaction that saves. Returns whether the task is armed after the save.
+    // An armed task accepts only writes naming its current revision, so no client that read it
+    // earlier, and no request still in flight from before it was armed, can overwrite it.
+    const checkRevision = (
+      taskId: ScheduledTaskId,
+      stored: { readonly revision: number; readonly revision_required: number } | undefined,
+      input: { readonly expectedRevision?: number | undefined; readonly requireRevision?: boolean | undefined },
+    ) => {
+      const armed = stored?.revision_required === 1;
+      if (input.expectedRevision === undefined) {
+        if (armed || input.requireRevision !== undefined) {
+          return refuse(
+            taskId,
+            "revision-required",
+            "This schedule is managed by a seat handover and saves only changes made from its latest version. Nothing was saved; reload it and save again.",
+          );
+        }
+        return Effect.succeed(false);
+      }
+      if (stored === undefined || stored.revision !== input.expectedRevision) {
+        return refuse(
+          taskId,
+          "revision-mismatch",
+          "This schedule changed since it was read. Nothing was saved; reload it and retry.",
+        );
+      }
+      return Effect.succeed(input.requireRevision ?? armed);
+    };
+
+    // An armed wake carries its bound thread's saved model selection. Checked against the thread
+    // row in the same writer transaction, so a save built from an older model choice cannot land
+    // after the thread moved on, however late it arrives.
+    const refuseForeignModel = Effect.fn("ScheduledTaskService.refuseForeignModel")(function* (
+      task: ScheduledTask,
+    ) {
+      const rows =
+        task.threadId === null
+          ? []
+          : yield* sql<{ readonly model_selection_json: string | null }>`
+              SELECT json_extract(payload_json, '$.modelSelection') AS model_selection_json
+              FROM orchestration_v2_projection_threads
+              WHERE thread_id = ${task.threadId} AND deleted_at IS NULL
+            `;
+      const saved = rows[0]?.model_selection_json;
+      const selection =
+        saved == null ? Option.none() : yield* decodeModelSelectionJson(saved).pipe(Effect.option);
+      if (Option.isSome(selection) && modelSelectionsEqual(selection.value, task.modelSelection)) {
+        return;
+      }
+      return yield* refuse(
+        task.id,
+        "model-mismatch",
+        "This managed wake must carry its bound thread's saved model selection. Nothing was saved; reload the thread and the schedule and retry.",
+      );
+    });
+
+    // A seat root fenced for handover keeps the model its wake had when the fence went on, so
+    // the runner can move the wake to the successor without losing a change made meanwhile. A
+    // save that would change that wake's model, or bind a wake to the fenced root, is refused
+    // and can be retried once the wake follows the successor. Other edits still save.
+    const refuseFencedWakeSelection = Effect.fn("ScheduledTaskService.refuseFencedWakeSelection")(
+      function* (task: ScheduledTask) {
+        if (task.threadId === null) return;
+        if ((yield* readThreadAdmissionFenceState(sql, task.threadId)) === undefined) return;
+        const stored = yield* sql<{
+          readonly thread_id: string | null;
+          readonly model_selection_json: string;
+        }>`
+          SELECT thread_id, model_selection_json
+          FROM scheduled_tasks
+          WHERE task_id = ${task.id}
+        `;
+        const row = stored[0];
+        if (row !== undefined && row.thread_id === task.threadId) {
+          const selection = yield* decodeModelSelectionJson(row.model_selection_json).pipe(
+            Effect.option,
+          );
+          if (
+            Option.isSome(selection) &&
+            modelSelectionsEqual(selection.value, task.modelSelection)
+          ) {
+            return;
+          }
+        }
+        yield* Effect.logWarning("Refused a schedule save on a wake fenced for handover", {
+          taskId: task.id,
+          threadId: task.threadId,
+        });
+        return yield* new ScheduledTaskError({
+          message:
+            "This wake's seat thread is fenced for handover, so its model cannot change and no wake can be bound to it. Retry after the wake moves to the successor.",
+          taskId: task.id,
+          rejection: "thread-admission-fenced",
+        });
+      },
+    );
 
     const deleteRow = (id: ScheduledTaskId) =>
       sql
@@ -1220,7 +1357,25 @@ export const layer = Layer.effect(
         lastRunError: existingTask?.lastRunError ?? null,
         runCount: existingTask?.runCount ?? 0,
       };
-      yield* saveTask(task, input.requireExisting === true, webhook);
+      // One writer transaction, so a handover fence on the bound thread cannot land between the
+      // check and the save.
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const armed = yield* checkRevision(id, yield* readGuardRow(id), input);
+            yield* refuseFencedWakeSelection(task);
+            if (armed) yield* refuseForeignModel(task);
+            const revision = yield* nextRevision;
+            yield* saveTask(task, input.requireExisting === true, { revision, armed }, webhook);
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            isScheduledTaskError(cause)
+              ? cause
+              : taskError("Could not save schedule task.", { taskId: task.id, cause }),
+          ),
+        );
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
     });
@@ -1228,31 +1383,49 @@ export const layer = Layer.effect(
     const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = Effect.fn(
       "ScheduledTaskService.setEnabled",
     )(function* (input) {
-      const existing = yield* loadTask(input.id);
-      if (existing.enabled === input.enabled) return { task: existing };
+      const existing = yield* findTask(input.id);
+      if (existing === null) {
+        return yield* input.expectedRevision === undefined
+          ? taskError("Schedule task not found.", { taskId: input.id })
+          : refuse(input.id, "revision-mismatch", "This schedule no longer exists. Nothing was saved.");
+      }
       const now = yield* localNow;
       const next = nextRunAt({ enabled: input.enabled, schedule: existing.schedule }, now);
-      // RETURNING so a task deleted between the load and this UPDATE is a
-      // visible not-found error, not a false success.
-      const updated = yield* sql<{ task_id: string }>`
-          UPDATE scheduled_tasks
-          SET enabled = ${input.enabled ? 1 : 0},
-              next_run_at = ${next},
-              updated_at = ${iso(now)}
-          WHERE task_id = ${input.id}
-          RETURNING task_id
-        `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not update schedule task.", { taskId: input.id, cause }),
-        ),
-      );
-      if (updated.length === 0) {
-        return yield* taskError("Schedule task not found.", { taskId: input.id });
-      }
+      // An accepted conditional toggle moves the revision even when enabled is unchanged: that is
+      // how a caller retires a write of its own whose answer was lost, without changing the task.
+      const written = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const stored = yield* readGuardRow(input.id);
+            if (stored === undefined && input.expectedRevision === undefined) {
+              return yield* taskError("Schedule task not found.", { taskId: input.id });
+            }
+            const armed = yield* checkRevision(input.id, stored, input);
+            const changed = stored !== undefined && (stored.enabled === 1) !== input.enabled;
+            if (!changed && input.expectedRevision === undefined) return false;
+            const revision = yield* nextRevision;
+            yield* sql`
+              UPDATE scheduled_tasks
+              SET enabled = ${input.enabled ? 1 : 0},
+                  next_run_at = CASE WHEN ${changed ? 1 : 0} = 1 THEN ${next} ELSE next_run_at END,
+                  updated_at = ${iso(now)},
+                  revision = ${revision},
+                  revision_required = ${armed ? 1 : 0}
+              WHERE task_id = ${input.id}
+            `;
+            return true;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            isScheduledTaskError(cause)
+              ? cause
+              : taskError("Could not update schedule task.", { taskId: input.id, cause }),
+          ),
+        );
+      if (!written) return { task: existing };
       yield* notifyChanged;
-      return {
-        task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
-      };
+      return { task: yield* loadTask(input.id) };
     });
 
     const forgetWebhookTask = (id: ScheduledTaskId) =>
@@ -1326,11 +1499,21 @@ export const layer = Layer.effect(
       "ScheduledTaskService.moveThreadTasks",
     )(function* (input) {
       if (input.threadIds.length === 0) return;
-      const moved = yield* sql<{ task_id: ScheduledTaskId }>`
-        UPDATE scheduled_tasks SET project_id = ${input.projectId}
-        WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
-        RETURNING task_id
-      `.pipe(
+      // A move is a settings change: it takes a fresh revision, so a conditional save built from a
+      // read before the move cannot put the task back in its old project.
+      const moved = yield* sql
+        .withTransaction(
+          nextRevision.pipe(
+            Effect.flatMap(
+              (revision) => sql<{ task_id: ScheduledTaskId }>`
+                UPDATE scheduled_tasks SET project_id = ${input.projectId}, revision = ${revision}
+                WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
+                RETURNING task_id
+              `,
+            ),
+          ),
+        )
+        .pipe(
         Effect.mapError((cause) =>
           taskError("Could not move the thread's schedule tasks.", { cause }),
         ),

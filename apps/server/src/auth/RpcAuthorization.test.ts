@@ -14,6 +14,7 @@ import {
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
+  ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -128,6 +129,65 @@ describe("RPC scope middleware", () => {
         _tag: "EnvironmentAuthorizationError",
         requiredPermission: missing,
       });
+      expect(handled).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+});
+
+describe("thread admission fence authorization", () => {
+  const tested = [
+    ORCHESTRATION_V2_WS_METHODS.setThreadAdmissionFence,
+    ORCHESTRATION_V2_WS_METHODS.getThreadAdmissionFence,
+  ] as const;
+  const group = WsRpcGroup.omit(
+    ...[...WsRpcGroup.requests.keys()].filter(
+      (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+        !(tested as ReadonlyArray<string>).includes(tag),
+    ),
+  );
+  const threadId = ThreadId.make("engineer:auth-fence");
+  const readback = {
+    threadId,
+    fence: null,
+    activeRunCount: 0,
+    pendingRequestCount: 0,
+    unsettledEffectCount: 0,
+    outstandingTaskCount: 0,
+  };
+
+  it.effect("refuses a set or a cancellation without operate scope before its handler runs", () =>
+    Effect.gen(function* () {
+      const handled: Array<string> = [];
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.setThreadAdmissionFence, (input) =>
+              Effect.sync(() => handled.push(input.state)).pipe(Effect.as(readback)),
+            ),
+            group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.getThreadAdmissionFence, () =>
+              Effect.succeed(readback),
+            ),
+            RpcAuthorization.layer([AuthOrchestrationReadScope]),
+          ),
+        ),
+      );
+      expect(
+        yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadAdmissionFence]({ threadId }),
+      ).toEqual(readback);
+      for (const state of ["drain_only", "cleared"] as const) {
+        expect(
+          yield* client[ORCHESTRATION_V2_WS_METHODS.setThreadAdmissionFence]({
+            threadId,
+            seat: "System Engineer",
+            generation: 15,
+            fenceId: "engineer-fence:epoch15:a",
+            state,
+          }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthOrchestrationOperateScope,
+        });
+      }
       expect(handled).toEqual([]);
     }).pipe(Effect.scoped),
   );

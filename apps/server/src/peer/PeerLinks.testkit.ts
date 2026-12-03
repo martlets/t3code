@@ -8,11 +8,14 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
@@ -58,6 +61,16 @@ export const descriptorOf = (
  * socket. The descriptor can be swapped, as when its address comes to answer
  * as another environment, and every bearer it receives is recorded.
  */
+const decodeToolCall = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      id: Schema.optional(Schema.Unknown),
+      method: Schema.optional(Schema.String),
+      params: Schema.optional(Schema.Struct({ name: Schema.optional(Schema.String) })),
+    }),
+  ),
+);
+
 export const servePeer = <E, R>(
   initial: ExecutionEnvironmentDescriptor,
   tools: Layer.Layer<never, E, R>,
@@ -66,6 +79,8 @@ export const servePeer = <E, R>(
     const descriptor = yield* Ref.make(initial);
     const bearers = yield* Ref.make<ReadonlyArray<string>>([]);
     const probes = yield* Ref.make(0);
+    const absentTools = yield* Ref.make<ReadonlySet<string>>(new Set());
+    const absentCalls = yield* Queue.unbounded<string>();
     const layerEnvironment = Layer.succeed(ServerEnvironment.ServerEnvironment, {
       getEnvironmentId: Ref.get(descriptor).pipe(Effect.map((current) => current.environmentId)),
       getDescriptor: Ref.get(descriptor),
@@ -90,6 +105,24 @@ export const servePeer = <E, R>(
           const authorization = request.headers.authorization;
           if (authorization !== undefined) {
             yield* Ref.update(bearers, (seen) => [...seen, authorization]);
+          }
+          // An older peer without a tool answers a call to it as its MCP server answers any
+          // unknown tool. The body is read once and kept, so the server still reads it after.
+          const absent = yield* Ref.get(absentTools);
+          if (absent.size > 0 && request.method === "POST" && request.url.startsWith("/mcp")) {
+            const call = yield* request.text.pipe(
+              Effect.flatMap(decodeToolCall),
+              Effect.orElseSucceed(() => undefined),
+            );
+            const name = call?.params?.name;
+            if (call?.method === "tools/call" && name !== undefined && absent.has(name)) {
+              yield* Queue.offer(absentCalls, name);
+              return HttpServerResponse.jsonUnsafe({
+                jsonrpc: "2.0",
+                id: call.id,
+                error: { code: -32602, message: `Tool '${name}' not found` },
+              });
+            }
           }
           return yield* httpEffect;
         }),
@@ -135,6 +168,10 @@ export const servePeer = <E, R>(
       bearers,
       /** How often its descriptor was asked for, as a probe of whether it answers. */
       probes,
+      /** Tools it answers as an older version without them would. */
+      absentTools,
+      /** Each call to one of those tools, once answered. */
+      absentCalls,
       /** The sessions linking created there, which its Connections lists. */
       linkedSessions: auth
         .listSessions()

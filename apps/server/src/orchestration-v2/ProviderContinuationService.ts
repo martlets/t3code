@@ -1,4 +1,5 @@
 import { CommandId, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -41,6 +42,20 @@ function currentDelegatedCompletionDelivery(
   }
   return delivery;
 }
+
+// A fenced seat root accepts no turns until its handover ends. The completion stays undelivered
+// on the parent run and in each child's own thread, so retry slowly instead of spinning.
+const FENCED_COMPLETION_RETRY_MS = 60_000;
+
+const isThreadAdmissionFenced = (cause: Cause.Cause<unknown>): boolean =>
+  cause.reasons.some(
+    (reason) =>
+      Cause.isFailReason(reason) &&
+      typeof reason.error === "object" &&
+      reason.error !== null &&
+      "_tag" in reason.error &&
+      reason.error._tag === "OrchestratorThreadAdmissionFencedError",
+  );
 
 function delegatedCompletionRetryKey(
   request: ProviderContinuationRequests.ProviderContinuationRequest,
@@ -241,15 +256,25 @@ export const layer = Layer.effectDiscard(
         dispatchContinuation(request).pipe(
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
-              yield* Effect.logWarning("orchestration-v2.provider-continuation.dispatch-failed", {
-                threadId: request.threadId,
-                providerThreadId: request.providerThreadId,
-                cause,
-              });
+              const fenced = isThreadAdmissionFenced(cause);
+              if (fenced) {
+                yield* Effect.logInfo("orchestration-v2.provider-continuation.thread-fenced", {
+                  threadId: request.threadId,
+                  providerThreadId: request.providerThreadId,
+                });
+              } else {
+                yield* Effect.logWarning("orchestration-v2.provider-continuation.dispatch-failed", {
+                  threadId: request.threadId,
+                  providerThreadId: request.providerThreadId,
+                  cause,
+                });
+              }
               if (request.delegatedCompletion !== undefined) {
                 const completion = request.delegatedCompletion;
                 const retryKey = delegatedCompletionRetryKey(request, completion);
-                const retryDelay = yield* nextRetryDelay(retryKey);
+                const retryDelay = fenced
+                  ? FENCED_COMPLETION_RETRY_MS
+                  : yield* nextRetryDelay(retryKey);
                 yield* Effect.gen(function* () {
                   yield* Effect.sleep(`${retryDelay} millis`);
                   const projection = yield* threads.getThreadRecords(

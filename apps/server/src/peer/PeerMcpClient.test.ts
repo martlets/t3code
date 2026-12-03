@@ -6,6 +6,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
@@ -145,6 +146,7 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
                   },
                   url: "https://peer.example",
                   token: "fixture",
+                  generation: "fixture",
                 }),
               recordOutcome: () => Effect.void,
             }),
@@ -174,4 +176,42 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
       "renewed",
     ]);
   }).pipe(Effect.scoped),
+);
+
+it.effect("refuses a call pinned to a link made again since, before sending it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const handlers = McpToolAccess.toLayer(toolkit, {
+        probe: McpToolAccess.reads(() => Effect.succeed({ modes: "reached" })),
+        hold: McpToolAccess.reads(() => Effect.succeed({ modes: "reached" })),
+      });
+      const box = descriptorOf("environment-box", "Box");
+      const b = yield* servePeer(box, McpHttpServer.toolkitRegistration(toolkit, handlers));
+      const context = yield* Layer.build(
+        layerLinkingEnvironment(descriptorOf("environment-a", "A")),
+      );
+      const links = Context.get(context, PeerLinks.PeerLinks);
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      yield* linkTo(links, b);
+      const first = yield* links.generation(box.environmentId);
+      const call = (linkGeneration: string | undefined) =>
+        client.call({
+          environmentId: box.environmentId,
+          tool: "probe",
+          arguments: {},
+          limits: { runtimeMode: "full-access", interactionMode: "default" },
+          success: Result,
+          linkGeneration,
+        });
+      expect(yield* call(first.pipe(Option.getOrUndefined))).toEqual({ modes: "reached" });
+      yield* linkTo(links, b);
+      const second = yield* links.generation(box.environmentId);
+      expect(second).not.toEqual(first);
+      const before = (yield* Ref.get(b.bearers)).length;
+      const refused = yield* call(first.pipe(Option.getOrUndefined)).pipe(Effect.flip);
+      expect(refused.code).toBe("capability_denied");
+      expect((yield* Ref.get(b.bearers)).length, "nothing sent through the new link").toBe(before);
+      expect(yield* call(second.pipe(Option.getOrUndefined))).toEqual({ modes: "reached" });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

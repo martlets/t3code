@@ -21,12 +21,15 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import type * as Tool from "effect/ai/Tool";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
+import { fencedForHandover } from "../mcp/threadAccess.ts";
 import {
   resolveInteractionMode,
   resolveRuntimeMode,
@@ -37,6 +40,11 @@ import {
   codexSolHighSelection,
 } from "../orchestration-v2/CodexSelectionPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import {
+  type LinkedDelegationRecordedTask,
+  type LinkedDelegationReservation,
+  sameLinkedDelegation,
+} from "../orchestration-v2/ThreadAdmissionFence.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -116,6 +124,20 @@ const isFinal = (error: OrchestratorMcpFailure) =>
   error.code === "capability_denied" ||
   error.code === "thread_not_found" ||
   error.code === "run_not_found";
+
+const isMcpFailure = Schema.is(OrchestratorMcpFailure);
+/**
+ * A call that failed this way may still have been taken there: the route dropped, or the
+ * answer did not arrive. Any other code is the other side's or this side's own refusal.
+ */
+const mayHaveLaunched = (error: unknown) =>
+  !isMcpFailure(error) || error.code === "orchestration_error";
+
+const LaunchParameters = Schema.fromJsonString(
+  ProjectToolkit.tools.t3_thread_launch.parametersSchema,
+);
+const encodeLaunch = Schema.encodeEffect(LaunchParameters);
+const decodeLaunch = Schema.decodeEffect(LaunchParameters);
 
 const make = Effect.gen(function* () {
   const followRetry = yield* FollowRetrySchedule;
@@ -262,22 +284,89 @@ const make = Effect.gen(function* () {
         input.interactionMode === undefined || input.interactionMode === "inherit"
           ? undefined
           : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
-      const projectId = yield* resolveRemoteProject(
-        scope,
-        target.environmentId,
-        parent.thread.projectId,
-        target.projectId,
-      );
       // One key for the launch there and the record here, so a retry finds both.
       // Both are scoped to the provider session, as every key a caller passes is:
       // the forwarder scopes the launch's, and the record's names it.
       const key = input.clientRequestId ?? (yield* crypto.randomUUIDv4().pipe(Effect.orDie));
       const task = taskPrompt(input);
-      const launched = yield* forwarding.call(
-        scope,
-        ProjectToolkit.tools.t3_thread_launch,
-        target.environmentId,
-        {
+      const commandId = CommandId.make(
+        `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(key)}`,
+      );
+      // The task a recorded launch of this command owns here, named by the command alone.
+      const recordedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+      const completionWake = input.mode === "wait" ? "settled_only" : "always";
+      // Another call with this key may already own its reservation, and then keeps it.
+      const owns = !launching.has(commandId);
+      launching.add(commandId);
+      return yield* Effect.gen(function* () {
+        // A refused retry sends nothing; a reservation already saved for this command stays owed and
+        // is resolved through its own link, unless another call here still owns it.
+        const resolveSaved = (saved: LinkedDelegationReservation | undefined) =>
+          Effect.suspend(() => {
+            if (saved === undefined || !owns) return Effect.void;
+            pending.set(saved.commandId, saved);
+            return resolveReservation(saved).pipe(Effect.forkIn(followers), Effect.asVoid);
+          });
+        // A task this command already recorded answers a retry, through any link, and nothing is
+        // sent. A saved reservation it still has is resolved on its own: the task is proof only for
+        // the thread its own launch created, and recovery checks that. The request is matched on
+        // what it asked for, not on a wake a timed-out wait has changed since.
+        const answerRecorded = Effect.fn("RemoteDelegation.answerRecorded")(function* (
+          recorded: LinkedDelegationRecordedTask,
+          saved: LinkedDelegationReservation | undefined,
+        ) {
+          yield* resolveSaved(saved);
+          if (
+            recorded.environmentId !== target.environmentId ||
+            recorded.prompt !== task ||
+            recorded.title !== (input.title ?? null) ||
+            (recorded.requestedCompletionWake ?? "always") !== completionWake
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "This clientRequestId already recorded a different delegated task. Pass a new clientRequestId.",
+            });
+          }
+          if (!isTerminal(recorded.status) && !following.has(recordedTaskId)) {
+            yield* followOne(scope.thread.threadId, recordedTaskId).pipe(Effect.forkIn(followers));
+          }
+          return { taskId: recordedTaskId };
+        });
+        // Read before anything is asked there, so a recorded retry needs neither the project lookup
+        // nor the link. A new start is checked again in the reservation's own transaction.
+        const record = yield* threads
+          .readLinkedDelegationRecord({
+            commandId,
+            parentThreadId: scope.thread.threadId,
+            taskId: recordedTaskId,
+          })
+          .pipe(
+            Effect.catchTags({
+              SqlError: (cause) =>
+                Effect.logWarning("remote-delegation.read-record-failed", {
+                  parentThreadId: scope.thread.threadId,
+                  cause,
+                }).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: "Unable to read the delegated task.",
+                      }),
+                    ),
+                  ),
+                ),
+            }),
+          );
+        if (record !== undefined) return yield* answerRecorded(record.task, record.saved);
+        const projectId = yield* resolveRemoteProject(
+          scope,
+          target.environmentId,
+          parent.thread.projectId,
+          target.projectId,
+        );
+        const launch: Tool.Parameters<typeof ProjectToolkit.tools.t3_thread_launch> = {
           projectId,
           title: input.title ?? parent.thread.title,
           modelSelection,
@@ -291,84 +380,353 @@ const make = Effect.gen(function* () {
             threadId: parent.thread.id,
             title: parent.thread.title,
           },
-        },
-      );
-      const link = yield* links.get(target.environmentId).pipe(
-        Effect.map(Option.getOrUndefined),
-        Effect.orElseSucceed(() => undefined),
-      );
-      const commandId = CommandId.make(
-        `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(key)}`,
-      );
-      const remoteChild: OrchestrationV2RemoteTaskChild = {
-        environmentId: target.environmentId,
-        threadId: launched.threadId,
-        label: link?.label ?? target.environmentId,
-        ...(launched.runId === null ? {} : { runId: launched.runId }),
-      };
-      const recorded = yield* threads
-        .dispatch({
-          type: "delegated_task.remote.request",
+        };
+        // The launch goes only through this link: linking again starts another session there, and
+        // only this one's can find the launch again by its key.
+        const linkGeneration = yield* links.generation(target.environmentId).pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (linkGeneration === undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `This environment is not linked to ${target.environmentId}. t3_environment_links lists the linked ones.`,
+          });
+        }
+        const pinned = { linkGeneration };
+        const reservation: LinkedDelegationReservation = {
           commandId,
           parentThreadId: scope.thread.threadId,
           parentRunId: parentRun.id,
-          parentNodeId,
-          task,
-          ...(input.title === undefined ? {} : { title: input.title }),
-          // The driver runs there; this side only labels the task with it.
-          driver: ProviderDriverKind.make("remote"),
-          modelSelection: launched.modelSelection,
-          remoteChild,
-          completionWake: input.mode === "wait" ? "settled_only" : "always",
-        })
-        .pipe(
-          // The cause goes to the log; the caller learns only that recording failed.
-          Effect.tapError((cause) =>
-            Effect.logWarning("remote-delegation.record-failed", {
-              parentThreadId: scope.thread.threadId,
-              cause,
-            }),
-          ),
-          Effect.mapError(
-            () =>
-              new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: "Unable to record the delegated task.",
+          environmentId: target.environmentId,
+          linkGeneration,
+          requestNamespace: scope.requestNamespace,
+          launchJson: yield* encodeLaunch(launch).pipe(Effect.orDie),
+        };
+        // Track the call before reserving so Stop can find it even while the commit is returning.
+        // The parent owes the reservation until a local task owns the launch, or it is settled there.
+        const admitting: Admitting = { reservation, stopped: false };
+        admittingCalls.add(admitting);
+        return yield* Effect.gen(function* () {
+          const admission = yield* threads
+            .reserveLinkedDelegation(reservation, { recordedTaskId })
+            .pipe(
+              Effect.catchTags({
+                ThreadAdmissionFencedError: () => Effect.fail(fencedForHandover()),
+                LinkedDelegationParentStoppedError: () =>
+                  resolveSaved(pending.get(commandId)).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "parent_not_active",
+                          message:
+                            "This run was stopped or has ended, so it cannot start delegated tasks.",
+                        }),
+                      ),
+                    ),
+                  ),
+                LinkedDelegationPendingError: (saved) =>
+                  resolveSaved({
+                    commandId: saved.commandId,
+                    parentThreadId: saved.parentThreadId as ThreadId,
+                    parentRunId: saved.parentRunId as RunId,
+                    environmentId: saved.environmentId,
+                    linkGeneration: saved.linkGeneration,
+                    requestNamespace: saved.requestNamespace,
+                    launchJson: saved.launchJson,
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "invalid_request",
+                          message:
+                            "An earlier launch with this clientRequestId is still unresolved through another link or run. It is being withdrawn there; retry later or pass a new clientRequestId.",
+                        }),
+                      ),
+                    ),
+                  ),
+                SqlError: (cause) =>
+                  Effect.logWarning("remote-delegation.reserve-failed", {
+                    parentThreadId: scope.thread.threadId,
+                    cause,
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "orchestration_error",
+                          message: "Unable to record the delegated task.",
+                        }),
+                      ),
+                    ),
+                  ),
               }),
-          ),
-          // Nothing here follows a thread the task was never recorded for, so stop it there.
-          // A crash between the launch and this record still leaves it running there
-          // until a retry with the same clientRequestId records it.
-          Effect.tapError(() =>
-            stopThere(followScope(scope.thread, remoteChild), remoteChild, "stop").pipe(
-              Effect.ignoreCause({ log: true }),
-            ),
-          ),
-        );
-      const taskEvent = recorded.storedEvents.find(
-        (stored) => stored.event.type === "subagent.updated",
-      );
-      const taskId =
-        taskEvent?.event.type === "subagent.updated"
-          ? taskEvent.event.payload.id
-          : // A replayed request recorded the task the first time.
-            yield* threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
-              Effect.map(
-                ({ subagents }) =>
-                  subagents.find((task) => task.remoteChild?.threadId === launched.threadId)?.id,
+            );
+          // Recorded by a call that finished after the read above.
+          if (admission.status === "recorded") {
+            return yield* answerRecorded(admission.task, admission.saved);
+          }
+          const reserved = admission.status;
+          pending.set(commandId, reservation);
+          const resolveLater = resolveReservation(reservation).pipe(
+            Effect.forkIn(followers),
+            Effect.asVoid,
+          );
+          // A reservation left behind would keep the parent owing; resolving it again clears it.
+          const release = releaseReservation(reservation).pipe(
+            Effect.catchCause(() => resolveLater),
+          );
+          return yield* Effect.gen(function* () {
+            const stopped = new OrchestratorMcpFailure({
+              code: "parent_not_active",
+              message: "This run was stopped or has ended, so it cannot start delegated tasks.",
+            });
+            const dispatchRequest: NonNullable<PeerForwarding.CallOptions["dispatchRequest"]> = (
+              send,
+            ) =>
+              threads
+                .dispatchLinkedDelegation(reservation, () => {
+                  if (admitting.stopped) return false;
+                  send();
+                  return true;
+                })
+                .pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logWarning("remote-delegation.check-send-failed", {
+                      parentThreadId: scope.thread.threadId,
+                      cause,
+                    }),
+                  ),
+                  Effect.mapError(
+                    () =>
+                      new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: "Unable to confirm the delegated task can start.",
+                      }),
+                  ),
+                  Effect.flatMap((sent) => (sent ? Effect.void : Effect.fail(stopped))),
+                );
+            const launched = yield* forwarding
+              .call(scope, ProjectToolkit.tools.t3_thread_launch, target.environmentId, launch, {
+                ...pinned,
+                dispatchRequest,
+              })
+              .pipe(
+                // A retry of a saved reservation may follow a launch that was accepted there, so
+                // only a withdrawal there settles it.
+                Effect.tapError((error) =>
+                  error === stopped || mayHaveLaunched(error) || reserved === "existing"
+                    ? resolveLater
+                    : release,
+                ),
+              );
+            // The first thread this launch named is the evidence of what it owns; until a task here
+            // records it, recovery withdraws rather than trusting any task.
+            yield* threads.noteLinkedDelegationLaunch(reservation, launched.threadId).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("remote-delegation.note-launch-failed", {
+                  parentThreadId: scope.thread.threadId,
+                  cause,
+                }),
               ),
+            );
+            const link = yield* links.get(target.environmentId).pipe(
+              Effect.map(Option.getOrUndefined),
               Effect.orElseSucceed(() => undefined),
             );
-      if (taskId === undefined) {
-        return yield* new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: "The delegated task was not recorded.",
-        });
-      }
-      yield* followOne(scope.thread.threadId, taskId).pipe(Effect.forkIn(followers));
-      return { taskId };
+            const remoteChild: OrchestrationV2RemoteTaskChild = {
+              environmentId: target.environmentId,
+              threadId: launched.threadId,
+              label: link?.label ?? target.environmentId,
+              ...(launched.runId === null ? {} : { runId: launched.runId }),
+            };
+            const recorded = yield* threads
+              .dispatch({
+                type: "delegated_task.remote.request",
+                commandId,
+                parentThreadId: scope.thread.threadId,
+                parentRunId: parentRun.id,
+                parentNodeId,
+                task,
+                ...(input.title === undefined ? {} : { title: input.title }),
+                // The driver runs there; this side only labels the task with it.
+                driver: ProviderDriverKind.make("remote"),
+                modelSelection: launched.modelSelection,
+                remoteChild,
+                completionWake,
+              })
+              .pipe(
+                // The cause goes to the log; the caller learns only that recording failed.
+                Effect.tapError((cause) =>
+                  Effect.logWarning("remote-delegation.record-failed", {
+                    parentThreadId: scope.thread.threadId,
+                    cause,
+                  }),
+                ),
+                Effect.mapError(
+                  () =>
+                    new OrchestratorMcpFailure({
+                      code: "orchestration_error",
+                      message: "Unable to record the delegated task.",
+                    }),
+                ),
+                // Nothing here follows a thread the task was never recorded for, so stop it there.
+                // Until that stop is known, the reservation keeps it owed and is resolved again.
+                Effect.tapError(() =>
+                  stopThere(followScope(scope.thread, remoteChild), remoteChild, "stop", {
+                    pinned,
+                  }).pipe(
+                    Effect.andThen(release),
+                    Effect.catchCause(() => resolveLater),
+                  ),
+                ),
+              );
+            // The command's task owns this launch only if it records this exact thread there. A task
+            // a replay returns for another thread proves nothing about this one, which stays owed
+            // and is withdrawn there, and stopped unless a task here owns it.
+            const taskEvent = recorded.storedEvents.find(
+              (stored) => stored.event.type === "subagent.updated",
+            );
+            const owner =
+              taskEvent?.event.type === "subagent.updated"
+                ? taskEvent.event.payload
+                : yield* readTask(scope.thread.threadId, recordedTaskId).pipe(
+                    Effect.map(({ task }) => task),
+                    Effect.orElseSucceed(() => undefined),
+                  );
+            if (
+              owner === undefined ||
+              owner.id !== recordedTaskId ||
+              owner.remoteChild?.environmentId !== target.environmentId ||
+              owner.remoteChild.threadId !== launched.threadId
+            ) {
+              yield* resolveLater;
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "The delegated task was not recorded for this launch.",
+              });
+            }
+            const taskId = recordedTaskId;
+            // The task now owns the thread there, and the parent owes it instead.
+            yield* release;
+            yield* followOne(scope.thread.threadId, taskId).pipe(Effect.forkIn(followers));
+            return { taskId };
+          }).pipe(Effect.onInterrupt(() => resolveLater));
+        }).pipe(Effect.ensuring(Effect.sync(() => admittingCalls.delete(admitting))));
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (owns) launching.delete(commandId);
+          }),
+        ),
+      );
     },
   );
+
+  /** Reservations a delegate call in this process still owns; start() leaves them to it. */
+  const launching = new Set<string>();
+  /** Calls from before their reservation's transaction until they end; see `delegate`. */
+  const admittingCalls = new Set<Admitting>();
+  const resolving = new Set<string>();
+  /** Every reservation this process knows is still owed, so a Stop of its parent run finds it. */
+  const pending = new Map<string, LinkedDelegationReservation>();
+
+  // Releases only the reservation it names; one a retry or another run saved stays owed.
+  const releaseReservation = (reservation: LinkedDelegationReservation) =>
+    threads.releaseLinkedDelegation(reservation).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          const known = pending.get(reservation.commandId);
+          if (known !== undefined && sameLinkedDelegation(known, reservation))
+            pending.delete(reservation.commandId);
+        }),
+      ),
+    );
+
+  /**
+   * Settles a reservation without ever launching: withdrawn there by its key, the launch either
+   * never runs or names its thread, which is stopped unless a task here owns it. Until then the
+   * reservation stays; a dropped route retries with back-off, any other refusal on a later Stop
+   * or start.
+   */
+  const resolveReservation = (reservation: LinkedDelegationReservation): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (resolving.has(reservation.commandId)) return Effect.void;
+      resolving.add(reservation.commandId);
+      return resolveReservationOnce(reservation).pipe(
+        Effect.retry({ schedule: followRetry, while: mayHaveLaunched }),
+        Effect.catchTags({
+          OrchestratorMcpFailure: (error) =>
+            Effect.logWarning(
+              "A delegated launch in a linked environment stays owed until its outcome there is known",
+              { parentThreadId: reservation.parentThreadId, reason: error.message },
+            ),
+        }),
+        Effect.ignoreCause({ log: true }),
+        Effect.ensuring(Effect.sync(() => resolving.delete(reservation.commandId))),
+      );
+    });
+
+  const resolveReservationOnce = Effect.fn("RemoteDelegation.resolveReservation")(function* (
+    reservation: LinkedDelegationReservation,
+  ) {
+    const parentThreadId = reservation.parentThreadId;
+    const environmentId = reservation.environmentId as EnvironmentId;
+    const launchedThreadId = yield* threads.readLinkedDelegationLaunch(reservation);
+    // Already released: nothing is owed for it.
+    if (launchedThreadId === undefined) return yield* releaseReservation(reservation);
+    // The command's task owns this launch only if it records the very thread this reservation's
+    // launch named there; that task is followed on its own. Any other task, even the command's,
+    // proves nothing about this launch, so it is withdrawn there.
+    const { thread, task } = yield* readTask(
+      parentThreadId,
+      IdAllocator.derive.delegatedTaskNode({ commandId: CommandId.make(reservation.commandId) }),
+    );
+    if (
+      launchedThreadId !== null &&
+      task?.remoteChild?.environmentId === environmentId &&
+      task.remoteChild.threadId === launchedThreadId
+    ) {
+      return yield* releaseReservation(reservation);
+    }
+    const launch = yield* decodeLaunch(reservation.launchJson).pipe(Effect.orDie);
+    if (launch.clientRequestId === undefined) return yield* Effect.die("A launch without its key.");
+    const parent = { threadId: parentThreadId, providerInstanceId: thread.providerInstanceId };
+    const pinned = { linkGeneration: reservation.linkGeneration };
+    // Sent under the parent's namespace, as the launch was, so the key names that launch there.
+    const outcome = yield* forwarding.call(
+      {
+        ...followScope(parent, { threadId: parentThreadId }),
+        requestNamespace: reservation.requestNamespace,
+      },
+      ProjectToolkit.tools.t3_thread_launch_withdraw,
+      environmentId,
+      { clientRequestId: launch.clientRequestId },
+      pinned,
+    );
+    if (outcome.outcome === "launched") {
+      const { subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
+      const owned = subagents.some(
+        (candidate) =>
+          candidate.remoteChild?.environmentId === environmentId &&
+          candidate.remoteChild.threadId === outcome.threadId,
+      );
+      if (!owned) {
+        const remoteChild: OrchestrationV2RemoteTaskChild = {
+          environmentId,
+          threadId: outcome.threadId,
+          label: environmentId,
+        };
+        yield* stopThere(followScope(parent, remoteChild), remoteChild, "stop", { pinned }).pipe(
+          // Deleted there: nothing is left to stop.
+          Effect.catchIf(
+            (error) => error.code === "thread_not_found",
+            () => Effect.void,
+          ),
+        );
+      }
+    }
+    yield* releaseReservation(reservation);
+  });
 
   /**
    * Completes `task` here with its thread there's final state. Each attempt is its own
@@ -412,7 +770,7 @@ const make = Effect.gen(function* () {
    */
   const followScope = (
     parent: { readonly threadId: ThreadId; readonly providerInstanceId: ProviderInstanceId },
-    remote: OrchestrationV2RemoteTaskChild,
+    remote: Pick<OrchestrationV2RemoteTaskChild, "threadId">,
   ): ThreadScope => ({
     environmentId: hereId,
     requestNamespace: `remote-task:${parent.threadId}`,
@@ -435,15 +793,23 @@ const make = Effect.gen(function* () {
     scope: ThreadScope,
     remote: OrchestrationV2RemoteTaskChild,
     key: string,
-    reason?: string,
+    options: {
+      readonly reason?: string | undefined;
+      readonly pinned?: PeerForwarding.CallOptions;
+    } = {},
   ) =>
     forwarding
-      .interruptThread(scope, remote.environmentId, {
-        threadId: remote.threadId,
-        stop: true,
-        ...(reason === undefined ? {} : { reason }),
-        clientRequestId: `${key}:${remote.threadId}`,
-      })
+      .interruptThread(
+        scope,
+        remote.environmentId,
+        {
+          threadId: remote.threadId,
+          stop: true,
+          ...(options.reason === undefined ? {} : { reason: options.reason }),
+          clientRequestId: `${key}:${remote.threadId}`,
+        },
+        options.pinned,
+      )
       .pipe(Effect.asVoid);
 
   /**
@@ -718,7 +1084,7 @@ const make = Effect.gen(function* () {
       }`;
       if (task.result !== null) {
         // Best effort: the result stands whether or not the stop gets there.
-        yield* stopThere(there, remote, key, reason).pipe(
+        yield* stopThere(there, remote, key, { reason }).pipe(
           Effect.andThen(
             complete(
               task.threadId,
@@ -741,7 +1107,7 @@ const make = Effect.gen(function* () {
       }
       // A link that is gone or a machine that is down still cancels the task
       // here; its follower keeps trying to stop it there, across restarts.
-      const unstopped = yield* stopThere(there, remote, key, reason).pipe(
+      const unstopped = yield* stopThere(there, remote, key, { reason }).pipe(
         Effect.as(undefined),
         Effect.catch((error) => Effect.succeed(error.message)),
       );
@@ -777,16 +1143,52 @@ const make = Effect.gen(function* () {
   const start: RemoteDelegation["Service"]["start"] = () =>
     forkParked(
       Effect.gen(function* () {
-        // A finished task's follower has ended, so a Stop here that owes its
-        // thread there a stop starts it again. Started before the scan below;
-        // a Stop that slips between the two stays owed for the next start.
-        yield* Stream.runForEach(threads.streamDomainEvents, (event) =>
-          event.type === "subagent.updated" && event.payload.remoteChild?.stoppedThere === false
-            ? followOne(event.threadId, event.payload.id).pipe(Effect.forkIn(followers))
-            : Effect.void,
-        ).pipe(
+        // Started before the scan below; a Stop between the two stays owed for the next start.
+        // A Stop that owes a finished task's thread there a stop follows it again. A parent run
+        // that is stopped or ends records no task, so each launch it owes is withdrawn now, even
+        // one whose call still waits on its answer.
+        yield* Stream.runForEach(threads.streamDomainEvents, (event) => {
+          if (
+            event.type === "subagent.updated" &&
+            event.payload.remoteChild?.stoppedThere === false
+          )
+            return followOne(event.threadId, event.payload.id).pipe(Effect.forkIn(followers));
+          const endedRunId =
+            event.type === "run.updated" && isTerminal(event.payload.status)
+              ? event.payload.id
+              : event.type === "turn-item.updated" && event.payload.type === "run_interrupt_request"
+                ? event.payload.runId
+                : undefined;
+          if (endedRunId === undefined || endedRunId === null) return Effect.void;
+          // A call whose reservation may have committed just before this Stop sends nothing now.
+          const admitted: Array<LinkedDelegationReservation> = [];
+          for (const call of admittingCalls) {
+            if (call.reservation.parentRunId !== endedRunId) continue;
+            call.stopped = true;
+            admitted.push(call.reservation);
+          }
+          return Effect.forEach(
+            [
+              ...pending.values(),
+              ...admitted.filter((reservation) => {
+                const known = pending.get(reservation.commandId);
+                return known === undefined || !sameLinkedDelegation(known, reservation);
+              }),
+            ].filter((reservation) => reservation.parentRunId === endedRunId),
+            (reservation) => resolveReservation(reservation).pipe(Effect.forkIn(followers)),
+            { discard: true },
+          );
+        }).pipe(
           Effect.ignoreCause({ log: true }),
           Effect.forkIn(followers, { startImmediately: true }),
+        );
+        // Launches whose outcome a restart lost: each is still owed until resolved.
+        const reserved = yield* threads.listLinkedDelegationReservations;
+        for (const reservation of reserved) pending.set(reservation.commandId, reservation);
+        yield* Effect.forEach(
+          reserved.filter((reservation) => !launching.has(reservation.commandId)),
+          (reservation) => resolveReservation(reservation).pipe(Effect.forkIn(followers)),
+          { discard: true },
         );
         const open = yield* projections.getOpenRemoteDelegatedTasks;
         yield* Effect.forEach(
@@ -802,6 +1204,12 @@ const make = Effect.gen(function* () {
 
   return RemoteDelegation.of({ delegate, cancel, start });
 });
+
+/** A delegate call between its reservation and its send. A Stop of its run sets `stopped`. */
+interface Admitting {
+  readonly reservation: LinkedDelegationReservation;
+  stopped: boolean;
+}
 
 const isTerminal = (status: string) =>
   status === "completed" ||

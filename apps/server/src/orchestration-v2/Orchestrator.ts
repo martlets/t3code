@@ -1,5 +1,7 @@
 import type {
   GuestShareId,
+  OrchestrationV2SetThreadAdmissionFenceInput,
+  OrchestrationV2ThreadAdmissionFenceReadback,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
@@ -81,6 +83,8 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -104,7 +108,7 @@ import {
   isNativeMaintenanceCommand,
   resolveMessageDispatchIntent,
 } from "./CommandPolicy.ts";
-import { CommandReceiptStoreV2 } from "./CommandReceiptStore.ts";
+import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import {
   ContextHandoffServiceV2,
   readForkHistoryItems,
@@ -127,6 +131,24 @@ import {
 } from "./NotificationMailbox.ts";
 import { EventSinkV2, EventSinkWriteError } from "./EventSink.ts";
 import { SupervisorStartFencedError } from "./SupervisorColdCandidate.ts";
+import {
+  canSendLinkedDelegation,
+  type LinkedDelegationParentStoppedError,
+  type LinkedDelegationPendingError,
+  type LinkedDelegationAdmission,
+  type LinkedDelegationRecordedTask,
+  type LinkedDelegationReservation,
+  listLinkedDelegationReservations,
+  noteLinkedDelegationLaunch,
+  readLinkedDelegationLaunch,
+  readLinkedDelegationRecord,
+  readThreadAdmissionFence,
+  releaseLinkedDelegation,
+  reserveLinkedDelegation,
+  setThreadAdmissionFence,
+  ThreadAdmissionFencedError,
+  type ThreadAdmissionFenceRefusedError,
+} from "./ThreadAdmissionFence.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -201,6 +223,7 @@ export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDi
 
 const isEventSinkWriteError = Schema.is(EventSinkWriteError);
 const isSupervisorStartFencedError = Schema.is(SupervisorStartFencedError);
+const isThreadAdmissionFencedError = Schema.is(ThreadAdmissionFencedError);
 
 export class OrchestratorSupervisorStartFencedError extends Schema.TaggedError<OrchestratorSupervisorStartFencedError>()(
   "OrchestratorSupervisorStartFencedError",
@@ -208,6 +231,15 @@ export class OrchestratorSupervisorStartFencedError extends Schema.TaggedError<O
 ) {
   override get message(): string {
     return "Supervisor custody is holding this thread's starts.";
+  }
+}
+
+export class OrchestratorThreadAdmissionFencedError extends Schema.TaggedError<OrchestratorThreadAdmissionFencedError>()(
+  "OrchestratorThreadAdmissionFencedError",
+  { commandId: CommandId, threadId: ThreadId },
+) {
+  override get message(): string {
+    return "This seat thread is fenced for handover and accepts no new turns or model changes. Retry against its successor, or after the fence clears.";
   }
 }
 
@@ -331,6 +363,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorDispatchError,
   OrchestratorIdlePreconditionError,
   OrchestratorSupervisorStartFencedError,
+  OrchestratorThreadAdmissionFencedError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
   OrchestratorProjectionError,
@@ -352,6 +385,83 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  /**
+   * Sets, retires or clears a seat root's admission fence in a write transaction. A clear
+   * releases provider turn work the fence held and reconsiders the thread's queue, keeping
+   * user holds.
+   */
+  readonly setThreadAdmissionFence: (
+    input: OrchestrationV2SetThreadAdmissionFenceInput,
+  ) => Effect.Effect<
+    OrchestrationV2ThreadAdmissionFenceReadback,
+    ThreadAdmissionFenceRefusedError | SqlError.SqlError
+  >;
+  readonly getThreadAdmissionFence: (
+    threadId: ThreadId,
+  ) => Effect.Effect<OrchestrationV2ThreadAdmissionFenceReadback, SqlError.SqlError>;
+  /**
+   * Records that a parent owes a linked launch, ordered with fence sets and Stop. A task the
+   * command recorded answers instead. Refused when fenced (unless reserved first), when its exact
+   * run is no longer the current active unstopped run, or when it differs from a saved one.
+   */
+  readonly reserveLinkedDelegation: (
+    reservation: LinkedDelegationReservation,
+    options?: { readonly recordedTaskId?: string | undefined },
+  ) => Effect.Effect<
+    LinkedDelegationAdmission,
+    | ThreadAdmissionFencedError
+    | LinkedDelegationParentStoppedError
+    | LinkedDelegationPendingError
+    | SqlError.SqlError
+  >;
+  /** The task a linked launch's command recorded and any reservation it still has, or none. */
+  readonly readLinkedDelegationRecord: (input: {
+    readonly commandId: string;
+    readonly parentThreadId: ThreadId;
+    readonly taskId: string;
+  }) => Effect.Effect<
+    | {
+        readonly task: LinkedDelegationRecordedTask;
+        readonly saved: LinkedDelegationReservation | undefined;
+      }
+    | undefined,
+    SqlError.SqlError
+  >;
+  /** Checks the reservation and starts the send in the same writer transaction as the check. */
+  readonly dispatchLinkedDelegation: (
+    reservation: LinkedDelegationReservation,
+    dispatch: () => boolean,
+  ) => Effect.Effect<boolean, SqlError.SqlError>;
+  /** Deletes the reservation only while it still names this launch. */
+  readonly releaseLinkedDelegation: (
+    reservation: LinkedDelegationReservation,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  /** Records the thread this launch created there on its reservation, keeping the first answer. */
+  readonly noteLinkedDelegationLaunch: (
+    reservation: LinkedDelegationReservation,
+    threadId: string,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  /** The thread the reservation's launch created there: null if unknown, undefined once gone. */
+  readonly readLinkedDelegationLaunch: (
+    reservation: LinkedDelegationReservation,
+  ) => Effect.Effect<string | null | undefined, SqlError.SqlError>;
+  readonly listLinkedDelegationReservations: Effect.Effect<
+    ReadonlyArray<LinkedDelegationReservation>,
+    SqlError.SqlError
+  >;
+  /**
+   * Under the thread's dispatch lock, records each command that has no receipt yet as refused, so
+   * a later dispatch of it is refused too. Returns every command's receipt: an accepted one was
+   * dispatched first.
+   */
+  readonly refuseCommandsIfAbsent: (input: {
+    readonly threadId: ThreadId;
+    readonly commands: ReadonlyArray<{
+      readonly commandId: CommandId;
+      readonly commandType: string;
+    }>;
+    readonly reason: string;
+  }) => Effect.Effect<ReadonlyArray<CommandReceiptV2>, OrchestratorDispatchError>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (threadId: ThreadId, sourceRunId: RunId) => Effect.Effect<void>;
   readonly delegatedTaskResultPending: (
@@ -1005,6 +1115,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const projects = yield* ProjectStore.ProjectStoreV2;
   const projectionStore = yield* ProjectionStoreV2;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
+  const sql = yield* SqlClient.SqlClient;
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
       Partial<Pick<OrchestrationV2ThreadProjection, "turnItems">>,
@@ -2300,7 +2411,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     (effect, threadId, options?) =>
       effect.pipe(
         Effect.catch((cause) =>
-          isEventSinkWriteError(cause) && isSupervisorStartFencedError(cause.cause)
+          isEventSinkWriteError(cause) &&
+          (isSupervisorStartFencedError(cause.cause) || isThreadAdmissionFencedError(cause.cause))
             ? Effect.void
             : failQueuedRunStart(threadId, cause, options?.queuedRunId),
         ),
@@ -2413,6 +2525,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
     ),
   );
+
+  // The clear has committed, so a failure here only delays the queue to its next trigger.
+  const releaseAfterFenceClear = Effect.fn("Orchestrator.releaseAfterFenceClear")(function* (
+    threadId: ThreadId,
+  ) {
+    yield* effectOutbox.notifyAvailable();
+    if (yield* projectionStore.canStartQueuedRun(threadId)) {
+      yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
+    }
+  });
+
+  const setThreadAdmissionFenceAndRelease: OrchestratorV2Shape["setThreadAdmissionFence"] =
+    Effect.fn("Orchestrator.setThreadAdmissionFence")(function* (input) {
+      const readback = yield* sql.withTransaction(setThreadAdmissionFence(sql, input));
+      if (input.state === "cleared" && readback.fence === null) {
+        yield* releaseAfterFenceClear(input.threadId).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to release work after a thread admission fence cleared", {
+              threadId: input.threadId,
+              cause,
+            }),
+          ),
+        );
+      }
+      return readback;
+    });
 
   const dispatchDelegatedTaskCompletionDeliveryResolution = Effect.fn(
     "Orchestrator.dispatchDelegatedTaskCompletionDeliveryResolution",
@@ -13681,11 +13819,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 commandId: command.commandId,
                 threadId: commandThreadId(command),
               })
-            : new OrchestratorDispatchError({
-                commandId: command.commandId,
-                commandType: command.type,
-                cause,
-              }),
+            : isThreadAdmissionFencedError(cause.cause)
+              ? new OrchestratorThreadAdmissionFencedError({
+                  commandId: command.commandId,
+                  threadId: commandThreadId(command),
+                })
+              : new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause,
+                }),
         ),
       );
 
@@ -14084,6 +14227,61 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   return OrchestratorV2.of({
     resumeQueuedRuns,
+    setThreadAdmissionFence: setThreadAdmissionFenceAndRelease,
+    getThreadAdmissionFence: Effect.fn("OrchestratorV2.getThreadAdmissionFence")((threadId) =>
+      sql.withTransaction(readThreadAdmissionFence(sql, threadId)),
+    ),
+    reserveLinkedDelegation: Effect.fn("OrchestratorV2.reserveLinkedDelegation")(
+      (reservation, options) =>
+        sql.withTransaction(reserveLinkedDelegation(sql, reservation, options)),
+    ),
+    readLinkedDelegationRecord: Effect.fn("OrchestratorV2.readLinkedDelegationRecord")((input) =>
+      sql.withTransaction(readLinkedDelegationRecord(sql, input)),
+    ),
+    dispatchLinkedDelegation: Effect.fn("OrchestratorV2.dispatchLinkedDelegation")(
+      (reservation, dispatch) =>
+        sql.withTransaction(
+          canSendLinkedDelegation(sql, reservation).pipe(
+            Effect.map((allowed) => allowed && dispatch()),
+          ),
+        ),
+    ),
+    releaseLinkedDelegation: Effect.fn("OrchestratorV2.releaseLinkedDelegation")((reservation) =>
+      releaseLinkedDelegation(sql, reservation),
+    ),
+    noteLinkedDelegationLaunch: Effect.fn("OrchestratorV2.noteLinkedDelegationLaunch")(
+      (reservation, threadId) => noteLinkedDelegationLaunch(sql, reservation, threadId),
+    ),
+    readLinkedDelegationLaunch: Effect.fn("OrchestratorV2.readLinkedDelegationLaunch")(
+      (reservation) => readLinkedDelegationLaunch(sql, reservation),
+    ),
+    listLinkedDelegationReservations: listLinkedDelegationReservations(sql),
+    refuseCommandsIfAbsent: Effect.fn("OrchestratorV2.refuseCommandsIfAbsent")(function (input) {
+      return threadDispatch.withLock(
+        input.threadId,
+        Effect.forEach(input.commands, (command) =>
+          DateTime.now.pipe(
+            Effect.flatMap((rejectedAt) =>
+              eventSink.commitRejectedCommand({
+                commandId: command.commandId,
+                threadId: input.threadId,
+                commandType: command.commandType,
+                rejectedAt,
+                error: input.reason,
+              }),
+            ),
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.commandType,
+                  cause,
+                }),
+            ),
+          ),
+        ),
+      );
+    }),
     recoverDelegatedTasks,
     recoverDelegatedTask,
     delegatedTaskResultPending,
@@ -14288,6 +14486,7 @@ export const layer: Layer.Layer<
   | ContextHandoffServiceV2
   | EffectOutbox.EffectOutboxV2
   | EventSinkV2
+  | SqlClient.SqlClient
   | IdAllocator.IdAllocatorV2
   | ProjectStore.ProjectStoreV2
   | ProviderAdapterRegistryV2
