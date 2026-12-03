@@ -22,6 +22,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { CommandId } from "@t3tools/contracts";
+import { OrchestratorThreadAdmissionFencedError } from "./Orchestrator.ts";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
@@ -418,6 +420,62 @@ describe("ProviderContinuationService", () => {
         );
       });
     },
+  );
+
+  it.effect(
+    "keeps a delegated completion for a fenced seat root and retries it once a minute",
+    () =>
+      Effect.gen(function* () {
+        const attempts = yield* Ref.make<ReadonlyArray<string>>([]);
+        const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: () => Effect.succeed(delegatedProjection()),
+          dispatch: (command) =>
+            Ref.update(attempts, (current) => [...current, command.type]).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new OrchestratorThreadAdmissionFencedError({
+                    commandId: CommandId.make("command-fenced-completion"),
+                    threadId,
+                  }),
+                ),
+              ),
+            ),
+        });
+        const layerWorker = ProviderContinuationService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          yield* requests.offer({
+            threadId,
+            providerThreadId,
+            driver,
+            detail: null,
+            delivery: "message_text",
+            delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
+          });
+          for (let i = 0; i < 5; i += 1) yield* Effect.yieldNow;
+          assert.deepStrictEqual(yield* Ref.get(attempts), ["message.dispatch"]);
+
+          // An unfenced failure would have retried within 100 ms and kept retrying every 5 s.
+          yield* TestClock.adjust("59 seconds");
+          for (let i = 0; i < 5; i += 1) yield* Effect.yieldNow;
+          assert.deepStrictEqual(yield* Ref.get(attempts), ["message.dispatch"]);
+
+          // The completion is still owed, so it is offered again; nothing acknowledges it away.
+          yield* TestClock.adjust("1 second");
+          for (let i = 0; i < 5; i += 1) yield* Effect.yieldNow;
+          assert.deepStrictEqual(yield* Ref.get(attempts), [
+            "message.dispatch",
+            "message.dispatch",
+          ]);
+        }).pipe(
+          Effect.provide(Layer.merge(ProviderContinuationRequests.layer, layerWorker)),
+          Effect.scoped,
+        );
+      }),
   );
 
   it.effect(
