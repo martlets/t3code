@@ -202,6 +202,13 @@ describe("ThreadAdmissionFence", () => {
         yield* fenced(guardThreadAdmissionFences(sql, [], [], ENGINEER)),
         ENGINEER,
       );
+      const steer = {
+        id: nextId("effect:steer"),
+        commandId: CommandId.make(nextId("cmd:steer")),
+        threadId: ENGINEER,
+        request: { type: "provider-turn.steer" },
+      } as unknown as PendingOrchestrationEffectV2;
+      assert.strictEqual(yield* fenced(guardThreadAdmissionFences(sql, [], [steer])), ENGINEER);
       // A batch that touches the fenced root is refused whole.
       assert.strictEqual(
         yield* fenced(
@@ -239,10 +246,8 @@ describe("ThreadAdmissionFence", () => {
         ),
         "thread-missing",
       );
-      assert.strictEqual(
-        yield* refusal(setThreadAdmissionFence(sql, { ...FENCE, state: "cleared" })),
-        "not-fenced",
-      );
+      // Lifting a fence that is not there is a no-op, so a retried lift succeeds.
+      assert.isNull((yield* setThreadAdmissionFence(sql, { ...FENCE, state: "cleared" })).fence);
 
       const first = yield* setThreadAdmissionFence(sql, { ...FENCE, state: "drain_only" });
       const replay = yield* setThreadAdmissionFence(sql, { ...FENCE, state: "drain_only" });
@@ -313,9 +318,23 @@ describe("ThreadAdmissionFence", () => {
         VALUES ('req:1', ${ENGINEER}, 'node:1', NULL, 'approval', 'pending',
           '2026-12-03T00:00:00.000Z', NULL, '{}')
       `;
+      assert.strictEqual(
+        yield* refusal(
+          setThreadAdmissionFence(sql, { ...FENCE, state: "drain_only", requireSettled: true }),
+        ),
+        "unsettled",
+      );
+      assert.isNull((yield* readThreadAdmissionFence(sql, ENGINEER)).fence);
       const readback = yield* setThreadAdmissionFence(sql, { ...FENCE, state: "drain_only" });
       assert.strictEqual(readback.activeRunCount, 2);
       assert.strictEqual(readback.pendingRequestCount, 1);
+      // A replay of the existing fence is not re-checked against the root's unsettled work.
+      const replay = yield* setThreadAdmissionFence(sql, {
+        ...FENCE,
+        state: "drain_only",
+        requireSettled: true,
+      });
+      assert.strictEqual(replay.fence?.fenceId, FENCE.fenceId);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
