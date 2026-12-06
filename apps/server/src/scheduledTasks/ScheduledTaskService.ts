@@ -671,8 +671,14 @@ export const layer = Layer.effect(
     );
 
     const readGuardRow = (id: ScheduledTaskId) =>
-      sql<{ readonly revision: number; readonly revision_required: number; readonly enabled: number }>`
-        SELECT revision, revision_required, enabled FROM scheduled_tasks WHERE task_id = ${id}
+      sql<
+        Pick<
+          ScheduledTaskRow,
+          "revision" | "revision_required" | "enabled" | "schedule_json" | "next_run_at"
+        >
+      >`
+        SELECT revision, revision_required, enabled, schedule_json, next_run_at
+        FROM scheduled_tasks WHERE task_id = ${id}
       `.pipe(Effect.map((rows) => rows[0]));
 
     // Runs in the writer transaction that saves. Returns whether the task is armed after the save.
@@ -1256,9 +1262,6 @@ export const layer = Layer.effect(
       // keep their run history, and so real load failures propagate instead
       // of silently resetting an existing row.
       const existingTask = yield* findTask(id);
-      // Keep the existing next_run_at when the schedule itself is untouched:
-      // editing a title or prompt must not postpone (or resurrect) a due
-      // run — only schedule/enabled changes restart the clock.
       const schedule: ScheduledTask["schedule"] =
         input.schedule.type === "webhook"
           ? {
@@ -1329,10 +1332,6 @@ export const layer = Layer.effect(
         (yield* managedFolders.isScratchProject(input.projectId))
           ? { type: "root" }
           : input.workspaceStrategy;
-      const scheduleUnchanged =
-        existingTask !== null &&
-        existingTask.enabled === input.enabled &&
-        isSameSchedule(existingTask.schedule, schedule);
       const task: ScheduledTask = {
         id,
         title: input.title,
@@ -1349,9 +1348,7 @@ export const layer = Layer.effect(
         creationSource: input.creationSource ?? "web",
         createdAt: existingTask?.createdAt ?? iso(now),
         updatedAt: iso(now),
-        nextRunAt: scheduleUnchanged
-          ? existingTask.nextRunAt
-          : nextRunAt({ enabled: input.enabled, schedule }, now),
+        nextRunAt: nextRunAt({ enabled: input.enabled, schedule }, now),
         lastRunAt: existingTask?.lastRunAt ?? null,
         lastRunStatus: existingTask?.lastRunStatus ?? "never",
         lastRunError: existingTask?.lastRunError ?? null,
@@ -1359,14 +1356,24 @@ export const layer = Layer.effect(
       };
       // One writer transaction, so a handover fence on the bound thread cannot land between the
       // check and the save.
-      yield* sql
+      const savedTask = yield* sql
         .withTransaction(
           Effect.gen(function* () {
-            const armed = yield* checkRevision(id, yield* readGuardRow(id), input);
+            const stored = yield* readGuardRow(id);
+            const armed = yield* checkRevision(id, stored, input);
             yield* refuseFencedWakeSelection(task);
             if (armed) yield* refuseForeignModel(task);
+            // Run completion can advance next_run_at without changing the settings revision.
+            const next =
+              stored !== undefined &&
+              (stored.enabled === 1) === task.enabled &&
+              isSameSchedule(yield* decodeScheduleJson(stored.schedule_json), schedule)
+                ? stored.next_run_at
+                : task.nextRunAt;
             const revision = yield* nextRevision;
-            yield* saveTask(task, input.requireExisting === true, { revision, armed }, webhook);
+            const saved = { ...task, nextRunAt: next };
+            yield* saveTask(saved, input.requireExisting === true, { revision, armed }, webhook);
+            return saved;
           }),
         )
         .pipe(
@@ -1377,7 +1384,7 @@ export const layer = Layer.effect(
           ),
         );
       yield* notifyChanged;
-      return { task: (yield* findTask(id)) ?? task };
+      return { task: (yield* findTask(id)) ?? savedTask };
     });
 
     const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = Effect.fn(
